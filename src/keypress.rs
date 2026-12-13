@@ -52,6 +52,15 @@ impl KeyMode {
             _ => Self::Dynamic,
         }
     }
+
+    /// The config value that [`KeyMode::parse`] reads back as this mode.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Dynamic => "dynamic",
+            Self::Pick => "pick",
+            Self::Close => "close",
+        }
+    }
 }
 
 /// What is on screen when the key is pressed.
@@ -62,6 +71,9 @@ pub enum Phase {
     Other,
     /// An answer, error or info card.
     Answer,
+    /// A Do it / Edit preview (#324). It survives focus loss, so the key is
+    /// one of the ways it closes. Never confirmed by the key, in any mode.
+    Preview,
     /// The options shell is up and the router has not answered.
     Looking {
         /// Still inside the double-press window of the press that started the
@@ -108,6 +120,7 @@ pub fn on_key(phase: Phase, mode: KeyMode, press: Press) -> KeyAction {
             KeyMode::Pick => KeyAction::Absorb,
             KeyMode::Dynamic | KeyMode::Close => KeyAction::Close,
         },
+        Phase::Preview => KeyAction::Close,
         Phase::Repeat => KeyAction::Repeat,
         Phase::Looking { early: true } => KeyAction::Absorb,
         Phase::Looking { early: false } => KeyAction::Close,
@@ -302,6 +315,18 @@ mod tests {
         }
     }
 
+    /// #324: a Do it / Edit preview is dismissed by the key and never
+    /// confirmed, in every mode and for either press, and acts at once.
+    #[test]
+    fn a_preview_card_is_dismissed_by_the_key_in_every_mode() {
+        for mode in [Dynamic, Pick, Close] {
+            for press in [Single, Double] {
+                assert_eq!(on_key(Phase::Preview, mode, press), KeyAction::Close);
+            }
+            assert!(!needs_window(Phase::Preview, mode));
+        }
+    }
+
     /// The key never runs an option that is not pickable, in any mode, press
     /// or combination: the clipboard guarantee of #859.
     #[test]
@@ -345,6 +370,13 @@ mod tests {
         assert_eq!(double_press_window_ms(300), Some(300));
         assert_eq!(double_press_window_ms(1), Some(150));
         assert_eq!(double_press_window_ms(9999), Some(600));
+    }
+
+    #[test]
+    fn a_key_mode_name_parses_back_to_the_same_mode() {
+        for mode in [Dynamic, Pick, Close] {
+            assert_eq!(KeyMode::parse(mode.name()), mode);
+        }
     }
 
     #[test]

@@ -61,7 +61,7 @@ palette (the full list is in `actions.example.toml` and
 - **Review this email**: screenshots, proposes edited text, and on confirm
   replaces the selected text via the `replace_text` executor.
 - **Fill this form**: screenshots, proposes field values, and on confirm
-  fills the form via the `fill_form` executor (with **Restore last form**
+  fills the form via the `fill_form` executor (with **Undo last action**
   to undo). Goes through the same Look, Propose, Confirm, Do loop as the
   others: `App::on_preview_decided` reads the card's confirmed proposal and
   calls `confirm::confirm(...)` before the executor runs.
@@ -282,7 +282,11 @@ showing closes it. Under `[hotkeys]` in `config.toml`, `key_mode` is
 `"dynamic"` (the default), `"pick"` (the key never closes an answer card) or
 `"close"` (the key only ever closes a card), and `double_press_ms` (default
 300, from 150 to 600) is how fast the second press must come; `0` turns
-double press off, so the first press acts at once. To make
+double press off, so the first press acts at once. A click outside an answer
+or options card closes it; set `click_away_dismiss = false` under `[options]`
+to keep the card up (Esc and the key still close it). A preview with a "Do it"
+button stays up when you switch to another window, so a half-edited entry is
+not lost; Esc or the key closes it. To make
 one press run a single action instead, set `primary_action` under `[hotkeys]`
 in `config.toml`:
 
@@ -295,8 +299,8 @@ in `config.toml`:
 An id that no action has is named on a card once. After that the key shows the
 options card.
 
-If the Copilot key does nothing, use **Set Copilot key...** (in **Providers and keys** in the tray menu)
-and press it once: whatever your firmware actually emits gets captured and
+If the Copilot key does nothing, open **Settings...** from the tray menu, choose **Change** beside
+the Copilot key and press it once: whatever your firmware actually emits gets captured and
 saved. Same for the secondary binding.
 
 A third, optional chord toggles Pause: running -> paused until resumed;
@@ -366,21 +370,19 @@ which one.
 - **Ask now (same as the key)**: trigger without the hotkey
 - **Actions ▸**: **Quick Ask (pick an action)** (a palette of every action)
   plus each action directly: copy text, read a QR code, copy a region,
-  calculate, add an event, review an email, fill a form, restore the last form
+  calculate, add an event, review an email, fill a form, restore the last form,
+  and import or export an action as a file
 - **Copy last answer**: headline and working to the clipboard
 - **Pause ▸**: 1 hour / until tomorrow / until resumed; shown as **Resume**
   instead while already paused
 - **Mode ▸**: Cloud / Local / Auto / Offline, radio-checked
-- **Providers and keys ▸**: **Provider** (which service answers),
-  **ChatGPT model** / **Claude model** / **Ollama model** (saved
-  immediately), and **Set
-  Copilot key...** / **Set secondary key...** to rebind by pressing the
-  key (the pause key is set in Settings, General)
+- **Models ▸**: **Provider** (which service answers) and
+  **ChatGPT model** / **Claude model** / **Gemini model** / **Ollama model**
+  (saved immediately). Keyboard shortcuts are set in Settings, General
 - **Settings...**: the settings window (left-clicking the tray icon opens
   this too)
-- **Help and diagnostics ▸**: open `config.toml`, import or export an action
-  as a file, reload settings, copy diagnostics, copy the egress log, check
-  this PC for local models
+- **Help and diagnostics ▸**: open `config.toml`, reload settings, copy
+  diagnostics, copy the egress log, check this PC for local models
 - **Quit**
 
 ## Settings worth knowing
