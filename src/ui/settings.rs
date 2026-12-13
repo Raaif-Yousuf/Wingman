@@ -55,16 +55,19 @@
 //!   a newly focused control into view, and takes a captured shortcut
 //!   (`WM_APP_LEARNED`, posted to the main window) while a Change is pending.
 //!   It is one atomic load when no window is open.
-//! - **Theme**: this window is always drawn with the stock (light) system
-//!   control appearance, regardless of the OS light/dark setting. Unlike
-//!   `card.rs` (which paints its own surface and can safely follow
-//!   `AppsUseLightTheme`), a real dark mode for *native* controls (edit,
-//!   combo, button, trackbar) needs per-control owner-draw or
-//!   `SetWindowTheme("DarkMode_Explorer", ..)` plus `WM_CTLCOLOR*` brushes,
-//!   and even then list/combo popups and the trackbar thumb stay
-//!   light-on-light or otherwise inconsistent. Per the design note that a
-//!   correct light window beats a broken half-dark one, this module does
-//!   not attempt it.
+//! - **Theme** (#582): a real window is still drawn with the stock (light)
+//!   system control appearance, whatever the OS light/dark setting is. Dark is
+//!   being built slice by slice (spec `2026-10-16-settings-dark-and-high-
+//!   contrast-design.md`) and stays off for users, behind
+//!   `settings_theme::SETTINGS_DARK_ENABLED`, until every control follows it:
+//!   a correct light window beats a half-dark one. So far the title bar, the
+//!   window face, the labels, the text boxes, the rail, the footer divider,
+//!   the push buttons and the checkboxes (`settings_buttons`, drawn from
+//!   `NM_CUSTOMDRAW`), the combo boxes (`settings_combo`) and the trackbar
+//!   (`settings_trackbar`, also `NM_CUSTOMDRAW`) follow the theme; the
+//!   scrollbar is still stock. `edit_style` resolves the theme once per change
+//!   and everything else reads it. The UI gallery forces a theme
+//!   (`--ui-gallery --theme`), which bypasses the gate.
 //!
 //! Fields intentionally not exposed here:
 //! - `providers.openai.models` / `providers.anthropic.models` (the list
@@ -191,7 +194,7 @@ fn open_impl(instance: HINSTANCE, owner: HWND, config: &Config, class: &str, liv
     let raw = Box::into_raw(inner);
 
     let class_name = wide_z(class);
-    let title = wide_z("Wingman settings");
+    let title = wide_z(SETTINGS_TITLE);
     // See `FREED_BY_WINDOW`: forget a stale answer before creating.
     FREED_BY_WINDOW.with(|c| c.set(0));
 
@@ -274,6 +277,16 @@ fn open_impl(instance: HINSTANCE, owner: HWND, config: &Config, class: &str, liv
     inner_ref.dpi = dpi;
     let built = build_ui_recorded(hwnd, instance, dpi, inner_ref.font, config, client_h_dp);
     inner_ref.adopt(built);
+    // #582: the dark buttons and checkboxes need common controls v6, which the
+    // exe's manifest asks for (#807). A debug run of the real window says so
+    // when it is missing; a release build just keeps the stock paint.
+    #[cfg(debug_assertions)]
+    if let Some(box_) = get_dlg_item(hwnd, ID_AUTOSTART) {
+        debug_assert!(
+            crate::ui::settings_theme::button_is_common_controls_v6(box_),
+            "Settings buttons are not common controls v6: is assets/app.manifest embedded?"
+        );
+    }
     sync_card_display_enabled(hwnd);
     if live {
         // #1105: the file's baseline and the Run key are read off the UI thread;
@@ -295,6 +308,7 @@ fn open_impl(instance: HINSTANCE, owner: HWND, config: &Config, class: &str, liv
             inner_ref.ollama_status.clone(),
             inner_ref.alive.clone(),
         );
+        start_checking_animation(inner_ref, crate::ui::card::client_area_animation_enabled());
         // #183: the model list arrives later, off the UI thread.
         spawn_ollama_models_fetch(
             hwnd,
@@ -452,6 +466,9 @@ fn enter_command(ctrl_id: i32) -> i32 {
         | ID_RESUME_BUTTON
         | ID_PULL_BUTTON
         | ID_OPEN_CONFIG
+        | ID_OPEN_ACTIONS
+        | ID_IMPORT_ACTION
+        | ID_EXPORT_ACTION
         | ID_ADD_PROVIDER
         | ID_OPENAI_SHOW_KEY
         | ID_ANTHROPIC_SHOW_KEY
@@ -717,6 +734,9 @@ struct SettingsInner {
     ollama_fix: bool,
     /// #527: the Ollama status probe's result, filled by its worker.
     ollama_status: OllamaStatusSlot,
+    /// #828: the dot frame of the "Checking Ollama" cue; `Some` only while the
+    /// check runs and the cue's timer is set.
+    checking_frame: Option<usize>,
     /// #183: the pulled-model list the background fetch reports into.
     ollama_tags: OllamaTags,
     /// #380: the cloud providers' live model lists, filled the same way.
@@ -800,6 +820,11 @@ struct SettingsInner {
     autostart_again: bool,
     autostart_slot: AutostartSlot,
     autostart_seams: AutostartSeams,
+    /// #1152: the Actions page's worker (the file check, the list to export),
+    /// one at a time, and the actions its Export menu offers.
+    actions_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    actions_slot: ActionsSlot,
+    export_choices: Vec<(String, String)>,
     /// #345: the hotkeys as edited in this window. Starts as the original's
     /// and is applied at once when a chord is learned.
     hotkeys: Hotkeys,
@@ -830,6 +855,9 @@ struct KeySeams {
     fetch_all: fn(crate::provider::model_list::Vendor, &str) -> anyhow::Result<Vec<String>>,
     /// Starts the check's worker thread (#1140: a test makes it fail).
     spawn: fn(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+    /// #1130: tells the app a key saved on close was refused, as a card. Args:
+    /// the owner window, the headline, the detail. True when it was posted.
+    late_card: fn(isize, String, String) -> bool,
 }
 
 /// The real worker thread of a key check.
@@ -847,6 +875,7 @@ impl KeySeams {
         mode: crate::mode::current,
         fetch_all: crate::provider::model_list::fetch,
         spawn: spawn_key_check_thread,
+        late_card: crate::app::post_late_key_refusal,
     };
 
     /// In a test build a window never reaches a vendor, whichever test made it:
@@ -857,6 +886,7 @@ impl KeySeams {
         mode: || crate::mode::Mode::Auto,
         fetch_all: |_, _| Err(anyhow::anyhow!("no network in tests")),
         spawn: spawn_key_check_thread,
+        late_card: crate::app::post_late_key_refusal,
     };
 }
 
@@ -910,6 +940,7 @@ impl SettingsInner {
             ollama_link_shown: false,
             ollama_fix: false,
             ollama_status: Default::default(),
+            checking_frame: None,
             ollama_tags: Default::default(),
             cloud_models: Default::default(),
             cloud_sync: Default::default(),
@@ -942,6 +973,9 @@ impl SettingsInner {
             autostart_again: false,
             autostart_slot: Default::default(),
             autostart_seams: AutostartSeams::REAL,
+            actions_busy: Default::default(),
+            actions_slot: Default::default(),
+            export_choices: Vec::new(),
             learning: None,
             pending_conflict: None,
             original,
@@ -983,6 +1017,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         run_pause_menu(hwnd);
         return LRESULT(0);
     }
+    if msg == WM_EXPORT_MENU {
+        run_export_menu(hwnd);
+        return LRESULT(0);
+    }
+    // #582: the footer buttons (Undo, Reset) draw from the tokens in dark.
+    if msg == windows::Win32::UI::WindowsAndMessaging::WM_NOTIFY {
+        if let Some(answer) = answer_button_draw(hwnd, lparam) {
+            return answer;
+        }
+    }
     let inner = &mut *ptr;
 
     match msg {
@@ -997,6 +1041,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if let Some(field) = inner.deferred_key.take() {
                 commit_field(inner, field);
             }
+            save_checking_keys_unchecked(inner);
             inner.closing = true;
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
@@ -1031,6 +1076,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             take_autostart(inner);
             LRESULT(0)
         }
+        // #1152: the Actions page's worker answered.
+        WM_SETTINGS_ACTIONS => {
+            take_actions(inner);
+            LRESULT(0)
+        }
         // #1105: the worker read the file the window opened on.
         WM_SETTINGS_OPENED => {
             take_open_read(inner);
@@ -1055,12 +1105,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
         }
         // The rail's background is the window's, not the list box's white.
-        WM_CTLCOLORLISTBOX => LRESULT(
-            windows::Win32::Graphics::Gdi::GetSysColorBrush(
-                windows::Win32::Graphics::Gdi::COLOR_3DFACE,
-            )
-            .0 as isize,
-        ),
+        WM_CTLCOLORLISTBOX => LRESULT(face_brush_now().0 as isize),
+        // #582: the title bar follows the theme from the first frame.
+        windows::Win32::UI::WindowsAndMessaging::WM_CREATE => {
+            apply_title_bar(hwnd);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        // #582: the window's own face and the labels on it (the status line),
+        // where Settings paints them (dark). Otherwise the class brush and the
+        // default colours, as before.
+        windows::Win32::UI::WindowsAndMessaging::WM_ERASEBKGND if edit_style().paints_face => {
+            erase_with_face(hwnd, wparam)
+        }
+        windows::Win32::UI::WindowsAndMessaging::WM_CTLCOLORSTATIC if edit_style().paints_face => {
+            answer_label_colors(windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut c_void))
+        }
         WM_SETTINGS_PAGE => {
             handle_page_request(inner, wparam.0, lparam.0);
             LRESULT(0)
@@ -1070,6 +1129,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_OLLAMA_STATUS => {
+            stop_checking_animation(inner);
             let section = inner.ollama_status.lock().ok().and_then(|g| g.clone());
             if let Some(section) = section {
                 apply_ollama_section(inner, &section);
@@ -1166,20 +1226,40 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             learn_timed_out(inner);
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == CHECK_TIMER_ID => {
+            tick_checking_animation(inner);
+            LRESULT(0)
+        }
         // #934: the text box colours (and the accent in them) are read once
         // per change, not per paint; repaint the boxes with the new ones.
         windows::Win32::UI::WindowsAndMessaging::WM_SETTINGCHANGE
         | windows::Win32::UI::WindowsAndMessaging::WM_SYSCOLORCHANGE
         | windows::Win32::UI::WindowsAndMessaging::WM_THEMECHANGED
         | WM_DWMCOLORIZATIONCOLORCHANGED_MSG => {
+            // #582: the erase repaints the painted face, so it is only asked
+            // for when the face was painted before or is now (light does not
+            // flicker more than it did).
+            let was_painted = edit_style().paints_face;
             invalidate_edit_style();
             invalidate_rail_style();
+            // The one owner of the theme resolves it again here; the title
+            // bar follows.
+            apply_title_bar(hwnd);
+            if let Ok(body) = GetDlgItem(Some(hwnd), ID_BODY) {
+                apply_body_scrollbar_theme(body);
+            }
+            let erase = if was_painted || edit_style().paints_face {
+                windows::Win32::Graphics::Gdi::RDW_ERASE
+            } else {
+                Default::default()
+            };
             let _ = RedrawWindow(
                 Some(hwnd),
                 None,
                 None,
                 windows::Win32::Graphics::Gdi::RDW_FRAME
                     | RDW_INVALIDATE
+                    | erase
                     | windows::Win32::Graphics::Gdi::RDW_ALLCHILDREN,
             );
             DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -1190,6 +1270,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             invalidate_rail_style();
             inner.closing = true;
             inner.alive.store(false, Ordering::SeqCst);
+            stop_checking_animation(inner);
             if inner.owns_itself {
                 OPEN_HWND.store(0, Ordering::SeqCst);
             }
@@ -1214,8 +1295,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 // queued for the main window, which would take it as a rebind.
                 // Free it unused.
                 drain_learned_messages();
-                // #876: a key still being checked is not written (it was not
-                // checked), and that is told like any other row left unsaved.
+                // #876: a key still being checked that the close did not save
+                // (a plain destroy, or its answer was already on the way) is
+                // not written, and that is told like any other row left unsaved.
                 for vendor in inner.key_checks.take_pending() {
                     if let Some(field) = key_field_of(vendor) {
                         inner.tracker.fail(field, commit::KEY_UNFINISHED);
@@ -1270,7 +1352,7 @@ fn handle_command(inner: &mut SettingsInner, id: i32, notify: u32) {
     // #1143: a combo whose list opens is no longer under the pointer.
     if notify == windows::Win32::UI::WindowsAndMessaging::CBN_DROPDOWN {
         if let Some(combo) = get_dlg_item(inner.hwnd, id) {
-            set_combo_hover(combo, false);
+            end_combo_hover(combo);
         }
     }
     match id {
@@ -1297,6 +1379,18 @@ fn handle_command(inner: &mut SettingsInner, id: i32, notify: u32) {
             }
         }
         ID_OPEN_CONFIG if notify == BN_CLICKED => open_config_file(inner),
+        ID_OPEN_ACTIONS if notify == BN_CLICKED => start_actions_job(inner, ActionsJob::Open),
+        ID_IMPORT_ACTION if notify == BN_CLICKED => {
+            send_command(inner, crate::app::SettingsCommand::ImportAction)
+        }
+        ID_EXPORT_ACTION if notify == BN_CLICKED => {
+            // Like the Pause button: a pending Change would eat the menu's keys.
+            if inner.learning.is_some() {
+                stop_learning(inner);
+                set_hotkey_status(inner.hwnd, "Cancelled. The shortcut is unchanged.");
+            }
+            start_actions_job(inner, ActionsJob::Export)
+        }
         ID_PULL_BUTTON if notify == BN_CLICKED => on_pull_button(inner),
         ID_RESET_PROMPT => {
             set_text(inner.prompt_edit, &prompt_to_edit(DEFAULT_PROMPT));
@@ -1370,6 +1464,14 @@ fn toggle_password(hwnd: HWND, checkbox_id: i32, edit_id: i32) {
     }
 }
 
+/// The Settings window's title (#828).
+const SETTINGS_TITLE: &str = "Wingman Settings";
+
+/// #828: the text scale as a percent ("125%"), the way Windows words it.
+fn text_scale_label(scale: f32) -> String {
+    format!("{}%", (clamp_text_scale(scale) * 100.0).round() as i32)
+}
+
 fn update_text_scale_label(hwnd: HWND) {
     let (Some(track), Some(label)) = (
         get_dlg_item(hwnd, ID_TEXT_SCALE_TRACK),
@@ -1379,7 +1481,7 @@ fn update_text_scale_label(hwnd: HWND) {
     };
     let pos = unsafe { SendMessageW(track, TBM_GETPOS, None, None).0 as i32 };
     let scale = clamp_text_scale(pos as f32 / 100.0);
-    set_text(label, &format!("{scale:.2}x"));
+    set_text(label, &text_scale_label(scale));
 }
 
 // ---------------------------------------------------------------------------
@@ -1406,6 +1508,9 @@ fn field_of_control(id: i32) -> Option<Field> {
         ID_GEMINI_MODEL => Field::GeminiModel,
         ID_GEMINI_EFFORT => Field::GeminiEffort,
         ID_OLLAMA_MODEL => Field::OllamaModel,
+        ID_KEY_MODE => Field::KeyMode,
+        ID_DOUBLE_PRESS => Field::DoublePressMs,
+        ID_CLICK_AWAY => Field::ClickAway,
         ID_AUTOSTART => Field::Autostart,
         ID_CARD_SECONDS => Field::CardSeconds,
         ID_TEXT_SCALE_TRACK => Field::TextScale,
@@ -1437,6 +1542,9 @@ fn control_of_field(field: Field) -> i32 {
         Field::PrimaryKey => ID_CHANGE_PRIMARY,
         Field::SecondaryKey => ID_CHANGE_SECONDARY,
         Field::PauseKey => ID_CHANGE_PAUSE,
+        Field::KeyMode => ID_KEY_MODE,
+        Field::DoublePressMs => ID_DOUBLE_PRESS,
+        Field::ClickAway => ID_CLICK_AWAY,
         Field::Autostart => ID_AUTOSTART,
         Field::CardSeconds => ID_CARD_SECONDS,
         Field::TextScale => ID_TEXT_SCALE_TRACK,
@@ -1468,7 +1576,7 @@ enum Trigger {
 fn trigger_of(field: Field) -> Trigger {
     match field {
         _ if field.is_text_box() => Trigger::Leave,
-        Field::Autostart | Field::Redact => Trigger::Click,
+        Field::Autostart | Field::Redact | Field::ClickAway => Trigger::Click,
         Field::TextScale => Trigger::Release,
         Field::PrimaryKey | Field::SecondaryKey | Field::PauseKey => Trigger::Capture,
         _ => Trigger::Select,
@@ -1506,6 +1614,7 @@ fn commit_focused(inner: &mut SettingsInner) {
 fn raw_text(raw: &RawForm, field: Field) -> &str {
     match field {
         Field::CardSeconds => &raw.card_seconds_text,
+        Field::DoublePressMs => &raw.double_press_text,
         _ => "",
     }
 }
@@ -1670,6 +1779,13 @@ fn start_key_check(inner: &mut SettingsInner, field: Field, index: usize, key: S
     let sync = inner.cloud_sync.clone();
     let alive = inner.alive.clone();
     let hwnd_raw = inner.hwnd.0 as isize;
+    let owner_raw = inner.owner.0 as isize;
+    let late_card = inner.key_seams.late_card;
+    // This check's claim: the close and this worker settle its answer once.
+    let claim = inner
+        .key_checks
+        .claim_of(index)
+        .unwrap_or_else(commit::new_claim);
     let job = move || {
         use crate::provider::model_list::KeyCheck;
         let mut full_list_owed = false;
@@ -1701,14 +1817,22 @@ fn start_key_check(inner: &mut SettingsInner, field: Field, index: usize, key: S
                 commit::KeyVerdict::Unchecked
             }
         };
-        post_while_open(&alive, || unsafe {
-            let _ = PostMessageW(
-                Some(HWND(hwnd_raw as *mut c_void)),
-                WM_KEY_CHECKED,
-                WPARAM(index),
-                LPARAM(commit::encode_verdict(generation, verdict)),
-            );
-        });
+        // #1130: the answer is the window's unless the close already saved
+        // this very key unchecked; then a refusal is told in a card by the app.
+        if commit::worker_claims(&claim) {
+            post_while_open(&alive, || unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd_raw as *mut c_void)),
+                    WM_KEY_CHECKED,
+                    WPARAM(index),
+                    LPARAM(commit::encode_verdict(generation, verdict)),
+                );
+            });
+        }
+        if commit::late_refusal(verdict, commit::closed_saved(&claim)) {
+            let (headline, detail) = commit::late_refusal_card(index);
+            let _ = late_card(owner_raw, headline, detail);
+        }
         // The verdict is out; now the rest of a list that goes on, which the
         // check did not wait for (#1140).
         if full_list_owed {
@@ -1778,6 +1902,39 @@ fn on_key_checked(
         return;
     }
     apply_field(inner, field, &raw, commit::verdict_note(verdict));
+}
+
+/// #1130: closing while a typed key is still out for checking saves that key
+/// unchecked, as a check that could not finish does (only a refusal blocks a
+/// key), so it is not lost. The check's claim decides who tells the user what
+/// the vendor says: the worker (a refusal after this is a card, `late_refusal`)
+/// or the window (the answer was already posted).
+fn save_checking_keys_unchecked(inner: &mut SettingsInner) {
+    for (index, key, claim) in inner.key_checks.snapshot() {
+        let Some(field) = key_field_of(index) else {
+            continue;
+        };
+        // The worker answered already: its message is on the way to a closing
+        // window, so the key is left to the destroy, which counts it as unsaved.
+        if !commit::close_claims(&claim) {
+            continue;
+        }
+        inner.key_checks.forget(index);
+        // From here the worker sees the window is gone.
+        inner.alive.store(false, Ordering::SeqCst);
+        let mut raw = read_raw_form(inner);
+        match index {
+            0 => raw.openai_key = key,
+            1 => raw.anthropic_key = key,
+            _ => raw.gemini_key = key,
+        }
+        apply_field(
+            inner,
+            field,
+            &raw,
+            commit::verdict_note(commit::KeyVerdict::Unchecked),
+        );
+    }
 }
 
 /// Whether the status line shows exactly `text`.
@@ -2292,6 +2449,7 @@ fn undo_last(inner: &mut SettingsInner) {
 fn text_pending(field: Field, text: &str, applied: &Config) -> bool {
     match field {
         Field::CardSeconds => text.trim() != applied.ui.card_seconds.to_string(),
+        Field::DoublePressMs => text.trim() != applied.hotkeys.double_press_ms.to_string(),
         Field::Prompt => prompt_from_edit(text) != prompt_from_edit(&applied.ui.prompt),
         Field::OpenAiKey => text != key_field_display(&applied.providers.openai.api_key),
         Field::AnthropicKey => text != key_field_display(&applied.providers.anthropic.api_key),
@@ -2451,6 +2609,21 @@ fn show_field(inner: &mut SettingsInner, field: Field, cfg: &Config) {
         Field::PauseKey => {
             inner.hotkeys.pause = cfg.hotkeys.pause;
             set_hotkey_labels(hwnd, &inner.hotkeys);
+        }
+        Field::KeyMode => combo_show(
+            hwnd,
+            ID_KEY_MODE,
+            key_mode_label(cfg.hotkeys.key_mode_value()),
+        ),
+        Field::DoublePressMs => {
+            if let Some(edit) = get_dlg_item(hwnd, ID_DOUBLE_PRESS) {
+                set_text(edit, &cfg.hotkeys.double_press_ms.to_string());
+            }
+        }
+        Field::ClickAway => {
+            if let Some(box_) = get_dlg_item(hwnd, ID_CLICK_AWAY) {
+                set_checkbox(box_, cfg.options.click_away_dismiss);
+            }
         }
         Field::Autostart => start_autostart(inner, AutostartJob::Read),
         Field::CardSeconds => {
@@ -2726,6 +2899,17 @@ const ID_ESCAPE: i32 = 159;
 const ID_ROW_DESC: i32 = 160;
 /// #877: the hairline above a row. Shared the same way.
 const ID_ROW_SEPARATOR: i32 = 161;
+/// #1152: the Actions page's buttons. Each asks the app for what the tray's
+/// item does (Open actions file has no tray item).
+const ID_OPEN_ACTIONS: i32 = 162;
+const ID_IMPORT_ACTION: i32 = 163;
+const ID_EXPORT_ACTION: i32 = 164;
+/// #393: the Wingman key's behaviour on a card (`hotkeys.key_mode`), its double
+/// press time (`hotkeys.double_press_ms`) and `options.click_away_dismiss`, in
+/// the key group on General. They apply at once like every other row.
+const ID_KEY_MODE: i32 = 165;
+const ID_DOUBLE_PRESS: i32 = 166;
+const ID_CLICK_AWAY: i32 = 167;
 const TB_ENDTRACK: u32 = 8;
 
 /// One cloud vendor's three rows on the Models page (#877): the ids of its
@@ -2785,7 +2969,10 @@ const CLOUD_ROWS: [CloudRows; 3] = [
 /// a screen reader says which one it is (#781, #877). Their text stays short,
 /// as it sits in a narrow column. Everything else is named by its own text or,
 /// for a box, by the title before it.
-const ACCESSIBLE_NAMES: [(i32, &str); 6] = [
+const ACCESSIBLE_NAMES: [(i32, &str); 9] = [
+    (ID_OPEN_ACTIONS, "Open your actions file"),
+    (ID_IMPORT_ACTION, "Import an action from a file"),
+    (ID_EXPORT_ACTION, "Export one of your actions to a file"),
     (ID_OPENAI_SHOW_KEY, "Show OpenAI key"),
     (ID_ANTHROPIC_SHOW_KEY, "Show Anthropic key"),
     (ID_GEMINI_SHOW_KEY, "Show Gemini key"),
@@ -2971,7 +3158,7 @@ const RAIL_NAME: &str = "Settings pages";
 
 /// The Actions page's note, in plain words. Import and export still live in
 /// the tray's Help group.
-const ACTIONS_NOTE: &str = "Actions are what Wingman does once you confirm: reply to an email, fill in a form, add a calendar event. Importing and exporting your own actions is in the tray menu, under Help.";
+const ACTIONS_NOTE: &str = "Actions are what Wingman does once you confirm: reply to an email, fill in a form, add a calendar event. You can write your own, and share them as files.";
 
 /// Every control id on each page, for the test that nothing is lost or listed
 /// twice. The window builds its pages with the same grouping (`Ctx::page`),
@@ -2992,6 +3179,9 @@ const PAGE_CONTROLS: [(Page, &[i32]); 5] = [
             ID_PAUSE_LABEL,
             ID_CHANGE_PAUSE,
             ID_HOTKEY_STATUS,
+            ID_KEY_MODE,
+            ID_DOUBLE_PRESS,
+            ID_CLICK_AWAY,
             ID_AUTOSTART,
             ID_CARD_SECONDS,
             ID_TEXT_SCALE_TRACK,
@@ -3040,7 +3230,15 @@ const PAGE_CONTROLS: [(Page, &[i32]); 5] = [
             ID_REQUIRE_TICK_FOR,
         ],
     ),
-    (Page::Actions, &[ID_ACTIONS_NOTE]),
+    (
+        Page::Actions,
+        &[
+            ID_ACTIONS_NOTE,
+            ID_OPEN_ACTIONS,
+            ID_IMPORT_ACTION,
+            ID_EXPORT_ACTION,
+        ],
+    ),
     (
         Page::Advanced,
         &[ID_PROMPT_TOGGLE, ID_PROMPT_EDIT, ID_RESET_PROMPT],
@@ -3130,6 +3328,9 @@ const ALL_CONTROL_IDS: &[(&str, i32)] = &[
     ("ID_REDACT_HINT", ID_REDACT_HINT),
     ("ID_RAIL", ID_RAIL),
     ("ID_ACTIONS_NOTE", ID_ACTIONS_NOTE),
+    ("ID_OPEN_ACTIONS", ID_OPEN_ACTIONS),
+    ("ID_IMPORT_ACTION", ID_IMPORT_ACTION),
+    ("ID_EXPORT_ACTION", ID_EXPORT_ACTION),
     ("ID_MODE", ID_MODE),
     ("ID_PAUSE_STATUS", ID_PAUSE_STATUS),
     ("ID_PAUSE_BUTTON", ID_PAUSE_BUTTON),
@@ -3142,6 +3343,9 @@ const ALL_CONTROL_IDS: &[(&str, i32)] = &[
     ("ID_ESCAPE", ID_ESCAPE),
     ("ID_ROW_DESC", ID_ROW_DESC),
     ("ID_ROW_SEPARATOR", ID_ROW_SEPARATOR),
+    ("ID_KEY_MODE", ID_KEY_MODE),
+    ("ID_DOUBLE_PRESS", ID_DOUBLE_PRESS),
+    ("ID_CLICK_AWAY", ID_CLICK_AWAY),
 ];
 
 // ---------------------------------------------------------------------------
@@ -3381,6 +3585,118 @@ fn forced_dpi() -> Option<u32> {
 
 fn to_px(dp: i32, dpi: u32) -> i32 {
     ((dp as i64 * dpi as i64 + 48) / 96) as i32
+}
+
+#[cfg(any(test, debug_assertions))]
+thread_local! {
+    /// The gallery's forced theme for this thread's Settings window, if any
+    /// (#582). A forced theme ignores the system and bypasses the dark gate.
+    static FORCED_THEME: std::cell::Cell<Option<crate::ui::theme::Theme>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Forces `theme` (or none) and drops the cached styles built under the old
+/// one, so the next paint resolves again.
+#[cfg(any(test, debug_assertions))]
+fn force_theme(theme: Option<crate::ui::theme::Theme>) {
+    FORCED_THEME.with(|f| f.set(theme));
+    unsafe {
+        invalidate_edit_style();
+        invalidate_rail_style();
+    }
+}
+
+/// What Settings draws with right now: the theme, the system colours that
+/// theme reads (high contrast), and whether the gallery forced it. Resolved
+/// once per change by [`edit_style`]; nothing else resolves the theme.
+#[derive(Debug, Clone, Copy)]
+struct Look {
+    theme: crate::ui::theme::Theme,
+    sys: crate::ui::theme::SysColors,
+    forced: bool,
+}
+
+/// Resolves the look: the forced theme (the gallery, which draws high contrast
+/// with Windows' black colours since it cannot switch the system), else the
+/// detected one, with dark gated off for real users (see
+/// `settings_theme::SETTINGS_DARK_ENABLED`).
+fn current_look() -> Look {
+    use crate::ui::theme::{detect_theme, SysColors};
+    #[cfg(any(test, debug_assertions))]
+    if let Some(theme) = FORCED_THEME.with(std::cell::Cell::get) {
+        let sys = if theme == crate::ui::theme::Theme::HighContrast {
+            crate::ui::theme::HC_BLACK
+        } else {
+            SysColors::read()
+        };
+        return Look {
+            theme,
+            sys,
+            forced: true,
+        };
+    }
+    Look {
+        theme: crate::ui::settings_theme::gate(
+            detect_theme(),
+            crate::ui::settings_theme::SETTINGS_DARK_ENABLED,
+        ),
+        sys: SysColors::read(),
+        forced: false,
+    }
+}
+
+/// Sets the title bar to the theme (`DWMWA_USE_IMMERSIVE_DARK_MODE`, documented
+/// since Windows 10 20H1). Left alone in high contrast, where the system draws
+/// the caption. A failure leaves the title bar as it was: the body is still
+/// right, so it fails safe. Light is only written back after a dark one was
+/// applied, so a light-only run never touches the attribute.
+unsafe fn apply_title_bar(hwnd: HWND) {
+    use windows::core::BOOL;
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+    thread_local! {
+        static DARK_APPLIED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if let Some(dark) = crate::ui::settings_theme::title_bar_dark(edit_style().look.theme) {
+        if !dark && !DARK_APPLIED.get() {
+            return;
+        }
+        DARK_APPLIED.set(dark);
+        let value = BOOL::from(dark);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &value as *const BOOL as *const c_void,
+            std::mem::size_of::<BOOL>() as u32,
+        );
+    }
+}
+
+/// Gives the body's own scrollbar the dark visual style in dark (#582), and
+/// takes it back when the theme leaves dark while Settings is open. Only the
+/// body: the spec measured the style to do nothing for edits, combos and the
+/// trackbar. The style is set on change only (creation, a theme message), never
+/// per paint. A failure leaves the stock bar, which is accessible. Light is
+/// only written back after a dark one was applied, so a light-only run never
+/// touches the window's theme.
+unsafe fn apply_body_scrollbar_theme(body: HWND) {
+    use windows::Win32::UI::Controls::SetWindowTheme;
+    thread_local! {
+        static DARK_APPLIED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if body.0.is_null() {
+        return;
+    }
+    let dark = crate::ui::settings_theme::scrollbar_is_dark(edit_style().look.theme);
+    if !dark && !DARK_APPLIED.get() {
+        return;
+    }
+    DARK_APPLIED.set(dark);
+    let class = wide_z(crate::ui::settings_theme::DARK_SCROLLBAR_CLASS);
+    let _ = if dark {
+        SetWindowTheme(body, PCWSTR(class.as_ptr()), PCWSTR::null())
+    } else {
+        SetWindowTheme(body, PCWSTR::null(), PCWSTR::null())
+    };
 }
 
 /// Below this the prompt box stops being usable; scroll rather than shrink
@@ -4152,21 +4468,23 @@ fn is_hint_id(id: i32) -> bool {
 }
 
 /// The text colour of the helper lines (#824, #972). Secondary text, never the
-/// disabled grey: `theme::LIGHT.text_dim` on the light button face, and the
-/// system's own button text in high contrast (where grey means disabled).
-/// Settings is drawn on the system face today; the dark-mode work swaps in
-/// the theme's tokens.
-fn hint_text_color(high_contrast: bool, btn_text: u32) -> u32 {
-    if high_contrast {
+/// disabled grey: the theme's `text_dim` token, and the system's own button
+/// text in high contrast (where grey means disabled).
+fn hint_text_color(
+    theme: crate::ui::theme::Theme,
+    tokens: &crate::ui::theme::Tokens,
+    btn_text: u32,
+) -> u32 {
+    if theme == crate::ui::theme::Theme::HighContrast {
         btn_text
     } else {
-        crate::ui::theme::LIGHT.text_dim
+        tokens.text_dim
     }
 }
 
 /// #934: the colours of a text box. Tokens in a normal theme, system colours in
-/// high contrast. Settings is drawn on the system face and does not follow
-/// dark mode yet, so a normal theme here is always the light one.
+/// high contrast. `theme` is the look's: light for a real window until dark
+/// ships (#582).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct EditColors {
     fill: u32,
@@ -4182,6 +4500,10 @@ struct EditColors {
     disabled_text: u32,
     /// #1109: a hovered combo's border (the system highlight in high contrast).
     hover_border: u32,
+    /// #1169: the row under the pointer or cursor in a dropped-open list (the
+    /// system highlight in high contrast), and the ink on it.
+    item_hover: u32,
+    item_text_hot: u32,
 }
 
 /// How far a disabled box's fill moves from the text box fill toward the
@@ -4189,27 +4511,36 @@ struct EditColors {
 const EDIT_DISABLED_FILL_PCT: u32 = 60;
 
 fn edit_colors(
-    high_contrast: bool,
+    theme: crate::ui::theme::Theme,
     sys: &crate::ui::theme::SysColors,
     accent: u32,
     face: u32,
 ) -> EditColors {
     use crate::ui::card_buttons::blend;
-    use crate::ui::theme::{menu_text_color, Theme, Tokens};
-    let theme = Theme::resolve(true, high_contrast);
+    use crate::ui::theme::{menu_hover_fill, menu_text_color, Theme, Tokens};
+    let high_contrast = theme == Theme::HighContrast;
     let t = Tokens::for_theme(theme, sys);
+    // Dark draws the control edge token (3:1); light keeps its hairline until
+    // light moves onto the new paint (spec: no change to light in this slice).
+    let edge = if theme == Theme::Dark {
+        t.control_border
+    } else {
+        t.border
+    };
+    // A list's rows lie on the text box fill, so the hover tint is taken from it.
+    let on_list = Tokens {
+        surface: t.control_fill,
+        ..t
+    };
     let (disabled_fill, disabled_border) = if high_contrast {
         // No tints in high contrast: the window colour, and GrayText ink.
         (sys.window, sys.gray_text)
     } else {
-        (
-            blend(t.control_fill, face, EDIT_DISABLED_FILL_PCT),
-            t.border,
-        )
+        (blend(t.control_fill, face, EDIT_DISABLED_FILL_PCT), edge)
     };
     EditColors {
         fill: t.control_fill,
-        border: t.border,
+        border: edge,
         text: t.text,
         focus_line: if high_contrast { sys.highlight } else { accent },
         face,
@@ -4219,8 +4550,10 @@ fn edit_colors(
         hover_border: if high_contrast {
             sys.highlight
         } else {
-            blend(t.border, t.text, EDIT_HOVER_BORDER_PCT)
+            blend(edge, t.text, EDIT_HOVER_BORDER_PCT)
         },
+        item_hover: menu_hover_fill(theme, &on_list, sys),
+        item_text_hot: menu_text_color(theme, &on_list, sys, true, false),
     }
 }
 
@@ -4248,20 +4581,6 @@ thread_local! {
     static EDIT_STYLE_BUILDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-/// The colours for a text box right now. Reads the registry (the accent), so
-/// only [`edit_style`] calls it.
-unsafe fn current_edit_colors() -> EditColors {
-    use crate::ui::theme::{SysColors, Theme, LIGHT};
-    use windows::Win32::Graphics::Gdi::{GetSysColor, COLOR_3DFACE};
-    let high_contrast = crate::ui::card_buttons::system_high_contrast().is_some();
-    edit_colors(
-        high_contrast,
-        &SysColors::read(),
-        crate::ui::card_buttons::system_accent(Theme::Light, LIGHT.surface),
-        GetSysColor(COLOR_3DFACE),
-    )
-}
-
 /// The focus line of a text box `w` by `h` px: along the bottom, between the
 /// rounded corners, as thick as Windows 11's 2 dp accent underline. The
 /// bottom border row is part of it, so the line reads as the border turning
@@ -4286,12 +4605,26 @@ const WM_DWMCOLORIZATIONCOLORCHANGED_MSG: u32 = 0x0320;
 /// back. Owned here and freed by [`invalidate_edit_style`].
 #[derive(Clone, Copy)]
 struct EditStyle {
+    /// #582: the one place the theme is resolved; the rail, the divider, the
+    /// title bar and the colour messages all read it from here.
+    look: Look,
+    /// Whether Settings fills its own face (dark, or the gallery's forced high
+    /// contrast). False means the system draws it, as before.
+    paints_face: bool,
+    /// The window face: the surface token where Settings paints it, else the
+    /// system's.
+    face: u32,
+    face_brush: windows::Win32::Graphics::Gdi::HBRUSH,
+    /// The helper lines' ink (#824, #972).
+    hint_text: u32,
     colors: EditColors,
     brush: windows::Win32::Graphics::Gdi::HBRUSH,
     disabled_brush: windows::Win32::Graphics::Gdi::HBRUSH,
     /// The line between rows (#877): the border token, or the system's window
     /// text in high contrast.
     hairline_brush: windows::Win32::Graphics::Gdi::HBRUSH,
+    /// The hovered row of a combo's drop list (#1169).
+    item_hover_brush: windows::Win32::Graphics::Gdi::HBRUSH,
 }
 
 thread_local! {
@@ -4301,19 +4634,42 @@ thread_local! {
 /// The cached style, built on first use after a theme change. Painting and
 /// colour messages run on the UI thread, so they never reach the registry.
 unsafe fn edit_style() -> EditStyle {
-    use windows::Win32::Graphics::Gdi::CreateSolidBrush;
+    use crate::ui::settings_theme::{face_color, paints_face};
+    use crate::ui::theme::{Theme, Tokens};
+    use windows::Win32::Graphics::Gdi::{
+        CreateSolidBrush, GetSysColor, COLOR_3DFACE, COLOR_BTNTEXT,
+    };
     if let Some(style) = EDIT_STYLE.get() {
         return style;
     }
     #[cfg(test)]
     EDIT_STYLE_BUILDS.set(EDIT_STYLE_BUILDS.get() + 1);
-    let colors = current_edit_colors();
+    let look = current_look();
+    let tokens = Tokens::for_theme(look.theme, &look.sys);
+    let face = face_color(look.theme, look.forced, &tokens, GetSysColor(COLOR_3DFACE));
+    let accent = if look.theme == Theme::HighContrast {
+        face
+    } else {
+        crate::ui::card_buttons::system_accent(look.theme, tokens.surface)
+    };
+    let colors = edit_colors(look.theme, &look.sys, accent, face);
+    let btn_text = if look.forced {
+        look.sys.window_text
+    } else {
+        GetSysColor(COLOR_BTNTEXT)
+    };
     let solid = |c: u32| CreateSolidBrush(windows::Win32::Foundation::COLORREF(c));
     let style = EditStyle {
+        look,
+        paints_face: paints_face(look.theme, look.forced),
+        face,
+        face_brush: solid(face),
+        hint_text: hint_text_color(look.theme, &tokens, btn_text),
         colors,
         brush: solid(colors.fill),
         disabled_brush: solid(colors.disabled_fill),
         hairline_brush: solid(colors.border),
+        item_hover_brush: solid(colors.item_hover),
     };
     EDIT_STYLE.set(Some(style));
     style
@@ -4323,9 +4679,11 @@ unsafe fn edit_style() -> EditStyle {
 /// on a theme, accent or system colour change, and when Settings closes.
 unsafe fn invalidate_edit_style() {
     if let Some(style) = EDIT_STYLE.take() {
+        let _ = DeleteObject(HGDIOBJ(style.face_brush.0));
         let _ = DeleteObject(HGDIOBJ(style.brush.0));
         let _ = DeleteObject(HGDIOBJ(style.disabled_brush.0));
         let _ = DeleteObject(HGDIOBJ(style.hairline_brush.0));
+        let _ = DeleteObject(HGDIOBJ(style.item_hover_brush.0));
     }
 }
 
@@ -4355,6 +4713,76 @@ unsafe fn answer_edit_colors(hdc: windows::Win32::Graphics::Gdi::HDC, disabled: 
     SetTextColor(hdc, COLORREF(ink));
     SetBkColor(hdc, COLORREF(fill));
     LRESULT(brush.0 as isize)
+}
+
+/// The brush the window's face is, for the controls it shows through: the
+/// surface token where Settings paints its face (#582), else the system's.
+unsafe fn face_brush_now() -> windows::Win32::Graphics::Gdi::HBRUSH {
+    let style = edit_style();
+    if style.paints_face {
+        style.face_brush
+    } else {
+        windows::Win32::Graphics::Gdi::GetSysColorBrush(windows::Win32::Graphics::Gdi::COLOR_3DFACE)
+    }
+}
+
+/// Answers a label's colour request when Settings paints its own face: the
+/// text token on a transparent background, with the face brush behind it. The
+/// caller only asks while `paints_face` is set, so light and the system's high
+/// contrast keep the default answer.
+unsafe fn answer_label_colors(hdc: windows::Win32::Graphics::Gdi::HDC) -> LRESULT {
+    use windows::Win32::Foundation::COLORREF;
+    use windows::Win32::Graphics::Gdi::{SetBkMode, SetTextColor, TRANSPARENT};
+    let style = edit_style();
+    SetTextColor(hdc, COLORREF(style.colors.text));
+    SetBkMode(hdc, TRANSPARENT);
+    LRESULT(face_brush_now().0 as isize)
+}
+
+/// `WM_NOTIFY` from a child when Settings paints its own look (#582): a push
+/// button, checkbox or the trackbar asks before painting (`NM_CUSTOMDRAW`, common controls
+/// v6) and is drawn from the tokens. Everything else, and every notification
+/// while the system draws (light, real high contrast), gets `None` and the
+/// default answer, exactly as before. The brush and colours are the cached
+/// style's, so nothing is created per message.
+unsafe fn answer_button_draw(hwnd: HWND, lparam: LPARAM) -> Option<LRESULT> {
+    use crate::ui::settings_buttons::{handle_custom_draw, Palette, NM_CUSTOMDRAW_CODE};
+    let style = edit_style();
+    if !style.paints_face || lparam.0 == 0 {
+        return None;
+    }
+    let header = &*(lparam.0 as *const windows::Win32::UI::Controls::NMHDR);
+    if header.code != NM_CUSTOMDRAW_CODE {
+        return None;
+    }
+    let palette = Palette::new(style.look.theme, &style.look.sys, style.colors.focus_line);
+    // #582 slice 4: the trackbar answers for itself; anything else is a button.
+    if let Some(answer) =
+        crate::ui::settings_trackbar::handle_custom_draw(lparam, dpi_for(hwnd), &palette)
+    {
+        return Some(LRESULT(answer));
+    }
+    Some(LRESULT(handle_custom_draw(
+        lparam,
+        dpi_for(hwnd),
+        &palette,
+        style.face_brush,
+    )))
+}
+
+/// `WM_ERASEBKGND` when Settings paints its own face: fills the client area
+/// with the face colour. The class brush is the system face, which would show
+/// light in dark.
+unsafe fn erase_with_face(hwnd: HWND, wparam: WPARAM) -> LRESULT {
+    let mut rc = windows::Win32::Foundation::RECT::default();
+    if GetClientRect(hwnd, &mut rc).is_ok() {
+        windows::Win32::Graphics::Gdi::FillRect(
+            windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut c_void),
+            &rc,
+            face_brush_now(),
+        );
+    }
+    LRESULT(1)
 }
 
 /// Draws a text box's frame onto `hdc` (#934): the Windows 11 look of a
@@ -4587,11 +5015,9 @@ fn footer_divider_rect(client_w_px: i32, client_h_px: i32, dpi: u32) -> (i32, i3
 
 /// #935: the divider's colour: the hairline token of the current theme, which
 /// is the system's window text in high contrast, where a pale hairline would
-/// not show. Settings does not follow dark mode yet, so a normal theme here is
-/// the light one (as for the text boxes).
-fn footer_divider_color(high_contrast: bool, sys: &crate::ui::theme::SysColors) -> u32 {
-    use crate::ui::theme::{Theme, Tokens};
-    Tokens::for_theme(Theme::resolve(true, high_contrast), sys).border
+/// not show.
+fn footer_divider_color(theme: crate::ui::theme::Theme, sys: &crate::ui::theme::SysColors) -> u32 {
+    crate::ui::theme::Tokens::for_theme(theme, sys).border
 }
 
 /// Paints the footer divider (#935). The class background has already filled
@@ -4604,8 +5030,8 @@ unsafe fn paint_footer_divider(hwnd: HWND) {
     let hdc = BeginPaint(hwnd, &mut ps);
     let mut rc = windows::Win32::Foundation::RECT::default();
     if GetClientRect(hwnd, &mut rc).is_ok() {
-        let high_contrast = crate::ui::card_buttons::system_high_contrast().is_some();
-        let ink = footer_divider_color(high_contrast, &crate::ui::theme::SysColors::read());
+        let look = edit_style().look;
+        let ink = footer_divider_color(look.theme, &look.sys);
         let (l, t, r, b) =
             footer_divider_rect(rc.right - rc.left, rc.bottom - rc.top, dpi_for(hwnd));
         let brush = CreateSolidBrush(windows::Win32::Foundation::COLORREF(ink));
@@ -4629,6 +5055,12 @@ unsafe extern "system" fn body_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // #582: push buttons and checkboxes draw from the tokens in dark.
+    if msg == windows::Win32::UI::WindowsAndMessaging::WM_NOTIFY {
+        if let Some(answer) = answer_button_draw(hwnd, lparam) {
+            return answer;
+        }
+    }
     match msg {
         WM_COMMAND | WM_HSCROLL => {
             let parent = GetParent(hwnd).unwrap_or_default();
@@ -4642,16 +5074,18 @@ unsafe extern "system" fn body_wndproc(
         windows::Win32::UI::WindowsAndMessaging::WM_CTLCOLORSTATIC
             if is_hint_id(GetDlgCtrlID(HWND(lparam.0 as *mut c_void))) =>
         {
-            use windows::Win32::Graphics::Gdi::{
-                GetSysColor, GetSysColorBrush, SetBkMode, SetTextColor, COLOR_3DFACE,
-                COLOR_BTNTEXT, TRANSPARENT,
-            };
+            use windows::Win32::Graphics::Gdi::{SetBkMode, SetTextColor, TRANSPARENT};
             let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut c_void);
-            let high_contrast = crate::ui::card_buttons::system_high_contrast().is_some();
-            let ink = hint_text_color(high_contrast, GetSysColor(COLOR_BTNTEXT));
-            SetTextColor(hdc, windows::Win32::Foundation::COLORREF(ink));
+            SetTextColor(
+                hdc,
+                windows::Win32::Foundation::COLORREF(edit_style().hint_text),
+            );
             SetBkMode(hdc, TRANSPARENT);
-            LRESULT(GetSysColorBrush(COLOR_3DFACE).0 as isize)
+            LRESULT(face_brush_now().0 as isize)
+        }
+        // #582: the body's own face, where Settings paints it (dark).
+        windows::Win32::UI::WindowsAndMessaging::WM_ERASEBKGND if edit_style().paints_face => {
+            erase_with_face(hwnd, wparam)
         }
         // #877: a hairline is a one pixel static filled with the border token.
         windows::Win32::UI::WindowsAndMessaging::WM_CTLCOLORSTATIC
@@ -4673,6 +5107,12 @@ unsafe extern "system" fn body_wndproc(
                 windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut c_void),
                 true,
             )
+        }
+        // #582: every other label (and a group box's caption) in the text
+        // token on the painted face. Light and the system's high contrast take
+        // the default answer, as before.
+        windows::Win32::UI::WindowsAndMessaging::WM_CTLCOLORSTATIC if edit_style().paints_face => {
+            answer_label_colors(windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut c_void))
         }
         WM_VSCROLL => {
             let si = body_scroll_info(hwnd);
@@ -5279,6 +5719,7 @@ impl Ctx {
                         COMBO_SUBCLASS_ID,
                         0,
                     );
+                    subclass_combo_list(hwnd);
                 }
             }
             if class == WC_EDIT {
@@ -5671,6 +6112,7 @@ fn spawn_cloud_models_fetch(
             hwnd,
             index,
             key.clone(),
+            true,
             slots.clone(),
             sync.clone(),
             alive.clone(),
@@ -5688,6 +6130,10 @@ struct CloudSync {
     /// key field with the same key does not fetch again, and a failed fetch
     /// is retried on the next focus-out.
     fetched_keys: std::sync::Mutex<[String; 3]>,
+    /// The newest fetch number each vendor's list was saved to disk for
+    /// (#585). Held while the file is written, so the newer list wins. The UI
+    /// thread never takes it, so a slow disk cannot stall it.
+    saved_generation: std::sync::Mutex<[u64; 3]>,
 }
 
 /// Whether a worker holding `mine` is still the newest for its vendor.
@@ -5772,16 +6218,41 @@ fn fetch_for_typed_key(inner: &mut SettingsInner, index: usize) {
         inner.hwnd,
         index,
         key,
+        false,
         inner.cloud_models.clone(),
         inner.cloud_sync.clone(),
         inner.alive.clone(),
     );
 }
 
+/// Keeps a saved list for vendor `index` while nothing better is there: not
+/// over a fetched list, and not when a newer fetch has started. Does not mark
+/// a key as fetched, so a failed refresh is still retried. Returns whether it
+/// stored.
+fn store_cached_list(
+    slots: &CloudModels,
+    sync: &CloudSync,
+    index: usize,
+    mine: u64,
+    ids: Vec<String>,
+) -> bool {
+    let Ok(mut guard) = slots.lock() else {
+        return false;
+    };
+    if !is_current_generation(sync.generation[index].load(Ordering::SeqCst), mine)
+        || guard[index].is_some()
+    {
+        return false;
+    }
+    guard[index] = Some(ids);
+    true
+}
+
 fn spawn_one_cloud_fetch(
     hwnd: HWND,
     index: usize,
     key: String,
+    use_cache: bool,
     slots: CloudModels,
     sync: std::sync::Arc<CloudSync>,
     alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -5792,6 +6263,22 @@ fn spawn_one_cloud_fetch(
     let _ = std::thread::Builder::new()
         .name("settings-cloud-models".into())
         .spawn(move || {
+            // #585: the saved list first, so the dropdown is full before the
+            // network answers. The vendor is asked again either way.
+            if use_cache {
+                if let Some(ids) = crate::provider::model_cache::load(vendor) {
+                    if store_cached_list(&slots, &sync, index, mine, ids) {
+                        post_while_open(&alive, || unsafe {
+                            let _ = PostMessageW(
+                                Some(HWND(hwnd_raw as *mut c_void)),
+                                WM_CLOUD_MODELS,
+                                WPARAM(index),
+                                LPARAM(0),
+                            );
+                        });
+                    }
+                }
+            }
             let ids = match crate::provider::model_list::fetch(vendor, &key) {
                 Ok(ids) => ids,
                 Err(_) => {
@@ -5805,6 +6292,8 @@ fn spawn_one_cloud_fetch(
                     return;
                 }
             };
+            // A failed fetch returned above and left the last good list (the
+            // slot and the saved copy) as it was.
             if !store_fetched_list(&slots, &sync, index, mine, &key, ids) {
                 return;
             }
@@ -5823,6 +6312,9 @@ fn spawn_one_cloud_fetch(
 /// started while this one ran: its result wins, so this one is dropped. The check
 /// and the store happen under one lock, so an older worker cannot pass the check
 /// and then store after a newer one finished (#678). Returns whether it stored.
+///
+/// An accepted list is also saved to disk (#585), after the slots lock is
+/// released (the UI thread takes that lock). Called from worker threads only.
 fn store_fetched_list(
     slots: &CloudModels,
     sync: &CloudSync,
@@ -5831,19 +6323,36 @@ fn store_fetched_list(
     key: &str,
     ids: Vec<String>,
 ) -> bool {
-    let Ok(mut guard) = slots.lock() else {
-        return false;
-    };
-    if !is_current_generation(sync.generation[index].load(Ordering::SeqCst), mine) {
-        return false;
+    let saved = ids.clone();
+    {
+        let Ok(mut guard) = slots.lock() else {
+            return false;
+        };
+        if !is_current_generation(sync.generation[index].load(Ordering::SeqCst), mine) {
+            return false;
+        }
+        guard[index] = Some(ids);
+        // The fetched-key record is written under the same slots lock (always
+        // slots first, then keys), so it cannot go stale.
+        if let Ok(mut keys) = sync.fetched_keys.lock() {
+            keys[index] = key.trim().to_string();
+        }
     }
-    guard[index] = Some(ids);
-    // The fetched-key record is written under the same slots lock (always slots
-    // first, then keys), so it cannot go stale.
-    if let Ok(mut keys) = sync.fetched_keys.lock() {
-        keys[index] = key.trim().to_string();
-    }
+    save_accepted_list(sync, index, mine, &saved);
     true
+}
+
+/// Saves an accepted list to disk unless a newer fetch's list was saved
+/// already, so the newer list wins even when the workers finish out of order.
+fn save_accepted_list(sync: &CloudSync, index: usize, mine: u64, ids: &[String]) {
+    let Ok(mut saved) = sync.saved_generation.lock() else {
+        return;
+    };
+    if saved[index] > mine {
+        return;
+    }
+    crate::provider::model_cache::store(CLOUD_VENDORS[index], ids);
+    saved[index] = mine;
 }
 
 /// Runs `post` only while the Settings window is still open (#569). `alive`
@@ -6616,22 +7125,31 @@ const WM_PAUSE_MENU: u32 = 0x8000 + 0x873;
 /// window's state: the owner is copied first, and nothing of the state is read
 /// after the menu, which may have outlived the window.
 unsafe fn run_pause_menu(hwnd: HWND) {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreatePopupMenu, DestroyMenu, IsWindow, TrackPopupMenu, MF_STRING,
-        TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
-    };
     let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const SettingsInner;
     if state.is_null() {
         return;
     }
     let owner = (*state).owner;
-    let Some(button) = get_dlg_item(hwnd, ID_PAUSE_BUTTON) else {
+    let labels: Vec<String> = PAUSE_MENU.iter().map(|(_, l)| l.to_string()).collect();
+    let Some(i) = pick_from_menu(hwnd, ID_PAUSE_BUTTON, &labels) else {
         return;
     };
-    let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
-        return;
+    if let Some((choice, _)) = PAUSE_MENU.get(i) {
+        send_command_to(hwnd, owner, crate::app::SettingsCommand::Pause(*choice));
+    }
+}
+
+/// A small menu under the button `button_id` with one item per label; the
+/// index picked, or `None` when it was dismissed or the window closed while
+/// the menu was up. Holds no borrow of the window's state.
+unsafe fn pick_from_menu(hwnd: HWND, button_id: i32, labels: &[String]) -> Option<usize> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, CreatePopupMenu, DestroyMenu, IsWindow, TrackPopupMenu, MF_STRING,
+        TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
     };
-    for (i, (_, label)) in PAUSE_MENU.iter().enumerate() {
+    let button = get_dlg_item(hwnd, button_id)?;
+    let menu = unsafe { CreatePopupMenu() }.ok()?;
+    for (i, label) in labels.iter().enumerate() {
         let text = wide_z(label);
         unsafe {
             let _ = AppendMenuW(menu, MF_STRING, i + 1, PCWSTR(text.as_ptr()));
@@ -6655,19 +7173,181 @@ unsafe fn run_pause_menu(hwnd: HWND) {
     }
     // A Quit while the menu was up closed the window: say nothing to it.
     if !IsWindow(Some(hwnd)).as_bool() {
-        return;
+        return None;
     }
-    let choice = usize::try_from(picked.0)
+    usize::try_from(picked.0)
         .ok()
         .and_then(|n| n.checked_sub(1))
-        .and_then(|i| PAUSE_MENU.get(i));
-    if let Some((choice, _)) = choice {
-        send_command_to(hwnd, owner, crate::app::SettingsCommand::Pause(*choice));
+        .filter(|i| *i < labels.len())
+}
+
+/// Posted by the Export button to the window itself, once the worker has the
+/// list of actions to offer (#1152). Same reason as [`WM_PAUSE_MENU`].
+const WM_EXPORT_MENU: u32 = 0x8000 + 0x874;
+
+/// The Export menu: the user's actions under the button; the pick goes to the
+/// app, which asks for the file name. The list is copied out before the menu.
+unsafe fn run_export_menu(hwnd: HWND) {
+    let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const SettingsInner;
+    if state.is_null() {
+        return;
+    }
+    let owner = (*state).owner;
+    let choices = (*state).export_choices.clone();
+    let labels: Vec<String> = choices.iter().map(|(_, name)| menu_label(name)).collect();
+    let Some(i) = pick_from_menu(hwnd, ID_EXPORT_ACTION, &labels) else {
+        return;
+    };
+    let Some((id, _)) = choices.into_iter().nth(i) else {
+        return;
+    };
+    if owner.0.is_null() {
+        return;
+    }
+    if !crate::app::post_export_pick(owner.0 as isize, id) {
+        say(hwnd, ID_VALIDATION_MESSAGE, MAIN_WINDOW_GONE);
+    }
+}
+
+/// A menu item's text with each `&` doubled, so a name shows as written.
+fn menu_label(name: &str) -> String {
+    name.replace('&', "&&")
+}
+
+const MAIN_WINDOW_GONE: &str = "Wingman's main window is not running.";
+
+/// What the Actions page's worker can be asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActionsJob {
+    /// Find the actions file, to open it.
+    Open,
+    /// List the actions the user wrote, for the Export menu.
+    Export,
+}
+
+/// What the worker found. The window acts on it: the shell and the menu are
+/// not for a worker thread.
+enum ActionsDone {
+    OpenPath(std::path::PathBuf),
+    Say(String),
+    Export(Result<Vec<(String, String)>, String>),
+}
+
+type ActionsSlot = std::sync::Arc<std::sync::Mutex<Option<ActionsDone>>>;
+
+/// Shown when there is no actions file yet (rule 7: a line, not a no-op).
+const NO_ACTIONS_FILE: &str = "There is no actions file yet. Import an action to start one.";
+const OPEN_ACTIONS_FAILED: &str = "Could not open the actions file.";
+const NO_ACTIONS_TO_EXPORT: &str =
+    "You have not written any actions yet, so there is nothing to export.";
+const ACTIONS_NOT_STARTED: &str = "Could not start. Try again.";
+
+/// The worker's whole job (#1152): the only place the Actions page reads the disk.
+fn run_actions_job(job: ActionsJob) -> ActionsDone {
+    match job {
+        ActionsJob::Open => match crate::actions::path() {
+            Ok(path) if path.exists() => ActionsDone::OpenPath(path),
+            Ok(_) => ActionsDone::Say(NO_ACTIONS_FILE.to_string()),
+            Err(_) => ActionsDone::Say(OPEN_ACTIONS_FAILED.to_string()),
+        },
+        ActionsJob::Export => ActionsDone::Export(
+            crate::actions::load_actions()
+                .map(|all| crate::actions::share::export_candidates(&all))
+                .map_err(|e| format!("{e:#}")),
+        ),
+    }
+}
+
+/// What the Export button does with the worker's list.
+#[derive(Debug, PartialEq, Eq)]
+enum ExportOutcome {
+    Menu(Vec<(String, String)>),
+    Say(String),
+}
+
+fn export_outcome(list: Result<Vec<(String, String)>, String>) -> ExportOutcome {
+    match list {
+        Ok(list) if list.is_empty() => ExportOutcome::Say(NO_ACTIONS_TO_EXPORT.to_string()),
+        Ok(list) => ExportOutcome::Menu(list),
+        Err(e) => ExportOutcome::Say(format!("Could not read your actions: {e}")),
+    }
+}
+
+/// Hands `job` to a worker thread; the answer comes back as
+/// `WM_SETTINGS_ACTIONS`. One at a time: a click while one runs does nothing,
+/// as the line it will print is on its way.
+fn start_actions_job(inner: &mut SettingsInner, job: ActionsJob) {
+    if inner.closing || inner.actions_busy.load(Ordering::SeqCst) {
+        return;
+    }
+    inner.actions_busy.store(true, Ordering::SeqCst);
+    let slot = inner.actions_slot.clone();
+    let alive = inner.alive.clone();
+    let busy = inner.actions_busy.clone();
+    let hwnd = inner.hwnd.0 as isize;
+    let spawned = std::thread::Builder::new()
+        .name("settings-actions".into())
+        .spawn(move || {
+            let done = run_actions_job(job);
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(done);
+            }
+            let mut posted = false;
+            post_while_open(&alive, || {
+                posted = unsafe {
+                    PostMessageW(
+                        Some(HWND(hwnd as *mut c_void)),
+                        WM_SETTINGS_ACTIONS,
+                        WPARAM(0),
+                        LPARAM(0),
+                    )
+                }
+                .is_ok();
+            });
+            // Nobody will answer: free the page for the next click.
+            if !posted {
+                busy.store(false, Ordering::SeqCst);
+            }
+        });
+    if spawned.is_err() {
+        inner.actions_busy.store(false, Ordering::SeqCst);
+        say(inner.hwnd, ID_VALIDATION_MESSAGE, ACTIONS_NOT_STARTED);
+    }
+}
+
+/// The worker's answer: open the file, say what is wrong, or ask the window to
+/// show the Export menu (not from here: this runs in the window's handler).
+fn take_actions(inner: &mut SettingsInner) {
+    inner.actions_busy.store(false, Ordering::SeqCst);
+    let Some(done) = inner.actions_slot.lock().ok().and_then(|mut g| g.take()) else {
+        return;
+    };
+    if inner.closing {
+        return;
+    }
+    match done {
+        ActionsDone::OpenPath(path) => {
+            if !open_url(&path.to_string_lossy()) {
+                say(inner.hwnd, ID_VALIDATION_MESSAGE, OPEN_ACTIONS_FAILED);
+            }
+        }
+        ActionsDone::Say(line) => say(inner.hwnd, ID_VALIDATION_MESSAGE, &line),
+        ActionsDone::Export(list) => match export_outcome(list) {
+            ExportOutcome::Say(line) => say(inner.hwnd, ID_VALIDATION_MESSAGE, &line),
+            ExportOutcome::Menu(list) => {
+                inner.export_choices = list;
+                unsafe {
+                    let _ = PostMessageW(Some(inner.hwnd), WM_EXPORT_MENU, WPARAM(0), LPARAM(0));
+                }
+            }
+        },
     }
 }
 
 /// Width of the "Open config file" button, in dp (#823).
 const OPEN_CONFIG_W: i32 = 120;
+/// #1152: the width of the Actions page's buttons, in dp.
+const ACTIONS_BUTTON_W: i32 = 140;
 /// #874: the width of "Add another provider".
 const ADD_PROVIDER_W: i32 = 170;
 
@@ -6706,6 +7386,56 @@ fn open_url(url: &str) -> bool {
 
 /// What the Ollama status shows until the probe reports (#527, #568).
 const OLLAMA_CHECKING_TEXT: &str = "Checking Ollama...";
+
+/// #828: the timer that moves the dots of [`OLLAMA_CHECKING_TEXT`] while the
+/// check runs. Set when the window opens, killed when the result arrives or
+/// the window closes, so nothing ticks once the check is done (AGENTS.md
+/// rule 5).
+const CHECK_TIMER_ID: usize = 0x346;
+const CHECK_TIMER_MS: u32 = 400;
+
+/// The cue's text for `frame`: one, two or three dots. Frame 2 is the static
+/// text the window is built with.
+fn checking_text(frame: usize) -> String {
+    format!("Checking Ollama{}", ".".repeat(frame % 3 + 1))
+}
+
+/// True for any frame of the cue, so a tick never overwrites another message
+/// (a started fix, a result).
+fn is_checking_text(text: &str) -> bool {
+    text.strip_prefix("Checking Ollama")
+        .is_some_and(|dots| matches!(dots, "." | ".." | "..."))
+}
+
+/// Starts the cue unless the user turned client-area animation off (then the
+/// static text stays).
+fn start_checking_animation(inner: &mut SettingsInner, animate: bool) {
+    if !animate || inner.checking_frame.is_some() {
+        return;
+    }
+    inner.checking_frame = Some(2);
+    unsafe { SetTimer(Some(inner.hwnd), CHECK_TIMER_ID, CHECK_TIMER_MS, None) };
+}
+
+fn tick_checking_animation(inner: &mut SettingsInner) {
+    let Some(frame) = inner.checking_frame else {
+        let _ = unsafe { KillTimer(Some(inner.hwnd), CHECK_TIMER_ID) };
+        return;
+    };
+    let next = (frame + 1) % 3;
+    inner.checking_frame = Some(next);
+    if let Some(status) = get_dlg_item(inner.hwnd, ID_OLLAMA_STATUS) {
+        if is_checking_text(&get_text(status)) {
+            set_text(status, &checking_text(next));
+        }
+    }
+}
+
+fn stop_checking_animation(inner: &mut SettingsInner) {
+    if inner.checking_frame.take().is_some() {
+        let _ = unsafe { KillTimer(Some(inner.hwnd), CHECK_TIMER_ID) };
+    }
+}
 
 /// The most characters the two-row Ollama status label shows without
 /// clipping, with room to spare for word wrapping (#527). Optional parts
@@ -6887,6 +7617,7 @@ fn build_ui_recorded(
     // controls made last are the last stops.
     let rail = create_rail(hwnd, instance, dpi, font);
     let body = create_body(hwnd, instance, dpi);
+    unsafe { apply_body_scrollbar_theme(body) };
     let ctx = Ctx {
         parent: std::cell::Cell::new(if body.0.is_null() { hwnd } else { body }),
         page: std::cell::Cell::new(None),
@@ -7287,6 +8018,54 @@ fn build_ui_recorded(
 
     r.ctl_w = CONTROL_W;
 
+    // #393: what the Wingman key does while a card is showing. Each row applies
+    // at once and the key reads the setting on every press, so no restart.
+    let g = ctx.begin_row(&mut r, "Wingman ke&y on a card", 0, 0);
+    let key_mode = ctx.create(
+        WC_COMBOBOX,
+        "",
+        combo_style,
+        0,
+        r.control_x(),
+        g.control_y(),
+        CONTROL_W,
+        ROW_H * 5,
+        ID_KEY_MODE,
+    );
+    for label in KEY_MODE_LABELS {
+        combo_add(key_mode, label);
+    }
+    combo_select(key_mode, key_mode_label(config.hotkeys.key_mode_value()));
+    ctx.end_row(&mut r, &g, None);
+
+    let g = ctx.begin_row(&mut r, DOUBLE_PRESS_LABEL, 0, 1);
+    ctx.create(
+        WC_EDIT,
+        &config.hotkeys.double_press_ms.to_string(),
+        (ES_NUMBER | ES_AUTOHSCROLL) as u32,
+        WS_EX_CLIENTEDGE,
+        r.control_x(),
+        g.control_y(),
+        CARD_SECONDS_EDIT_W,
+        ROW_H,
+        ID_DOUBLE_PRESS,
+    );
+    ctx.create(
+        WC_STATIC,
+        DOUBLE_PRESS_UNIT,
+        0,
+        0,
+        r.control_x() + CARD_SECONDS_EDIT_W + COL_GAP / 2,
+        g.control_y(),
+        CONTROL_W - CARD_SECONDS_EDIT_W - COL_GAP / 2,
+        ROW_H,
+        0,
+    );
+    ctx.end_row(&mut r, &g, Some((DOUBLE_PRESS_NOTE, ID_ROW_DESC)));
+
+    let click_away = ctx.check_row(&mut r, CLICK_AWAY_LABEL, ID_CLICK_AWAY, None, 0);
+    set_checkbox(click_away, config.options.click_away_dismiss);
+
     // Autostart state is owned by Windows, not by Config. The box starts
     // unchecked: the Run key is read by a worker once the window exists (#1105),
     // so the box can never disagree with reality for long.
@@ -7345,6 +8124,7 @@ fn build_ui_recorded(
         );
         SendMessageW(track, TBM_SETLINESIZE, None, Some(LPARAM(5)));
         SendMessageW(track, TBM_SETPAGESIZE, None, Some(LPARAM(10)));
+        crate::ui::settings_trackbar::track_hover(track, || edit_style().paints_face);
         let pos = (clamp_text_scale(config.ui.text_scale) * 100.0).round() as i32;
         SendMessageW(
             track,
@@ -7355,7 +8135,7 @@ fn build_ui_recorded(
     }
     ctx.create(
         WC_STATIC,
-        &format!("{:.2}x", clamp_text_scale(config.ui.text_scale)),
+        &text_scale_label(config.ui.text_scale),
         0,
         0,
         r.right() - TEXT_SCALE_LABEL_W + COL_GAP / 2,
@@ -7504,8 +8284,8 @@ fn build_ui_recorded(
 
     // -- Actions (#872): no setting yet, so one note, never an empty page ---
     ctx.page.set(Some(Page::Actions));
-    let r = Rows::new(content_x, PAGE_TOP_PAD_DP, content_w);
-    let note_h = ROW_H * 3;
+    let mut r = Rows::new(content_x, PAGE_TOP_PAD_DP, content_w);
+    let note_h = ROW_H * 2;
     ctx.create(
         WC_STATIC,
         ACTIONS_NOTE,
@@ -7517,7 +8297,43 @@ fn build_ui_recorded(
         note_h,
         ID_ACTIONS_NOTE,
     );
-    page_bottom[Page::Actions.index()] = r.y + 2 * ROW_PAD + note_h;
+    r.y += 2 * ROW_PAD + note_h;
+    // #1152: the three buttons, one row each, the title before the button.
+    for (title, desc, text, id) in [
+        (
+            "Your actions &file",
+            "Where the actions you wrote live.",
+            "Open actions file",
+            ID_OPEN_ACTIONS,
+        ),
+        (
+            "Import an actio&n",
+            "Pick a file someone shared. You see what it does first.",
+            "Import action",
+            ID_IMPORT_ACTION,
+        ),
+        (
+            "&Export an action",
+            "Save one of your actions to a file to share.",
+            "Export action",
+            ID_EXPORT_ACTION,
+        ),
+    ] {
+        let g = ctx.begin_row(&mut r, title, 0, 1);
+        ctx.create(
+            WC_BUTTON,
+            text,
+            BS_PUSHBUTTON as u32 | WS_TABSTOP.0,
+            0,
+            r.control_x(),
+            g.control_y(),
+            ACTIONS_BUTTON_W,
+            ROW_H,
+            id,
+        );
+        ctx.end_row(&mut r, &g, Some((desc, ID_ROW_DESC)));
+    }
+    page_bottom[Page::Actions.index()] = r.y;
 
     // -- Prompt (Advanced; grows to fill the space above the button row) ----
     ctx.page.set(Some(Page::Advanced));
@@ -7665,6 +8481,7 @@ fn build_ui_recorded(
         ID_UNDO,
         ID_AUTOSTART,
         ID_MODE,
+        ID_KEY_MODE,
     ] {
         if let Some(h) = get_dlg_item(hwnd, id) {
             add_style(h, WS_GROUP.0);
@@ -7689,6 +8506,9 @@ fn build_ui_recorded(
         ID_MONITOR,
         ID_REDACT,
         ID_MODE,
+        ID_KEY_MODE,
+        ID_DOUBLE_PRESS,
+        ID_CLICK_AWAY,
         ID_CARD_SECONDS,
         ID_TEXT_SCALE_TRACK,
         ID_CARD_CORNER,
@@ -7772,6 +8592,9 @@ const WM_SETTINGS_AUTOSTART: u32 = 0x8000 + 52; // WM_APP + 52
 
 /// Posted when the open-time read of the file has stored its answer (#1105).
 const WM_SETTINGS_OPENED: u32 = 0x8000 + 53; // WM_APP + 53
+
+/// Posted when the Actions page's worker has stored its answer (#1152).
+const WM_SETTINGS_ACTIONS: u32 = 0x8000 + 54; // WM_APP + 54
 /// `lparam` is the page's rail position.
 const PAGE_PICK: usize = 0;
 /// `lparam` is how many pages to move (negative goes back), wrapping.
@@ -7995,10 +8818,7 @@ thread_local! {
 
 /// The cached rail style for `dpi`, built on first use after a change.
 unsafe fn rail_style(dpi: u32) -> RailStyle {
-    use crate::ui::theme::{
-        accent_fill, read_accent_shades, SysColors, Theme, Tokens, ICON_FONT_DP,
-    };
-    use windows::Win32::Graphics::Gdi::{GetSysColor, COLOR_BTNFACE};
+    use crate::ui::theme::{accent_fill, read_accent_shades, Theme, Tokens, ICON_FONT_DP};
     if let Some(style) = RAIL_STYLE.get() {
         if style.dpi == dpi {
             return style;
@@ -8007,11 +8827,10 @@ unsafe fn rail_style(dpi: u32) -> RailStyle {
     }
     #[cfg(test)]
     RAIL_STYLE_BUILDS.set(RAIL_STYLE_BUILDS.get() + 1);
-    let high_contrast = crate::ui::card_buttons::system_high_contrast().is_some();
-    let sys = SysColors::read();
-    let theme = Theme::resolve(true, high_contrast);
+    let shared = edit_style();
+    let (theme, sys, face) = (shared.look.theme, shared.look.sys, shared.face);
+    let high_contrast = theme == Theme::HighContrast;
     let tokens = Tokens::for_theme(theme, &sys);
-    let face = GetSysColor(COLOR_BTNFACE);
     let accent = if high_contrast {
         face
     } else {
@@ -8091,6 +8910,48 @@ thread_local! {
     static COMBO_HOVER_REPAINTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
+thread_local! {
+    /// #1238: the combo whose arrow button the mouse is over (0: none).
+    static HOT_ARROW: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+
+/// Follows the mouse onto and off the arrow button of `hwnd` (`lparam` is the
+/// `WM_MOUSEMOVE` position). Only a change repaints, and only the button.
+fn set_arrow_hot(hwnd: HWND, lparam: LPARAM) {
+    use windows::Win32::UI::Controls::COMBOBOXINFO;
+    use windows::Win32::UI::WindowsAndMessaging::CB_GETCOMBOBOXINFO;
+    // Light and the system's high contrast keep the system's button.
+    if !unsafe { edit_style() }.paints_face {
+        return;
+    }
+    let me = hwnd.0 as isize;
+    let mut info = COMBOBOXINFO {
+        cbSize: std::mem::size_of::<COMBOBOXINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        SendMessageW(
+            hwnd,
+            CB_GETCOMBOBOXINFO,
+            Some(WPARAM(0)),
+            Some(LPARAM(&mut info as *mut COMBOBOXINFO as isize)),
+        );
+    }
+    let (x, y) = (
+        (lparam.0 & 0xFFFF) as i16 as i32,
+        ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+    );
+    let b = info.rcButton;
+    let over = x >= b.left && x < b.right && y >= b.top && y < b.bottom;
+    if over == (HOT_ARROW.get() == me) {
+        return;
+    }
+    HOT_ARROW.set(if over { me } else { 0 });
+    unsafe {
+        let _ = RedrawWindow(Some(hwnd), Some(&b), None, RDW_INVALIDATE);
+    }
+}
+
 fn combo_is_hovered(hwnd: HWND) -> bool {
     HOVERED_COMBO.get() == hwnd.0 as isize
 }
@@ -8117,6 +8978,9 @@ fn set_combo_hover(hwnd: HWND, on: bool) -> bool {
         return false;
     }
     HOVERED_COMBO.set(after);
+    if !on && HOT_ARROW.get() == me {
+        HOT_ARROW.set(0);
+    }
     #[cfg(test)]
     COMBO_HOVER_REPAINTS.set(COMBO_HOVER_REPAINTS.get() + 1);
     for changed in [before, after] {
@@ -8134,6 +8998,15 @@ fn set_combo_hover(hwnd: HWND, on: bool) -> bool {
     true
 }
 
+/// Takes the hover and the hot arrow off `hwnd`. The arrow goes first: another
+/// combo may already hold the hover, which would end `set_combo_hover` early.
+fn end_combo_hover(hwnd: HWND) {
+    if HOT_ARROW.get() == hwnd.0 as isize {
+        HOT_ARROW.set(0);
+    }
+    set_combo_hover(hwnd, false);
+}
+
 /// Asks Windows for one `WM_MOUSELEAVE` when the mouse leaves `hwnd`.
 fn track_mouse_leave(hwnd: HWND) {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -8147,6 +9020,69 @@ fn track_mouse_leave(hwnd: HWND) {
     };
     unsafe {
         let _ = TrackMouseEvent(&mut track);
+    }
+}
+
+/// #582: where Settings paints its own face (dark), the system's light arrow
+/// button is painted over with the text box fill and a chevron in the text
+/// ink. Everywhere else the system's button stays, untouched. `onto` is the DC
+/// of a client print; `None` paints on the window's own client DC.
+unsafe fn paint_combo_arrow(hwnd: HWND, onto: Option<windows::Win32::Graphics::Gdi::HDC>) {
+    use windows::Win32::Graphics::Gdi::{GetDC, ReleaseDC};
+    use windows::Win32::UI::Controls::COMBOBOXINFO;
+    use windows::Win32::UI::WindowsAndMessaging::CB_GETCOMBOBOXINFO;
+    let style = edit_style();
+    if !style.paints_face {
+        return;
+    }
+    let mut info = COMBOBOXINFO {
+        cbSize: std::mem::size_of::<COMBOBOXINFO>() as u32,
+        ..Default::default()
+    };
+    SendMessageW(
+        hwnd,
+        CB_GETCOMBOBOXINFO,
+        Some(WPARAM(0)),
+        Some(LPARAM(&mut info as *mut COMBOBOXINFO as isize)),
+    );
+    let enabled = windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(hwnd).as_bool();
+    let (fill, ink) = if enabled {
+        let high_contrast = (style.look.theme == crate::ui::theme::Theme::HighContrast)
+            .then_some((style.look.sys.highlight, style.look.sys.highlight_text));
+        crate::ui::settings_combo::arrow_colors(
+            crate::ui::settings_combo::arrow_state(
+                true,
+                HOT_ARROW.get() == hwnd.0 as isize,
+                SendMessageW(
+                    hwnd,
+                    windows::Win32::UI::WindowsAndMessaging::CB_GETDROPPEDSTATE,
+                    None,
+                    None,
+                )
+                .0 != 0,
+                info.stateButton.0,
+            ),
+            style.colors.fill,
+            style.colors.text,
+            high_contrast,
+        )
+    } else {
+        (style.colors.disabled_fill, style.colors.disabled_text)
+    };
+    let hdc = onto.unwrap_or_else(|| GetDC(Some(hwnd)));
+    if hdc.is_invalid() {
+        return;
+    }
+    crate::ui::settings_combo::paint_arrow(
+        hdc,
+        &info.rcItem,
+        &info.rcButton,
+        dpi_for(hwnd),
+        fill,
+        ink,
+    );
+    if onto.is_none() {
+        ReleaseDC(Some(hwnd), hdc);
     }
 }
 
@@ -8171,7 +9107,26 @@ unsafe extern "system" fn combo_subclass(
     match msg {
         WM_PAINT => {
             let result = DefSubclassProc(hwnd, msg, wparam, lparam);
+            // A print (`PrintWindow`) arrives as `WM_PAINT` with the DC to paint on.
+            let print_dc = (wparam.0 != 0)
+                .then_some(windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut c_void));
+            paint_combo_arrow(hwnd, print_dc);
             paint_edit_frame(hwnd);
+            result
+        }
+        // A print of the client area (`PrintWindow`, the gallery) carries its
+        // own DC; the arrow goes onto it the same way.
+        windows::Win32::UI::WindowsAndMessaging::WM_PRINTCLIENT => {
+            use windows::Win32::Graphics::Gdi::{RestoreDC, SaveDC, HDC};
+            let dc = HDC(wparam.0 as *mut c_void);
+            // The system's own print leaves the clip cut to its field, so it is
+            // put back before the arrow goes on.
+            let saved = SaveDC(dc);
+            let result = DefSubclassProc(hwnd, msg, wparam, lparam);
+            if saved != 0 {
+                let _ = RestoreDC(dc, saved);
+            }
+            paint_combo_arrow(hwnd, Some(dc));
             result
         }
         // #1109: the mouse over the field hovers it; Windows says when it leaves.
@@ -8180,10 +9135,11 @@ unsafe extern "system" fn combo_subclass(
             if set_combo_hover(hwnd, true) {
                 track_mouse_leave(hwnd);
             }
+            set_arrow_hot(hwnd, lparam);
             DefSubclassProc(hwnd, msg, wparam, lparam)
         }
         WM_MOUSELEAVE => {
-            set_combo_hover(hwnd, false);
+            end_combo_hover(hwnd);
             DefSubclassProc(hwnd, msg, wparam, lparam)
         }
         // #1143: Windows does not always send `WM_MOUSELEAVE` to a combo that is
@@ -8191,16 +9147,114 @@ unsafe extern "system" fn combo_subclass(
         // end the hover themselves. (The list opening is `CBN_DROPDOWN`, which
         // the window handles.)
         WM_ENABLE | WM_SHOWWINDOW if wparam.0 == 0 => {
-            set_combo_hover(hwnd, false);
+            end_combo_hover(hwnd);
             DefSubclassProc(hwnd, msg, wparam, lparam)
         }
         WM_CAPTURECHANGED => {
-            set_combo_hover(hwnd, false);
+            end_combo_hover(hwnd);
             DefSubclassProc(hwnd, msg, wparam, lparam)
         }
         WM_NCDESTROY => {
-            set_combo_hover(hwnd, false);
+            end_combo_hover(hwnd);
             let _ = RemoveWindowSubclass(hwnd, Some(combo_subclass), COMBO_SUBCLASS_ID);
+            DefSubclassProc(hwnd, msg, wparam, lparam)
+        }
+        _ => DefSubclassProc(hwnd, msg, wparam, lparam),
+    }
+}
+
+const COMBO_LIST_SUBCLASS_ID: usize = 0x1164;
+
+/// Gives the drop list of `combo` the Settings look: its frame and the fill
+/// behind its rows (#1169). The list window exists from the combo's creation, so
+/// it is subclassed once here and goes away with the combo.
+unsafe fn subclass_combo_list(combo: HWND) {
+    use windows::Win32::UI::Controls::COMBOBOXINFO;
+    use windows::Win32::UI::WindowsAndMessaging::CB_GETCOMBOBOXINFO;
+    let mut info = COMBOBOXINFO {
+        cbSize: std::mem::size_of::<COMBOBOXINFO>() as u32,
+        ..Default::default()
+    };
+    SendMessageW(
+        combo,
+        CB_GETCOMBOBOXINFO,
+        Some(WPARAM(0)),
+        Some(LPARAM(&mut info as *mut COMBOBOXINFO as isize)),
+    );
+    if !info.hwndList.is_invalid() {
+        let _ = windows::Win32::UI::Shell::SetWindowSubclass(
+            info.hwndList,
+            Some(combo_list_subclass),
+            COMBO_LIST_SUBCLASS_ID,
+            0,
+        );
+    }
+}
+
+/// The drop list's own frame and background: the border colour of the closed
+/// combo around it, and the list fill where no row reaches (#1169). Only cached
+/// brushes. A list long enough for a scroll bar lets the system draw that first.
+/// The list is a top-level popup, so `dpi_for` reads its own monitor's scale on
+/// every paint (nothing is cached per DPI); the cached colours are dropped on a
+/// theme change and the list repaints whole each time it opens.
+unsafe extern "system" fn combo_list_subclass(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{FillRect, GetWindowDC, ReleaseDC, HDC};
+    use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, GetWindowLongPtrW, GWL_STYLE, SM_CXBORDER, WM_ERASEBKGND, WM_NCDESTROY,
+        WM_NCPAINT,
+    };
+    match msg {
+        WM_ERASEBKGND => {
+            let mut rc = RECT::default();
+            if GetClientRect(hwnd, &mut rc).is_ok() {
+                FillRect(HDC(wparam.0 as *mut c_void), &rc, edit_style().brush);
+                LRESULT(1)
+            } else {
+                DefSubclassProc(hwnd, msg, wparam, lparam)
+            }
+        }
+        WM_NCPAINT => {
+            let scrolls = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_VSCROLL.0;
+            let result = if scrolls != 0 {
+                DefSubclassProc(hwnd, msg, wparam, lparam)
+            } else {
+                LRESULT(0)
+            };
+            let mut wr = RECT::default();
+            let hdc = GetWindowDC(Some(hwnd));
+            if !hdc.is_invalid() {
+                if GetWindowRect(hwnd, &mut wr).is_ok() {
+                    // The ring the system reserves for the frame, in the border
+                    // colour of the closed combo.
+                    let (w, h) = (wr.right - wr.left, wr.bottom - wr.top);
+                    let edge = GetSystemMetricsForDpi(SM_CXBORDER, dpi_for(hwnd)).max(1);
+                    let brush = edit_style().hairline_brush;
+                    let side = |left, top, right, bottom| RECT {
+                        left,
+                        top,
+                        right,
+                        bottom,
+                    };
+                    FillRect(hdc, &side(0, 0, w, edge), brush);
+                    FillRect(hdc, &side(0, h - edge, w, h), brush);
+                    FillRect(hdc, &side(0, 0, edge, h), brush);
+                    FillRect(hdc, &side(w - edge, 0, w, h), brush);
+                }
+                ReleaseDC(Some(hwnd), hdc);
+            }
+            result
+        }
+        WM_NCDESTROY => {
+            let _ = RemoveWindowSubclass(hwnd, Some(combo_list_subclass), COMBO_LIST_SUBCLASS_ID);
             DefSubclassProc(hwnd, msg, wparam, lparam)
         }
         _ => DefSubclassProc(hwnd, msg, wparam, lparam),
@@ -8260,17 +9314,54 @@ unsafe fn measure_combo_item(lparam: LPARAM, dpi: u32) -> bool {
     true
 }
 
-/// `WM_DRAWITEM` for a combo: the item (or the closed field) on the system
-/// colours, its text kept `COMBO_TEXT_PAD_DP` off the border. Returns false
-/// for anything else. Only system brushes and colours, so nothing to free and
-/// high contrast needs no special case.
+/// The hover pill of a list row (#1169): inset like a Windows 11 menu's, with
+/// 4 dp corners, filled with the cached hover brush. High contrast fills the
+/// whole row square, as every native list does. Nothing is created or freed.
+unsafe fn draw_item_pill(
+    hdc: windows::Win32::Graphics::Gdi::HDC,
+    rc: windows::Win32::Foundation::RECT,
+    dpi: u32,
+    style: &EditStyle,
+) {
+    use crate::ui::theme::{COMBO_ITEM_INSET_Y_DP, CONTROL_RADIUS_DP, MENU_EDGE_PAD_DP};
+    use windows::Win32::Graphics::Gdi::{
+        FillRect, GetStockObject, RoundRect, SelectObject, NULL_PEN,
+    };
+    if style.look.theme == crate::ui::theme::Theme::HighContrast {
+        FillRect(hdc, &rc, style.item_hover_brush);
+        return;
+    }
+    let (inset_x, inset_y) = (
+        to_px(MENU_EDGE_PAD_DP, dpi),
+        to_px(COMBO_ITEM_INSET_Y_DP, dpi),
+    );
+    let round = 2 * to_px(CONTROL_RADIUS_DP, dpi);
+    let old_brush = SelectObject(hdc, HGDIOBJ(style.item_hover_brush.0));
+    let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
+    // A null pen leaves the right and bottom edges off, so grow them by one.
+    let _ = RoundRect(
+        hdc,
+        rc.left + inset_x,
+        rc.top + inset_y,
+        rc.right - inset_x + 1,
+        rc.bottom - inset_y + 1,
+        round,
+        round,
+    );
+    SelectObject(hdc, old_pen);
+    SelectObject(hdc, old_brush);
+}
+
+/// `WM_DRAWITEM` for a combo: the item (or the closed field), its text kept
+/// `COMBO_TEXT_PAD_DP` off the border. Returns false for anything else. Colours
+/// come from the cached [`edit_style`] (system colours in high contrast) or the
+/// system's own brushes, so nothing is created per paint.
 unsafe fn draw_combo_item(lparam: LPARAM) -> bool {
     use windows::Win32::Foundation::COLORREF;
     use windows::Win32::Graphics::Gdi::{
         DrawTextW, FillRect, GetSysColor, GetSysColorBrush, SelectObject, SetBkMode, SetTextColor,
-        COLOR_3DFACE, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW,
-        COLOR_WINDOWTEXT, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
-        TRANSPARENT,
+        COLOR_3DFACE, COLOR_GRAYTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT, DT_END_ELLIPSIS, DT_LEFT,
+        DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, TRANSPARENT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{CB_GETLBTEXT, CB_GETLBTEXTLEN, WM_GETFONT};
 
@@ -8287,14 +9378,37 @@ unsafe fn draw_combo_item(lparam: LPARAM) -> bool {
     // frame draws is its focus mark.
     let in_field = state & ODS_COMBOBOXEDIT != 0;
     let selected = state & ODS_SELECTED != 0 && !disabled && !in_field;
-    let (face, ink) = if disabled {
-        (COLOR_3DFACE, COLOR_GRAYTEXT)
-    } else if selected {
-        (COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT)
+    // A list row lies on the text box fill and its hover is a rounded pill, as
+    // in Windows 11's own lists (#1169); the closed field and a disabled combo
+    // keep the system colours.
+    let style = edit_style();
+    let ink = if style.paints_face && (in_field || disabled) {
+        // #582: where Settings paints its own face the closed field and a
+        // disabled combo lie on the token fills too, not the system's light ones.
+        if disabled {
+            FillRect(hdc, &rc, style.disabled_brush);
+            style.colors.disabled_text
+        } else {
+            FillRect(hdc, &rc, style.brush);
+            style.colors.text
+        }
+    } else if !in_field && !disabled {
+        FillRect(hdc, &rc, style.brush);
+        if selected {
+            draw_item_pill(hdc, rc, dpi_for(di.hwndItem), &style);
+            style.colors.item_text_hot
+        } else {
+            style.colors.text
+        }
     } else {
-        (COLOR_WINDOW, COLOR_WINDOWTEXT)
+        let (face, ink) = if disabled {
+            (COLOR_3DFACE, COLOR_GRAYTEXT)
+        } else {
+            (COLOR_WINDOW, COLOR_WINDOWTEXT)
+        };
+        FillRect(hdc, &rc, GetSysColorBrush(face));
+        GetSysColor(ink)
     };
-    FillRect(hdc, &rc, GetSysColorBrush(face));
 
     // An empty combo asks to be drawn with item id -1: just the background.
     let Ok(index) = usize::try_from(di.itemID as i32) else {
@@ -8322,7 +9436,7 @@ unsafe fn draw_combo_item(lparam: LPARAM) -> bool {
     let font = SendMessageW(di.hwndItem, WM_GETFONT, None, None).0;
     let old = (font != 0).then(|| SelectObject(hdc, HGDIOBJ(font as *mut c_void)));
     SetBkMode(hdc, TRANSPARENT);
-    SetTextColor(hdc, COLORREF(GetSysColor(ink)));
+    SetTextColor(hdc, COLORREF(ink));
     DrawTextW(
         hdc,
         &mut text,
@@ -8606,6 +9720,22 @@ struct RawForm {
     card_monitor: String,
     /// #509: the redaction checkbox (capture.redact).
     redact: bool,
+    /// #393: the key-mode combo's text, the press-time box's text and the
+    /// click-away checkbox.
+    key_mode: String,
+    double_press_text: String,
+    click_away_dismiss: bool,
+}
+
+/// The Active provider combo's selection as `RawForm::provider_choice`. A
+/// control that was never created, or one with nothing selected, is
+/// `usize::MAX` (no choice), which keeps the stored order. A null window would
+/// read 0, which is "ChatGPT first" (#782).
+fn provider_choice_from(cursel: Option<isize>) -> usize {
+    match cursel {
+        Some(i) if i >= 0 => i as usize,
+        _ => usize::MAX,
+    }
 }
 
 /// Reads every control into a [`RawForm`], without yet folding it into a
@@ -8614,15 +9744,10 @@ struct RawForm {
 fn read_raw_form(inner: &SettingsInner) -> RawForm {
     let hwnd = inner.hwnd;
     RawForm {
-        provider_choice: unsafe {
-            SendMessageW(
-                get_dlg_item(hwnd, ID_ACTIVE_PROVIDER).unwrap_or(HWND(std::ptr::null_mut())),
-                CB_GETCURSEL,
-                None,
-                None,
-            )
-            .0 as usize
-        },
+        provider_choice: provider_choice_from(
+            get_dlg_item(hwnd, ID_ACTIVE_PROVIDER)
+                .map(|h| unsafe { SendMessageW(h, CB_GETCURSEL, None, None).0 }),
+        ),
         ollama_model: combo_selected_text(hwnd, ID_OLLAMA_MODEL),
         openai_key: get_dlg_item(hwnd, ID_OPENAI_KEY)
             .map(get_text)
@@ -8666,6 +9791,15 @@ fn read_raw_form(inner: &SettingsInner) -> RawForm {
         } else {
             inner.original.capture.redact
         },
+        key_mode: combo_selected_text(hwnd, ID_KEY_MODE),
+        double_press_text: get_dlg_item(hwnd, ID_DOUBLE_PRESS)
+            .map(get_text)
+            .unwrap_or_default(),
+        click_away_dismiss: if get_dlg_item(hwnd, ID_CLICK_AWAY).is_some() {
+            checkbox_checked(hwnd, ID_CLICK_AWAY)
+        } else {
+            inner.original.options.click_away_dismiss
+        },
     }
 }
 
@@ -8700,7 +9834,12 @@ fn learn_unavailable_reason(paused: bool, hook_ready: bool) -> Option<&'static s
 /// this window.
 fn finalize_config(inner: &SettingsInner, raw: &RawForm) -> Config {
     let mut cfg = build_config(&inner.original, raw);
+    // The staged copy holds the chords learned here. The key mode and press time
+    // are rows of their own (#393): the form's values, never the staged copy's.
+    let (key_mode, double_press_ms) = (cfg.hotkeys.key_mode, cfg.hotkeys.double_press_ms);
     cfg.hotkeys = inner.hotkeys.clone();
+    cfg.hotkeys.key_mode = key_mode;
+    cfg.hotkeys.double_press_ms = double_press_ms;
     cfg
 }
 
@@ -9152,6 +10291,40 @@ fn label_to_card_corner(label: &str) -> Option<CardCorner> {
     .find(|&c| card_corner_label(c) == label)
 }
 
+/// #393: the three key modes in the Settings combo, in display order. Short
+/// enough for the control column; the row's note says the rest.
+const KEY_MODE_LABELS: [&str; 3] = [
+    "Picks an option or closes",
+    "Always picks an option",
+    "Always closes the card",
+];
+
+/// The label shown for a [`KeyMode`](crate::keypress::KeyMode). Inverse of
+/// [`label_to_key_mode`].
+fn key_mode_label(mode: crate::keypress::KeyMode) -> &'static str {
+    use crate::keypress::KeyMode;
+    match mode {
+        KeyMode::Dynamic => KEY_MODE_LABELS[0],
+        KeyMode::Pick => KEY_MODE_LABELS[1],
+        KeyMode::Close => KEY_MODE_LABELS[2],
+    }
+}
+
+/// Parses a combo selection back into a key mode. `None` for a blank or
+/// unrecognized selection, so callers keep the original config value.
+fn label_to_key_mode(label: &str) -> Option<crate::keypress::KeyMode> {
+    use crate::keypress::KeyMode;
+    [KeyMode::Dynamic, KeyMode::Pick, KeyMode::Close]
+        .into_iter()
+        .find(|&m| key_mode_label(m) == label)
+}
+
+/// The press-time row's title, unit and note, and the click-away row's title.
+const DOUBLE_PRESS_LABEL: &str = "Dou&ble press time";
+const DOUBLE_PRESS_UNIT: &str = "milliseconds";
+const DOUBLE_PRESS_NOTE: &str = "Two presses this close pick option 2. 0 is off.";
+const CLICK_AWAY_LABEL: &str = "Click away c&loses an answer or options card";
+
 const CARD_MONITOR_CURSOR_LABEL: &str = "Where the mouse is";
 const CARD_MONITOR_PRIMARY_LABEL: &str = "The main display";
 
@@ -9303,7 +10476,7 @@ fn env_var_is_set(var: &str) -> bool {
     if let Some(set) = ENV_KEYS_SET.with(|c| c.borrow().clone()) {
         return set.contains(&var);
     }
-    std::env::var(var).is_ok()
+    crate::config::env_var_usable(var)
 }
 
 /// The key fields whose environment variable is set (#778): the variable wins
@@ -9446,6 +10619,18 @@ fn build_config(original: &Config, raw: &RawForm) -> Config {
     cfg.forms.require_tick_for =
         label_to_require_tick_for(&raw.require_tick_for).unwrap_or(original.forms.require_tick_for);
 
+    // #393: a hand-written key mode the combo cannot show (a typo such as
+    // "nope") stays as written until the user picks a mode; a blank box keeps
+    // the number. Unchanged picks write nothing, so "PICK " stays too.
+    if let Some(mode) = label_to_key_mode(&raw.key_mode) {
+        if mode != original.hotkeys.key_mode_value() {
+            cfg.hotkeys.key_mode = mode.name().to_string();
+        }
+    }
+    cfg.hotkeys.double_press_ms =
+        parse_u32_or(&raw.double_press_text, original.hotkeys.double_press_ms);
+    cfg.options.click_away_dismiss = raw.click_away_dismiss;
+
     cfg
 }
 
@@ -9534,7 +10719,21 @@ impl GalleryWindow {
     /// Opens the window and shows it without taking focus. `dpi` lays it out
     /// at that DPI whatever the monitor says (the gallery's `--dpi`); `None`
     /// uses the window's own.
+    #[cfg(test)]
     pub fn open(instance: HINSTANCE, dpi: Option<u32>) -> Option<GalleryWindow> {
+        GalleryWindow::open_themed(instance, dpi, None)
+    }
+
+    /// Opens the window and shows it without taking focus, under a forced theme
+    /// (#582); `None` follows the system. `dpi` is as for the plain open. The
+    /// forced theme lasts until the window is dropped. High contrast is drawn
+    /// with Windows' black colours, since the gallery cannot switch the system
+    /// theme; dark is drawn although real windows keep it off.
+    pub fn open_themed(
+        instance: HINSTANCE,
+        dpi: Option<u32>,
+        theme: Option<crate::ui::theme::Theme>,
+    ) -> Option<GalleryWindow> {
         static ONCE: std::sync::Once = std::sync::Once::new();
         static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         ONCE.call_once(|| {
@@ -9552,6 +10751,7 @@ impl GalleryWindow {
         let unaware = (dpi == Some(96)).then(UnawareScope::enter);
         let dpi = if unaware.is_some() { None } else { dpi };
         FORCED_DPI.with(|f| f.set(dpi.map(|d| d.max(1))));
+        force_theme(theme);
 
         let config = Config::default();
         let raw = Box::into_raw(Box::new(SettingsInner::new(config.clone())));
@@ -9575,6 +10775,7 @@ impl GalleryWindow {
         };
         let Ok(hwnd) = created else {
             FORCED_DPI.with(|f| f.set(None));
+            force_theme(None);
             unsafe { drop(Box::from_raw(raw)) };
             return None;
         };
@@ -9673,6 +10874,37 @@ impl GalleryWindow {
         }
     }
 
+    /// Ticks the Start with Windows checkbox and gives it the keyboard focus
+    /// with the focus cue showing (what Tab onto it leaves), for the gallery.
+    pub(crate) fn focus_checked_autostart(&mut self) {
+        const WM_UPDATEUISTATE: u32 = 0x0128;
+        const BM_SETCHECK: u32 = 0x00F1;
+        let inner = unsafe { &mut *self.raw };
+        if let Some(check) = get_dlg_item(inner.hwnd, ID_AUTOSTART) {
+            unsafe {
+                SendMessageW(check, BM_SETCHECK, Some(WPARAM(1)), None);
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(check));
+                // UIS_CLEAR (2) of UISF_HIDEFOCUS (1): show the cue.
+                SendMessageW(check, WM_UPDATEUISTATE, Some(WPARAM(2 | (1 << 16))), None);
+            }
+        }
+    }
+
+    /// Gives the Text scale trackbar the keyboard focus with the focus cue
+    /// showing and moves it off the default, for the gallery.
+    pub(crate) fn focus_text_scale_track(&mut self) {
+        const WM_UPDATEUISTATE: u32 = 0x0128;
+        let inner = unsafe { &mut *self.raw };
+        if let Some(track) = get_dlg_item(inner.hwnd, ID_TEXT_SCALE_TRACK) {
+            unsafe {
+                SendMessageW(track, TBM_SETPOS, Some(WPARAM(1)), Some(LPARAM(140)));
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(track));
+                // UIS_CLEAR (2) of UISF_HIDEFOCUS (1): show the cue.
+                SendMessageW(track, WM_UPDATEUISTATE, Some(WPARAM(2 | (1 << 16))), None);
+            }
+        }
+    }
+
     /// The window of the open drop list of the combo `id`, if it is showing.
     pub(crate) fn combo_list_hwnd(&self, id: i32) -> Option<HWND> {
         use windows::Win32::UI::Controls::COMBOBOXINFO;
@@ -9701,6 +10933,37 @@ impl GalleryWindow {
         unsafe { reveal_providers(inner) };
     }
 
+    /// Makes the window a third shorter, as on a small screen, so the body
+    /// overflows, then scrolls it to the end of its range, for the gallery
+    /// (#1246). At the full height every page fits and there is nothing to
+    /// scroll.
+    pub(crate) fn scroll_to_end(&mut self) {
+        let inner = unsafe { &mut *self.raw };
+        unsafe {
+            let mut r = windows::Win32::Foundation::RECT::default();
+            if GetWindowRect(inner.hwnd, &mut r).is_ok() {
+                let _ = SetWindowPos(
+                    inner.hwnd,
+                    None,
+                    0,
+                    0,
+                    r.right - r.left,
+                    (r.bottom - r.top) * 2 / 3,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            apply_layout(inner, false);
+            scroll_body_to(inner.body, i32::MAX / 2);
+        }
+    }
+
+    /// How far the body is scrolled, in pixels (a test reads it).
+    #[cfg(test)]
+    pub(crate) fn scroll_pos(&self) -> i32 {
+        let inner = unsafe { &*self.raw };
+        unsafe { body_scroll_info(inner.body).nPos }
+    }
+
     /// Expands or collapses the Advanced group (what its toggle does).
     pub fn set_advanced(&mut self, expanded: bool) {
         let inner = unsafe { &mut *self.raw };
@@ -9721,13 +10984,92 @@ impl Drop for GalleryWindow {
             let _ = DestroyWindow((*self.raw).hwnd);
             drop(Box::from_raw(self.raw));
         }
+        force_theme(None);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::theme::Theme;
     use windows::Win32::UI::WindowsAndMessaging::GW_HWNDPREV;
+
+    #[test]
+    fn an_older_accepted_list_never_overwrites_a_newer_saved_one() {
+        use crate::provider::model_list::Vendor;
+        let sync = CloudSync::default();
+        save_accepted_list(&sync, 2, 5, &["newer".to_string()]);
+        // Both were accepted in their time; the older one finishes writing last.
+        save_accepted_list(&sync, 2, 4, &["older".to_string()]);
+        assert_eq!(
+            crate::provider::model_cache::load(Vendor::Gemini),
+            Some(vec!["newer".to_string()])
+        );
+        save_accepted_list(&sync, 2, 6, &["newest".to_string()]);
+        assert_eq!(
+            crate::provider::model_cache::load(Vendor::Gemini),
+            Some(vec!["newest".to_string()])
+        );
+    }
+
+    #[test]
+    fn a_superseded_worker_does_not_overwrite_the_saved_list() {
+        use crate::provider::model_list::Vendor;
+        let slots: CloudModels = Default::default();
+        let sync = CloudSync::default();
+        // Worker 1 started, then worker 2 replaced it.
+        sync.generation[1].store(2, Ordering::SeqCst);
+        assert!(store_fetched_list(
+            &slots,
+            &sync,
+            1,
+            2,
+            "k",
+            vec!["from-worker-2".into()]
+        ));
+        // Worker 1 returns last: dropped, and the saved copy stays worker 2's.
+        assert!(!store_fetched_list(
+            &slots,
+            &sync,
+            1,
+            1,
+            "k",
+            vec!["from-worker-1".into()]
+        ));
+        assert_eq!(
+            crate::provider::model_cache::load(Vendor::Anthropic),
+            Some(vec!["from-worker-2".to_string()])
+        );
+    }
+
+    #[test]
+    fn a_saved_list_never_replaces_a_fetched_one_or_a_newer_fetch() {
+        let slots: CloudModels = Default::default();
+        let sync = CloudSync::default();
+        sync.generation[0].store(2, Ordering::SeqCst);
+        // An older worker's saved list is dropped.
+        assert!(!store_cached_list(&slots, &sync, 0, 1, vec!["old".into()]));
+        assert!(store_cached_list(&slots, &sync, 0, 2, vec!["saved".into()]));
+        // It does not mark the key as fetched, so a failed refresh retries.
+        assert_eq!(sync.fetched_keys.lock().unwrap()[0], "");
+        // A fetched list replaces it; a later saved list does not replace that.
+        assert!(store_fetched_list(
+            &slots,
+            &sync,
+            0,
+            2,
+            "k",
+            vec!["live".into()]
+        ));
+        assert!(!store_cached_list(
+            &slots,
+            &sync,
+            0,
+            2,
+            vec!["saved".into()]
+        ));
+        assert_eq!(slots.lock().unwrap()[0], Some(vec!["live".to_string()]));
+    }
 
     /// Test-only window class (rule 9): same `wndproc`, never the production
     /// class name.
@@ -11565,6 +12907,126 @@ mod tests {
         assert!(!OPEN_CONFIG_FAILED.contains('\u{2014}'));
     }
 
+    /// #1152 wired-to-nothing: the three buttons are real controls on the
+    /// Actions page, named for a screen reader, and Enter presses each.
+    #[test]
+    fn the_actions_page_has_its_three_buttons() {
+        with_window(Config::default(), |hwnd, raw| {
+            let inner = unsafe { &*raw };
+            for (id, text) in [
+                (ID_OPEN_ACTIONS, "Open actions file"),
+                (ID_IMPORT_ACTION, "Import action"),
+                (ID_EXPORT_ACTION, "Export action"),
+            ] {
+                let button = get_dlg_item(hwnd, id).expect("button exists");
+                assert_eq!(get_text(button), text);
+                assert_eq!(enter_command(id), id);
+                assert!(
+                    ACCESSIBLE_NAMES.iter().any(|(i, _)| *i == id),
+                    "{text} has no accessible name"
+                );
+                assert!(!is_shown(hwnd, id), "{text} shows on another page");
+            }
+            unsafe {
+                SendMessageW(inner.rail, LB_SETCURSEL, Some(WPARAM(3)), None);
+                SendMessageW(
+                    hwnd,
+                    WM_COMMAND,
+                    Some(WPARAM(ID_RAIL as usize | ((LBN_SELCHANGE as usize) << 16))),
+                    Some(LPARAM(inner.rail.0 as isize)),
+                );
+            }
+            for id in [ID_OPEN_ACTIONS, ID_IMPORT_ACTION, ID_EXPORT_ACTION] {
+                assert!(is_shown(hwnd, id));
+            }
+        });
+        assert!(!ACTIONS_NOTE.contains("tray"), "{ACTIONS_NOTE}");
+    }
+
+    /// #1152: the export list becomes a menu, or one plain line when there is
+    /// nothing to pick. Never a silent no-op (rule 7).
+    #[test]
+    fn the_export_list_becomes_a_menu_or_a_plain_line() {
+        let two = vec![
+            ("a".to_string(), "A & B".to_string()),
+            ("b".to_string(), "C".to_string()),
+        ];
+        assert_eq!(export_outcome(Ok(two.clone())), ExportOutcome::Menu(two));
+        assert_eq!(
+            export_outcome(Ok(Vec::new())),
+            ExportOutcome::Say(NO_ACTIONS_TO_EXPORT.to_string())
+        );
+        match export_outcome(Err("boom".to_string())) {
+            ExportOutcome::Say(line) => {
+                assert!(line.contains("boom"), "{line}");
+                assert!(!line.contains('\u{2014}'), "{line}");
+            }
+            other => panic!("{other:?}"),
+        }
+        for line in [NO_ACTIONS_TO_EXPORT, NO_ACTIONS_FILE, OPEN_ACTIONS_FAILED] {
+            assert!(!line.contains('\u{2014}'), "{line}");
+        }
+    }
+
+    /// #1152: a menu label with an ampersand shows it, not an underline.
+    #[test]
+    fn an_export_menu_label_shows_its_ampersands() {
+        assert_eq!(menu_label("A & B"), "A && B");
+        assert_eq!(menu_label("Plain"), "Plain");
+    }
+
+    /// #1152 wired-to-nothing: each button's click reaches the app's own
+    /// handler or a worker, the window answers the worker and the menu by
+    /// message, and the click itself does no file IO.
+    #[test]
+    fn the_actions_buttons_are_wired_to_the_apps_handlers() {
+        let src = include_str!("settings.rs").replace('\r', "");
+        let code = src.split("#[cfg(test)]\nmod tests {").next().unwrap();
+        for arm in [
+            "ID_IMPORT_ACTION if notify == BN_CLICKED => {",
+            "ID_OPEN_ACTIONS if notify == BN_CLICKED => start_actions_job(inner, ActionsJob::Open),",
+            "WM_SETTINGS_ACTIONS =>",
+            "msg == WM_EXPORT_MENU",
+            "crate::app::SettingsCommand::ImportAction",
+            "crate::app::post_export_pick(",
+        ] {
+            assert!(code.contains(arm), "no `{arm}`");
+        }
+        let click = code
+            .split("ID_EXPORT_ACTION if notify == BN_CLICKED")
+            .nth(1)
+            .expect("no export arm");
+        let click = click.split("ID_PULL_BUTTON").next().unwrap();
+        assert!(click.contains("ActionsJob::Export"), "{click}");
+        assert!(!click.contains("load_actions"), "IO in the click: {click}");
+    }
+
+    /// #1152: a worker whose answer could not be posted frees the page for the
+    /// next click instead of leaving it busy for good. (When the window is
+    /// gone nothing reads the flag.)
+    #[test]
+    fn a_failed_post_clears_the_actions_busy_flag() {
+        let src = include_str!("settings.rs").replace('\r', "");
+        let code = src.split("#[cfg(test)]\nmod tests {").next().unwrap();
+        let job = code
+            .split("fn start_actions_job(")
+            .nth(1)
+            .and_then(|s| s.split("\nfn take_actions(").next())
+            .expect("start_actions_job moved");
+        assert!(job.contains("if !posted {"), "{job}");
+        assert!(job.contains("busy.store(false"), "{job}");
+        assert!(job.contains(".is_ok()"), "{job}");
+    }
+
+    /// #1152: with no owner (as here) a click asks nobody and does not panic.
+    #[test]
+    fn clicking_import_in_a_window_with_no_owner_does_nothing() {
+        with_window(Config::default(), |hwnd, raw| {
+            handle_command(unsafe { &mut *raw }, ID_IMPORT_ACTION, BN_CLICKED);
+            assert!(get_dlg_item(hwnd, ID_IMPORT_ACTION).is_some());
+        });
+    }
+
     /// #824: the hotkey hint is not the disabled grey. It is an enabled
     /// control (a disabled static is drawn in the faint disabled colour), and
     /// the colour chosen for it reads at 4.5:1 on the Settings surface.
@@ -11589,13 +13051,17 @@ mod tests {
                     windows::Win32::Graphics::Gdi::COLOR_3DFACE,
                 )
             };
-            let ink = hint_text_color(false, rgb(0, 0, 0));
+            let light =
+                crate::ui::theme::Tokens::for_theme(Theme::Light, &crate::ui::theme::HC_BLACK);
+            let ink = hint_text_color(Theme::Light, &light, rgb(0, 0, 0));
             let ratio = contrast_ratio(relative_luminance(ink), relative_luminance(face));
             assert!(ratio >= 4.5, "hint contrast {ratio:.2}:1 is under 4.5:1");
         }
         // High contrast uses the system's own text colour, never a grey.
         let hc = rgb(255, 255, 255);
-        assert_eq!(hint_text_color(true, hc), hc);
+        let hc_tokens =
+            crate::ui::theme::Tokens::for_theme(Theme::HighContrast, &crate::ui::theme::HC_BLACK);
+        assert_eq!(hint_text_color(Theme::HighContrast, &hc_tokens, hc), hc);
     }
 
     /// #972: every helper line is drawn as a hint (secondary text colour), and
@@ -11721,10 +13187,38 @@ mod tests {
     #[test]
     fn footer_divider_colour_comes_from_the_tokens() {
         use crate::ui::theme::{HC_BLACK, HC_WHITE, LIGHT};
-        assert_eq!(footer_divider_color(false, &HC_BLACK), LIGHT.border);
+        assert_eq!(footer_divider_color(Theme::Light, &HC_BLACK), LIGHT.border);
+        assert_eq!(
+            footer_divider_color(Theme::Dark, &HC_BLACK),
+            crate::ui::theme::DARK.border
+        );
         for sys in [HC_BLACK, HC_WHITE] {
-            assert_eq!(footer_divider_color(true, &sys), sys.window_text);
+            assert_eq!(
+                footer_divider_color(Theme::HighContrast, &sys),
+                sys.window_text
+            );
         }
+    }
+
+    /// #582: a helper line is the dim text token in light and dark, and the
+    /// system's button text in high contrast.
+    #[test]
+    fn hint_text_colour_follows_the_theme() {
+        use crate::ui::theme::{Tokens, DARK, HC_BLACK, LIGHT};
+        let btn = 0x0012_3456;
+        let t = |theme| Tokens::for_theme(theme, &HC_BLACK);
+        assert_eq!(
+            hint_text_color(Theme::Light, &t(Theme::Light), btn),
+            LIGHT.text_dim
+        );
+        assert_eq!(
+            hint_text_color(Theme::Dark, &t(Theme::Dark), btn),
+            DARK.text_dim
+        );
+        assert_eq!(
+            hint_text_color(Theme::HighContrast, &t(Theme::HighContrast), btn),
+            btn
+        );
     }
 
     /// #934: a text box takes its fill, border and text from the theme tokens
@@ -11735,14 +13229,26 @@ mod tests {
         use crate::ui::theme::{rgb, HC_BLACK, HC_WHITE, LIGHT};
         let accent = rgb(0, 103, 192);
         let face = rgb(240, 240, 240);
-        let c = edit_colors(false, &HC_BLACK, accent, face);
+        let c = edit_colors(Theme::Light, &HC_BLACK, accent, face);
         assert_eq!(c.fill, LIGHT.control_fill);
         assert_eq!(c.border, LIGHT.border);
         assert_eq!(c.text, LIGHT.text);
         assert_eq!(c.focus_line, accent);
         assert_eq!(c.face, face);
+        // #582: dark is the dark tokens, with the control edge (not the
+        // decorative hairline) as the border.
+        let d = edit_colors(
+            Theme::Dark,
+            &HC_BLACK,
+            accent,
+            crate::ui::theme::DARK.surface,
+        );
+        assert_eq!(d.fill, crate::ui::theme::DARK.control_fill);
+        assert_eq!(d.border, crate::ui::theme::DARK.control_border);
+        assert_eq!(d.text, crate::ui::theme::DARK.text);
+        assert_eq!(d.face, crate::ui::theme::DARK.surface);
         for sys in [HC_BLACK, HC_WHITE] {
-            let c = edit_colors(true, &sys, accent, face);
+            let c = edit_colors(Theme::HighContrast, &sys, accent, face);
             assert_eq!(c.fill, sys.window);
             assert_eq!(c.border, sys.window_text);
             assert_eq!(c.text, sys.window_text);
@@ -11757,18 +13263,837 @@ mod tests {
         use crate::ui::theme::{rgb, HC_BLACK, HC_WHITE};
         let accent = rgb(0, 103, 192);
         let face = rgb(240, 240, 240);
-        let c = edit_colors(false, &HC_BLACK, accent, face);
+        let c = edit_colors(Theme::Light, &HC_BLACK, accent, face);
         assert_ne!(
             c.hover_border, c.border,
             "a hovered box has a firmer border"
         );
         for sys in [HC_BLACK, HC_WHITE] {
-            let c = edit_colors(true, &sys, accent, face);
+            let c = edit_colors(Theme::HighContrast, &sys, accent, face);
             assert_eq!(c.hover_border, sys.highlight);
         }
         let hovered = frame_colors(&c, true);
         assert_eq!(hovered.border, c.hover_border);
         assert_eq!(frame_colors(&c, false).border, c.border);
+    }
+
+    /// Forces a theme for the test's thread and puts it back on drop, even if
+    /// the test panics.
+    struct Forced;
+    impl Forced {
+        fn new(theme: Theme) -> Forced {
+            force_theme(Some(theme));
+            Forced
+        }
+    }
+    impl Drop for Forced {
+        fn drop(&mut self) {
+            force_theme(None);
+        }
+    }
+
+    /// The colour of the pixel the window paints at (5, 5) when asked to erase
+    /// its background into a memory bitmap.
+    fn erased_face_pixel(hwnd: HWND) -> u32 {
+        use windows::Win32::Graphics::Gdi::{
+            CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, GetPixel, SelectObject,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::WM_ERASEBKGND;
+        unsafe {
+            let screen = GetDC(None);
+            let dc = CreateCompatibleDC(Some(screen));
+            let bitmap = CreateCompatibleBitmap(screen, 64, 64);
+            let old = SelectObject(dc, bitmap.into());
+            let answer = SendMessageW(hwnd, WM_ERASEBKGND, Some(WPARAM(dc.0 as usize)), None);
+            assert_eq!(answer.0, 1, "the erase is answered");
+            let pixel = GetPixel(dc, 5, 5).0;
+            SelectObject(dc, old);
+            let _ = DeleteObject(bitmap.into());
+            let _ = DeleteDC(dc);
+            ReleaseDC(None, screen);
+            pixel
+        }
+    }
+
+    /// What the window answers a label's colour request with: the brush's
+    /// colour and the text colour left on the DC.
+    fn label_answer(hwnd: HWND) -> (u32, u32) {
+        let status = get_dlg_item(hwnd, ID_VALIDATION_MESSAGE).expect("status line");
+        label_answer_for(hwnd, status)
+    }
+
+    /// The same, asked of `window` about `label` (the body answers for its own
+    /// labels).
+    fn label_answer_for(window: HWND, label: HWND) -> (u32, u32) {
+        use windows::Win32::Graphics::Gdi::{
+            CreateCompatibleDC, DeleteDC, GetObjectW, GetTextColor, LOGBRUSH,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::WM_CTLCOLORSTATIC;
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            let brush = SendMessageW(
+                window,
+                WM_CTLCOLORSTATIC,
+                Some(WPARAM(dc.0 as usize)),
+                Some(LPARAM(label.0 as isize)),
+            );
+            let mut logbrush = LOGBRUSH::default();
+            GetObjectW(
+                HGDIOBJ(brush.0 as *mut c_void),
+                std::mem::size_of::<LOGBRUSH>() as i32,
+                Some(&mut logbrush as *mut LOGBRUSH as *mut c_void),
+            );
+            let text = GetTextColor(dc).0;
+            let _ = DeleteDC(dc);
+            (logbrush.lbColor.0, text)
+        }
+    }
+
+    fn get_dlg_item_body(hwnd: HWND) -> HWND {
+        unsafe { GetDlgItem(Some(hwnd), ID_BODY) }.expect("body window")
+    }
+
+    /// A plain label under the body, with no id the body singles out.
+    fn body_test_label(body: HWND) -> HWND {
+        let class = wide_z("STATIC");
+        unsafe {
+            CreateWindowExW(
+                Default::default(),
+                PCWSTR(class.as_ptr()),
+                PCWSTR::null(),
+                WS_CHILD,
+                0,
+                0,
+                10,
+                10,
+                Some(body),
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("a body label")
+    }
+
+    /// Whether the title bar asks for the dark frame.
+    fn title_bar_is_dark(hwnd: HWND) -> bool {
+        use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+        let mut value = 0i32;
+        unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &mut value as *mut i32 as *mut c_void,
+                std::mem::size_of::<i32>() as u32,
+            )
+            .expect("read the title bar attribute");
+        }
+        value != 0
+    }
+
+    /// #582, wired-to-nothing check: with nothing wired, a dark window would
+    /// still erase to the system face and answer labels with the default
+    /// colours. It erases to the surface token, answers labels with the text
+    /// token on it, and asks DWM for the dark title bar. Light keeps the
+    /// system's answer, and a theme change while open switches between them.
+    #[test]
+    fn a_dark_window_paints_its_face_and_labels_from_the_tokens() {
+        use crate::ui::theme::{DARK, HC_BLACK};
+        use windows::Win32::Graphics::Gdi::{GetSysColor, COLOR_3DFACE};
+        use windows::Win32::UI::WindowsAndMessaging::WM_THEMECHANGED;
+        let system_face = unsafe { GetSysColor(COLOR_3DFACE) };
+        {
+            let _forced = Forced::new(Theme::Dark);
+            with_window(Config::default(), |hwnd, _raw| {
+                assert_eq!(erased_face_pixel(hwnd), DARK.surface);
+                assert_eq!(label_answer(hwnd), (DARK.surface, DARK.text));
+                assert!(title_bar_is_dark(hwnd));
+                // The body answers for its own face and labels too.
+                let body = get_dlg_item_body(hwnd);
+                let label = body_test_label(body);
+                assert_eq!(erased_face_pixel(body), DARK.surface);
+                assert_eq!(label_answer_for(body, label), (DARK.surface, DARK.text));
+                // Live re-theme: back to light, the same window.
+                force_theme(Some(Theme::Light));
+                unsafe { SendMessageW(hwnd, WM_THEMECHANGED, None, None) };
+                assert_eq!(erased_face_pixel(hwnd), system_face);
+                assert!(!title_bar_is_dark(hwnd));
+                assert_ne!(label_answer_for(body, label).0, DARK.surface);
+            });
+        }
+        {
+            let _forced = Forced::new(Theme::Light);
+            with_window(Config::default(), |hwnd, _raw| {
+                assert_eq!(erased_face_pixel(hwnd), system_face);
+                assert_eq!(label_answer(hwnd).0, system_face);
+                assert!(!title_bar_is_dark(hwnd));
+            });
+        }
+        {
+            // The gallery's high contrast is Windows' black theme.
+            let _forced = Forced::new(Theme::HighContrast);
+            with_window(Config::default(), |hwnd, _raw| {
+                assert_eq!(erased_face_pixel(hwnd), HC_BLACK.window);
+                assert_eq!(label_answer(hwnd), (HC_BLACK.window, HC_BLACK.window_text));
+            });
+        }
+    }
+
+    /// The brightness (0 to 255) of the body's scrollbar track, as a real
+    /// `PrintWindow` of the body captures it. The body is given a range far
+    /// taller than its view, so the bar is live; the pixel sits in the track
+    /// below the thumb, clear of the arrows.
+    fn body_scrollbar_brightness(hwnd: HWND) -> u32 {
+        let body = get_dlg_item_body(hwnd);
+        let mut wr = windows::Win32::Foundation::RECT::default();
+        unsafe {
+            let _ = GetWindowRect(body, &mut wr);
+            set_body_scroll(body, 20_000, 400, 0);
+        }
+        let (w, h) = (wr.right - wr.left, wr.bottom - wr.top);
+        let sb = scrollbar_width_px(96);
+        let px = printed_pixel(body, w - sb / 2, h - sb * 2);
+        let (r, g, b) = (px & 0xFF, (px >> 8) & 0xFF, (px >> 16) & 0xFF);
+        (r + g + b) / 3
+    }
+
+    /// #582 slice 5, wired-to-nothing check: with nothing wired, the body's
+    /// scrollbar track of a dark window would be the stock near-white strip
+    /// (MEASURED 2026-10-16: 240 stock, 29 themed). It must be dark in dark,
+    /// stock in light and in high contrast, and follow a theme change while
+    /// the window is open, both ways.
+    #[test]
+    fn a_dark_body_scrollbar_is_dark_and_light_and_high_contrast_stay_stock() {
+        use windows::Win32::UI::WindowsAndMessaging::WM_THEMECHANGED;
+        {
+            let _forced = Forced::new(Theme::Dark);
+            with_window(Config::default(), |hwnd, _raw| {
+                assert!(body_scrollbar_brightness(hwnd) < 100, "dark track");
+                force_theme(Some(Theme::Light));
+                unsafe { SendMessageW(hwnd, WM_THEMECHANGED, None, None) };
+                assert!(body_scrollbar_brightness(hwnd) > 200, "back to stock");
+                force_theme(Some(Theme::Dark));
+                unsafe { SendMessageW(hwnd, WM_THEMECHANGED, None, None) };
+                assert!(body_scrollbar_brightness(hwnd) < 100, "dark again");
+            });
+        }
+        for theme in [Theme::Light, Theme::HighContrast] {
+            let _forced = Forced::new(theme);
+            with_window(Config::default(), |hwnd, _raw| {
+                // High contrast black's own track is whatever the system
+                // draws; the claim is only that the dark theme was not applied.
+                if theme == Theme::Light {
+                    assert!(body_scrollbar_brightness(hwnd) > 200, "stock in light");
+                }
+            });
+        }
+    }
+
+    /// The Start with Windows checkbox, on the page Settings opens on.
+    fn autostart_checkbox(hwnd: HWND) -> HWND {
+        get_dlg_item(hwnd, ID_AUTOSTART).expect("the Start with Windows checkbox")
+    }
+
+    /// The pixel at (`x`, `y`) of `hwnd`, as `PrintWindow` captures it.
+    fn printed_pixel(hwnd: HWND, x: i32, y: i32) -> u32 {
+        printed_pixel_with(hwnd, x, y, 2)
+    }
+
+    /// [`printed_pixel`] with the `PrintWindow` flags given (1 is the
+    /// gallery's `PW_CLIENTONLY`).
+    fn printed_pixel_with(hwnd: HWND, x: i32, y: i32, flags: u32) -> u32 {
+        use windows::Win32::Graphics::Gdi::{
+            CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, GetPixel, SelectObject,
+        };
+        use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
+        unsafe {
+            let screen = GetDC(None);
+            let dc = CreateCompatibleDC(Some(screen));
+            // The bitmap is the size of the window, so a print never clips.
+            let mut wr = windows::Win32::Foundation::RECT::default();
+            let _ = GetWindowRect(hwnd, &mut wr);
+            let bitmap = CreateCompatibleBitmap(screen, wr.right - wr.left, wr.bottom - wr.top);
+            let old = SelectObject(dc, bitmap.into());
+            assert!(PrintWindow(hwnd, dc, PRINT_WINDOW_FLAGS(flags)).as_bool());
+            let pixel = GetPixel(dc, x, y).0;
+            SelectObject(dc, old);
+            let _ = DeleteObject(bitmap.into());
+            let _ = DeleteDC(dc);
+            ReleaseDC(None, screen);
+            pixel
+        }
+    }
+
+    /// #582 slice 2, wired-to-nothing check: with nothing wired, a dark
+    /// window's checkbox would be the stock one, a light box with a black
+    /// label. Captured with `PrintWindow`: the unchecked box's left edge is
+    /// the control border token, and a checked box's corner is the accent.
+    /// Light keeps the stock box, whose edge is not the token.
+    #[test]
+    fn a_dark_checkbox_is_drawn_from_the_tokens_and_light_stays_stock() {
+        use crate::ui::theme::DARK;
+        use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOWNA};
+        const BM_SETCHECK: u32 = 0x00F1;
+        let probe = |theme: Theme| {
+            let _forced = Forced::new(theme);
+            let mut seen = (0u32, 0u32, 0u32, 0u32);
+            with_window(Config::default(), |hwnd, _raw| {
+                let check = autostart_checkbox(hwnd);
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_SHOWNA);
+                    let _ = ShowWindow(check, SW_SHOWNA);
+                    SendMessageW(check, BM_SETCHECK, Some(WPARAM(0)), None);
+                }
+                let mut rc = windows::Win32::Foundation::RECT::default();
+                unsafe {
+                    let _ = GetClientRect(check, &mut rc);
+                }
+                let g = crate::ui::settings_buttons::check_geometry(
+                    rc.right - rc.left,
+                    rc.bottom - rc.top,
+                    96,
+                    0,
+                );
+                let mid = (g.box_rc.top + g.box_rc.bottom) / 2;
+                let edge = printed_pixel(check, g.box_rc.left, mid);
+                unsafe { SendMessageW(check, BM_SETCHECK, Some(WPARAM(1)), None) };
+                let corner = printed_pixel(check, g.box_rc.left + 8, g.box_rc.top + 2);
+                // Inside the 400 px capture, on the top row, clear of the label.
+                let face = printed_pixel(check, rc.right.min(390) - 2, 1);
+                seen = (
+                    edge,
+                    corner,
+                    face,
+                    unsafe { edit_style() }.colors.focus_line,
+                );
+            });
+            seen
+        };
+        let (edge, corner, face, accent) = probe(Theme::Dark);
+        // The edge is anti-aliased, so it is held to the 3:1 bar the token
+        // exists for, not to the token's exact value. The stock box edge
+        // (MEASURED 2026-10-17: 0xF0 on the face in dark, before this slice)
+        // would fail it.
+        let ratio = |a: u32, b: u32| {
+            use crate::ui::theme::{contrast_ratio, relative_luminance};
+            contrast_ratio(relative_luminance(a), relative_luminance(b))
+        };
+        assert!(
+            ratio(edge, DARK.surface) >= 3.0,
+            "the unchecked box edge is {edge:#08x}"
+        );
+        assert_eq!(face, DARK.surface, "the face behind the box");
+        assert_eq!(corner, accent, "a checked box is the accent");
+        let (light_edge, light_corner, light_face, _) = probe(Theme::Light);
+        assert_ne!(
+            light_edge, edge,
+            "light is the stock box, not the dark paint"
+        );
+        // And it is what stock drawing gives: the system face behind the box
+        // and a checked box that is not the dark accent paint.
+        let system_face = unsafe {
+            windows::Win32::Graphics::Gdi::GetSysColor(windows::Win32::Graphics::Gdi::COLOR_3DFACE)
+        };
+        assert_eq!(light_face, system_face, "the stock face behind the box");
+        assert_ne!(light_face, DARK.surface);
+        assert_ne!(light_corner, accent, "a stock checked box is not our fill");
+    }
+
+    /// #582 slice 2: a focused checkbox draws its 2 px frame in the text token
+    /// only while the keyboard cue is showing, as the stock one does. With the
+    /// cue hidden (the state after a mouse click) the same pixel is the face.
+    #[test]
+    fn a_dark_checkbox_shows_its_focus_frame_only_when_the_cue_is_visible() {
+        use crate::ui::theme::DARK;
+        use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+        use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOWNA};
+        const WM_UPDATEUISTATE: u32 = 0x0128;
+        let _forced = Forced::new(Theme::Dark);
+        with_window(Config::default(), |hwnd, _raw| {
+            let check = autostart_checkbox(hwnd);
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_SHOWNA);
+                let _ = ShowWindow(check, SW_SHOWNA);
+                let _ = SetFocus(Some(check));
+            }
+            let mut rc = windows::Win32::Foundation::RECT::default();
+            unsafe {
+                let _ = GetClientRect(check, &mut rc);
+            }
+            let mid = (rc.bottom - rc.top) / 2;
+            // UIS_SET (1) / UIS_CLEAR (2) in the low word, UISF_HIDEFOCUS (1)
+            // in the high word.
+            let ui = |action: usize| unsafe {
+                SendMessageW(
+                    check,
+                    WM_UPDATEUISTATE,
+                    Some(WPARAM(action | (1 << 16))),
+                    None,
+                )
+            };
+            ui(1);
+            assert_eq!(printed_pixel(check, 0, mid), DARK.surface, "cue hidden");
+            ui(2);
+            let frame = printed_pixel(check, 0, mid);
+            use crate::ui::theme::{contrast_ratio, relative_luminance};
+            let ratio = contrast_ratio(relative_luminance(frame), relative_luminance(DARK.surface));
+            assert!(ratio >= 3.0, "cue shown: the frame pixel is {frame:#08x}");
+        });
+    }
+
+    /// #1238, wired-to-nothing check: with nothing wired, the dark arrow button
+    /// would stay `control_fill` while the mouse is over it and while the list
+    /// is open. Read from a real `WM_PRINTCLIENT` of the combo. The held-down
+    /// state shares the dropped look (both are `STATE_SYSTEM_PRESSED`) and is
+    /// checked by eye only.
+    #[test]
+    fn the_dark_arrow_button_shows_hot_and_dropped() {
+        use crate::ui::card_buttons::blend;
+        use crate::ui::theme::DARK;
+        use windows::Win32::Graphics::Gdi::{
+            CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, GetPixel, ReleaseDC, SelectObject,
+        };
+        use windows::Win32::UI::Controls::COMBOBOXINFO;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            ShowWindow, CB_GETCOMBOBOXINFO, CB_SHOWDROPDOWN, SW_SHOWNA, WM_MOUSEMOVE,
+        };
+        const WM_MOUSELEAVE: u32 = 0x02A3;
+        let _forced = Forced::new(Theme::Dark);
+        with_window(Config::default(), |hwnd, _raw| {
+            let combo = get_dlg_item(hwnd, ID_CARD_CORNER).expect("the Card corner combo");
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_SHOWNA);
+                let _ = ShowWindow(combo, SW_SHOWNA);
+            }
+            let mut info = COMBOBOXINFO {
+                cbSize: std::mem::size_of::<COMBOBOXINFO>() as u32,
+                ..Default::default()
+            };
+            unsafe {
+                SendMessageW(
+                    combo,
+                    CB_GETCOMBOBOXINFO,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(&mut info as *mut COMBOBOXINFO as isize)),
+                );
+            }
+            let b = info.rcButton;
+            let pos = |x: i32, y: i32| LPARAM(((y as isize) << 16) | (x as isize & 0xFFFF));
+            let pixel = || unsafe {
+                let screen = GetDC(None);
+                let dc = CreateCompatibleDC(Some(screen));
+                let bmp = CreateCompatibleBitmap(screen, 400, 80);
+                let old = SelectObject(dc, HGDIOBJ(bmp.0));
+                SendMessageW(
+                    combo,
+                    windows::Win32::UI::WindowsAndMessaging::WM_PRINTCLIENT,
+                    Some(WPARAM(dc.0 as usize)),
+                    Some(LPARAM(0x4)),
+                );
+                let p = GetPixel(dc, b.left + 2, b.top + 3).0;
+                SelectObject(dc, old);
+                let _ = DeleteObject(HGDIOBJ(bmp.0));
+                let _ = DeleteDC(dc);
+                ReleaseDC(None, screen);
+                p
+            };
+            let mv = |x: i32, y: i32| unsafe {
+                SendMessageW(combo, WM_MOUSEMOVE, Some(WPARAM(0)), Some(pos(x, y)));
+            };
+            let (fill, ink) = (DARK.control_fill, DARK.text);
+            assert_eq!(pixel(), fill, "at rest");
+            // On the field: the combo is hovered, the button is not.
+            mv(5, 5);
+            assert_eq!(pixel(), fill, "mouse on the field, not the button");
+            mv((b.left + b.right) / 2, (b.top + b.bottom) / 2);
+            assert_eq!(
+                pixel(),
+                blend(fill, ink, crate::ui::card_buttons::SECONDARY_HOVER_PCT),
+                "mouse over the button"
+            );
+            mv(5, 5);
+            assert_eq!(pixel(), fill, "mouse back on the field");
+            mv((b.left + b.right) / 2, (b.top + b.bottom) / 2);
+            unsafe { SendMessageW(combo, WM_MOUSELEAVE, None, None) };
+            assert_eq!(pixel(), fill, "mouse left the combo");
+            unsafe {
+                SendMessageW(combo, CB_SHOWDROPDOWN, Some(WPARAM(1)), Some(LPARAM(0)));
+            }
+            assert_eq!(
+                pixel(),
+                blend(fill, ink, crate::ui::card_buttons::SECONDARY_PRESSED_PCT),
+                "list dropped open"
+            );
+            unsafe {
+                SendMessageW(combo, CB_SHOWDROPDOWN, Some(WPARAM(0)), Some(LPARAM(0)));
+            }
+            assert_eq!(pixel(), fill, "list closed again");
+        });
+    }
+
+    /// #1238 review: the hot arrow follows the hover. Light never tracks it, and
+    /// leaving combo A after combo B took the hover still clears A's arrow.
+    #[test]
+    fn the_hot_arrow_is_dark_only_and_clears_when_the_hover_moves_on() {
+        use windows::Win32::UI::Controls::COMBOBOXINFO;
+        use windows::Win32::UI::WindowsAndMessaging::{CB_GETCOMBOBOXINFO, WM_MOUSEMOVE};
+        const WM_MOUSELEAVE: u32 = 0x02A3;
+        let on_button = |combo: HWND| unsafe {
+            let mut info = COMBOBOXINFO {
+                cbSize: std::mem::size_of::<COMBOBOXINFO>() as u32,
+                ..Default::default()
+            };
+            SendMessageW(
+                combo,
+                CB_GETCOMBOBOXINFO,
+                Some(WPARAM(0)),
+                Some(LPARAM(&mut info as *mut COMBOBOXINFO as isize)),
+            );
+            let b = info.rcButton;
+            let (x, y) = ((b.left + b.right) / 2, (b.top + b.bottom) / 2);
+            LPARAM(((y as isize) << 16) | (x as isize & 0xFFFF))
+        };
+        {
+            let _forced = Forced::new(Theme::Light);
+            with_window(Config::default(), |hwnd, _raw| {
+                let a = get_dlg_item(hwnd, ID_CARD_CORNER).unwrap();
+                unsafe { SendMessageW(a, WM_MOUSEMOVE, Some(WPARAM(0)), Some(on_button(a))) };
+                assert_eq!(HOT_ARROW.get(), 0, "light does not track the arrow");
+            });
+        }
+        let _forced = Forced::new(Theme::Dark);
+        with_window(Config::default(), |hwnd, _raw| {
+            let a = get_dlg_item(hwnd, ID_CARD_CORNER).unwrap();
+            let b = get_dlg_item(hwnd, ID_MONITOR).unwrap();
+            let mv = |c: HWND, lp: LPARAM| unsafe {
+                SendMessageW(c, WM_MOUSEMOVE, Some(WPARAM(0)), Some(lp));
+            };
+            mv(a, on_button(a));
+            assert_eq!(HOT_ARROW.get(), a.0 as isize, "A's arrow is hot");
+            mv(b, LPARAM(0x0005_0005));
+            assert!(combo_is_hovered(b), "B took the hover");
+            unsafe { SendMessageW(a, WM_MOUSELEAVE, None, None) };
+            assert_eq!(HOT_ARROW.get(), 0, "A's arrow is cleared at its leave");
+        });
+    }
+
+    /// #582 slice 3, wired-to-nothing check: with nothing wired, a dark
+    /// window's combo would be the stock one, a white field beside a light
+    /// arrow button. Captured with `PrintWindow`: the field, the gap and the
+    /// button are the text box fill token, and the chevron is the text token.
+    /// Light keeps the system's white field.
+    #[test]
+    fn a_dark_combo_is_drawn_from_the_tokens_and_light_stays_stock() {
+        use crate::ui::theme::DARK;
+        use windows::Win32::Graphics::Gdi::{ClientToScreen, GetSysColor, COLOR_WINDOW};
+        use windows::Win32::UI::Controls::COMBOBOXINFO;
+        use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, CB_GETCOMBOBOXINFO, SW_SHOWNA};
+        let probe = |theme: Theme| {
+            let _forced = Forced::new(theme);
+            let mut seen = (0u32, 0u32, 0u32, 0u32);
+            with_window(Config::default(), |hwnd, _raw| {
+                let combo = get_dlg_item(hwnd, ID_CARD_CORNER).expect("the Card corner combo");
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_SHOWNA);
+                    let _ = ShowWindow(combo, SW_SHOWNA);
+                    // Paint for real first, so the print shows the combo's own paint.
+                    let _ = RedrawWindow(
+                        Some(hwnd),
+                        None,
+                        None,
+                        windows::Win32::Graphics::Gdi::RDW_ALLCHILDREN
+                            | windows::Win32::Graphics::Gdi::RDW_UPDATENOW
+                            | RDW_INVALIDATE,
+                    );
+                }
+                let mut info = COMBOBOXINFO {
+                    cbSize: std::mem::size_of::<COMBOBOXINFO>() as u32,
+                    ..Default::default()
+                };
+                let mut top = windows::Win32::Foundation::POINT::default();
+                let mut origin = windows::Win32::Foundation::POINT::default();
+                unsafe {
+                    SendMessageW(
+                        combo,
+                        CB_GETCOMBOBOXINFO,
+                        Some(WPARAM(0)),
+                        Some(LPARAM(&mut info as *mut COMBOBOXINFO as isize)),
+                    );
+                    let _ = ClientToScreen(hwnd, &mut top);
+                    let _ = ClientToScreen(combo, &mut origin);
+                }
+                // The combo's client coordinates to the printed window's (client only, as
+                // the gallery prints).
+                let (dx, dy) = (origin.x - top.x, origin.y - top.y);
+                let mid = (info.rcButton.top + info.rcButton.bottom) / 2;
+                let field = printed_pixel_with(hwnd, info.rcItem.right - 4 + dx, mid + dy, 1);
+                // The arrow is painted over the system's after its own paint, so
+                // it is read from a client print of the combo onto a memory DC.
+                let (button, chevron, gap) = unsafe {
+                    use windows::Win32::Graphics::Gdi::{
+                        CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, GetDC, GetPixel,
+                        ReleaseDC, SelectObject,
+                    };
+                    let screen = GetDC(None);
+                    let dc = CreateCompatibleDC(Some(screen));
+                    let bmp = CreateCompatibleBitmap(screen, 400, 80);
+                    let old = SelectObject(dc, HGDIOBJ(bmp.0));
+                    // The real route: a client print of the combo goes through
+                    // `combo_subclass`, which paints the arrow after the system.
+                    const PRF_CLIENT: isize = 0x4;
+                    SendMessageW(
+                        combo,
+                        windows::Win32::UI::WindowsAndMessaging::WM_PRINTCLIENT,
+                        Some(WPARAM(dc.0 as usize)),
+                        Some(LPARAM(PRF_CLIENT)),
+                    );
+                    let [_, vertex, _] =
+                        crate::ui::settings_combo::chevron_points(&info.rcButton, dpi_for(combo));
+                    let seen = (
+                        GetPixel(dc, info.rcButton.left + 2, info.rcButton.top + 3).0,
+                        GetPixel(dc, vertex.0, vertex.1).0,
+                        GetPixel(dc, info.rcButton.left - 1, mid - 5).0,
+                    );
+                    SelectObject(dc, old);
+                    let _ = DeleteObject(HGDIOBJ(bmp.0));
+                    let _ = DeleteDC(dc);
+                    ReleaseDC(None, screen);
+                    seen
+                };
+                seen = (field, button, chevron, gap);
+            });
+            seen
+        };
+        let (field, button, chevron, gap) = probe(Theme::Dark);
+        assert_eq!(field, DARK.control_fill, "the closed field");
+        assert_eq!(button, DARK.control_fill, "the arrow button");
+        assert_eq!(gap, DARK.control_fill, "no light gap before the button");
+        assert_eq!(chevron, DARK.text, "the chevron");
+        let (light_field, light_button, _, _) = probe(Theme::Light);
+        let window = unsafe { GetSysColor(COLOR_WINDOW) };
+        assert_eq!(light_field, window, "light keeps the system field");
+        assert_ne!(
+            light_button, DARK.control_fill,
+            "light keeps the system button"
+        );
+    }
+
+    /// #582 slice 4, wired-to-nothing check: with nothing wired, a dark
+    /// window's trackbar would be the stock one (a grey rail and a grey
+    /// thumb). The pixels come from a real `WM_PRINTCLIENT` of the trackbar,
+    /// which paints through its own `NM_CUSTOMDRAW` route to the body: the
+    /// filled rail and the thumb's dot are the accent, the rest of the rail is
+    /// the control border token and the thumb is the text token. Light keeps
+    /// the stock trackbar.
+    #[test]
+    fn a_dark_trackbar_is_drawn_from_the_tokens_and_light_stays_stock() {
+        use crate::ui::theme::DARK;
+        use windows::Win32::Graphics::Gdi::{
+            CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, GetPixel, ReleaseDC, SelectObject,
+        };
+        const TBM_GETTHUMBRECT: u32 = 0x0419;
+        const PRF_CLIENT: isize = 0x4;
+        let probe = |theme: Theme| {
+            let _forced = Forced::new(theme);
+            let mut seen = (0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
+            with_window(Config::default(), |hwnd, _raw| {
+                let track = get_dlg_item(hwnd, ID_TEXT_SCALE_TRACK).expect("the trackbar");
+                let mut rc = windows::Win32::Foundation::RECT::default();
+                let mut thumb = windows::Win32::Foundation::RECT::default();
+                unsafe {
+                    let _ = GetClientRect(track, &mut rc);
+                    SendMessageW(
+                        track,
+                        TBM_GETTHUMBRECT,
+                        None,
+                        Some(LPARAM(&mut thumb as *mut _ as isize)),
+                    );
+                }
+                let (disc, dot) = crate::ui::settings_trackbar::thumb_rects(
+                    &thumb,
+                    crate::ui::settings_trackbar::ThumbState::Normal,
+                );
+                let cy = (thumb.top + thumb.bottom) / 2;
+                seen = unsafe {
+                    let screen = GetDC(None);
+                    let dc = CreateCompatibleDC(Some(screen));
+                    let bmp = CreateCompatibleBitmap(screen, rc.right.max(400), rc.bottom.max(80));
+                    let old = SelectObject(dc, HGDIOBJ(bmp.0));
+                    SendMessageW(
+                        track,
+                        windows::Win32::UI::WindowsAndMessaging::WM_PRINTCLIENT,
+                        Some(WPARAM(dc.0 as usize)),
+                        Some(LPARAM(PRF_CLIENT)),
+                    );
+                    let seen = (
+                        GetPixel(dc, thumb.left - 12, cy).0,
+                        GetPixel(dc, rc.right - 12, cy).0,
+                        GetPixel(dc, (dot.left + dot.right) / 2, cy).0,
+                        GetPixel(dc, disc.left + 1, cy).0,
+                        GetPixel(dc, rc.right - 12, 1).0,
+                        // The end mark the system draws under the rail's left end.
+                        (cy + 6..rc.bottom)
+                            .flat_map(|y| (rc.left..rc.left + 12).map(move |x| (x, y)))
+                            .filter(|&(x, y)| GetPixel(dc, x, y).0 != DARK.surface)
+                            .count() as u32,
+                    );
+                    SelectObject(dc, old);
+                    let _ = DeleteObject(HGDIOBJ(bmp.0));
+                    let _ = DeleteDC(dc);
+                    ReleaseDC(None, screen);
+                    seen
+                };
+            });
+            seen
+        };
+        let accent = {
+            let _forced = Forced::new(Theme::Dark);
+            unsafe { edit_style() }.colors.focus_line
+        };
+        let (filled, rail, dot, disc, face, marks) = probe(Theme::Dark);
+        assert_eq!(filled, accent, "the rail before the thumb");
+        assert_eq!(rail, DARK.control_border, "the rail after the thumb");
+        assert_eq!(dot, accent, "the dot in the thumb");
+        assert_eq!(disc, DARK.text, "the thumb");
+        assert_eq!(face, DARK.surface, "the background behind the rail");
+        assert_eq!(marks, 0, "no stock end mark under the rail");
+        // Light keeps the stock trackbar: none of the four pixels is any colour
+        // the dark paint uses.
+        let (l_filled, l_rail, l_dot, l_disc, _, _) = probe(Theme::Light);
+        for (name, pixel) in [
+            ("rail before the thumb", l_filled),
+            ("rail after the thumb", l_rail),
+            ("dot", l_dot),
+            ("thumb", l_disc),
+        ] {
+            for token in [DARK.control_border, DARK.text, DARK.surface, accent] {
+                assert_ne!(pixel, token, "light {name} must stay stock");
+            }
+        }
+    }
+
+    /// #1240: the real trackbar sends the hot and pressed item states for its
+    /// thumb, so the dot swells under the mouse and shrinks while it is held.
+    /// Measured from a `WM_PRINTCLIENT` of the trackbar: the width of the
+    /// accent run across the thumb's middle row.
+    #[test]
+    fn the_dark_trackbar_dot_swells_when_hot_and_shrinks_when_pressed() {
+        use windows::Win32::Graphics::Gdi::{
+            CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, GetPixel, ReleaseDC, SelectObject,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            ShowWindow, SW_SHOWNA, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+        };
+        const TBM_GETTHUMBRECT: u32 = 0x0419;
+        const WM_MOUSELEAVE: u32 = 0x02A3;
+        let _forced = Forced::new(Theme::Dark);
+        with_window(Config::default(), |hwnd, _raw| {
+            let track = get_dlg_item(hwnd, ID_TEXT_SCALE_TRACK).expect("the trackbar");
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_SHOWNA);
+                let _ = ShowWindow(track, SW_SHOWNA);
+            }
+            let mut thumb = windows::Win32::Foundation::RECT::default();
+            unsafe {
+                SendMessageW(
+                    track,
+                    TBM_GETTHUMBRECT,
+                    None,
+                    Some(LPARAM(&mut thumb as *mut _ as isize)),
+                );
+            }
+            let (cx, cy) = (
+                (thumb.left + thumb.right) / 2,
+                (thumb.top + thumb.bottom) / 2,
+            );
+            let at = LPARAM(((cy as isize) << 16) | (cx as isize & 0xFFFF));
+            let dot_width = || unsafe {
+                let mut rc = windows::Win32::Foundation::RECT::default();
+                let _ = GetClientRect(track, &mut rc);
+                let screen = GetDC(None);
+                let dc = CreateCompatibleDC(Some(screen));
+                let bmp = CreateCompatibleBitmap(screen, rc.right.max(400), rc.bottom.max(80));
+                let old = SelectObject(dc, HGDIOBJ(bmp.0));
+                SendMessageW(
+                    track,
+                    windows::Win32::UI::WindowsAndMessaging::WM_PRINTCLIENT,
+                    Some(WPARAM(dc.0 as usize)),
+                    Some(LPARAM(0x4)),
+                );
+                let n = (thumb.left..thumb.right)
+                    .filter(|&x| GetPixel(dc, x, cy).0 != crate::ui::theme::DARK.text)
+                    .count() as i32;
+                SelectObject(dc, old);
+                let _ = DeleteObject(HGDIOBJ(bmp.0));
+                let _ = DeleteDC(dc);
+                ReleaseDC(None, screen);
+                n
+            };
+            let rest = dot_width();
+            unsafe { SendMessageW(track, WM_MOUSEMOVE, Some(WPARAM(0)), Some(at)) };
+            let hot = dot_width();
+            unsafe {
+                SendMessageW(track, WM_LBUTTONDOWN, Some(WPARAM(1)), Some(at));
+            }
+            let held = dot_width();
+            unsafe {
+                SendMessageW(track, WM_LBUTTONUP, Some(WPARAM(0)), Some(at));
+                SendMessageW(track, WM_MOUSELEAVE, None, None);
+            }
+            assert!(hot > rest, "hot dot {hot} swells past rest {rest}");
+            assert!(held < rest, "held dot {held} shrinks below rest {rest}");
+            assert_eq!(dot_width(), rest, "released, mouse gone");
+            // Moving off the thumb ends the hover too, without a leave message.
+            unsafe { SendMessageW(track, WM_MOUSEMOVE, Some(WPARAM(0)), Some(at)) };
+            assert!(dot_width() > rest, "hot again");
+            unsafe { SendMessageW(track, WM_MOUSEMOVE, Some(WPARAM(0)), Some(LPARAM(0))) };
+            assert_eq!(dot_width(), rest, "mouse moved off the thumb");
+            // Hiding or disabling it ends the hover, with no leave message.
+            for (msg, off) in [(WM_SHOWWINDOW, 0usize), (WM_ENABLE, 0)] {
+                unsafe { SendMessageW(track, WM_MOUSEMOVE, Some(WPARAM(0)), Some(at)) };
+                assert!(dot_width() > rest, "hot before {msg:#x}");
+                unsafe { SendMessageW(track, msg, Some(WPARAM(off)), Some(LPARAM(0))) };
+                assert!(
+                    !crate::ui::settings_trackbar::is_hot(track),
+                    "{msg:#x} ends it"
+                );
+            }
+            unsafe { SendMessageW(track, WM_MOUSEMOVE, Some(WPARAM(0)), Some(at)) };
+            unsafe { SendMessageW(track, WM_CAPTURECHANGED, None, None) };
+            assert!(!crate::ui::settings_trackbar::is_hot(track), "capture lost");
+        });
+    }
+
+    /// #1240 review: light never tracks the thumb.
+    #[test]
+    fn light_does_not_track_the_trackbar_thumb() {
+        use windows::Win32::UI::WindowsAndMessaging::WM_MOUSEMOVE;
+        let _forced = Forced::new(Theme::Light);
+        with_window(Config::default(), |hwnd, _raw| {
+            let track = get_dlg_item(hwnd, ID_TEXT_SCALE_TRACK).expect("the trackbar");
+            unsafe {
+                SendMessageW(
+                    track,
+                    WM_MOUSEMOVE,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(0x0008_0040)),
+                )
+            };
+            assert!(!crate::ui::settings_trackbar::is_hot(track));
+        });
+    }
+
+    /// #582 slice 2: the manifest took effect in the process that runs
+    /// Settings, because custom draw of buttons only exists in common
+    /// controls v6.
+    #[test]
+    fn a_settings_button_is_a_common_controls_v6_button() {
+        with_window(Config::default(), |hwnd, _raw| {
+            assert!(
+                crate::ui::settings_theme::button_is_common_controls_v6(autostart_checkbox(hwnd)),
+                "Settings runs classic controls: NM_CUSTOMDRAW never arrives for buttons"
+            );
+        });
     }
 
     /// #1109: the mouse over a combo hovers it, once: moving inside it again
@@ -11940,6 +14265,8 @@ mod tests {
             disabled_border: 0x0000_8080,
             disabled_text: 0,
             hover_border: 0x0000_0080,
+            item_hover: 0x00EE_EEEE,
+            item_text_hot: 0,
         };
         for dpi in [96u32, 240] {
             let (w, h) = (to_px(120, dpi), to_px(ROW_H, dpi));
@@ -11990,6 +14317,8 @@ mod tests {
             disabled_border: 0x0000_8080,
             disabled_text: 0,
             hover_border: 0x0000_0080,
+            item_hover: 0x00EE_EEEE,
+            item_text_hot: 0,
         };
         let (w, h) = (to_px(120, 96), to_px(ROW_H, 96));
         let (screen, dc, bmp) = unsafe {
@@ -12017,11 +14346,21 @@ mod tests {
     fn disabled_edit_colours_come_from_the_tokens() {
         use crate::ui::theme::{rgb, HC_BLACK};
         let face = rgb(240, 240, 240);
-        let c = edit_colors(true, &HC_BLACK, rgb(0, 103, 192), face);
+        let c = edit_colors(
+            crate::ui::theme::Theme::HighContrast,
+            &HC_BLACK,
+            rgb(0, 103, 192),
+            face,
+        );
         assert_eq!(c.disabled_fill, HC_BLACK.window);
         assert_eq!(c.disabled_border, HC_BLACK.gray_text);
         assert_eq!(c.disabled_text, HC_BLACK.gray_text);
-        let c = edit_colors(false, &HC_BLACK, rgb(0, 103, 192), face);
+        let c = edit_colors(
+            crate::ui::theme::Theme::Light,
+            &HC_BLACK,
+            rgb(0, 103, 192),
+            face,
+        );
         assert_ne!(c.disabled_fill, c.fill);
         assert_ne!(c.disabled_text, c.text);
     }
@@ -12542,6 +14881,130 @@ mod tests {
     }
 
     // -- clamp_text_scale --------------------------------------------------
+
+    /// #828 (d): the "Checking Ollama" cue cycles one, two, three dots and
+    /// the third frame is the static text the window is built with.
+    #[test]
+    fn checking_frames_cycle_dots_and_end_on_the_static_text() {
+        assert_eq!(checking_text(0), "Checking Ollama.");
+        assert_eq!(checking_text(1), "Checking Ollama..");
+        assert_eq!(checking_text(2), OLLAMA_CHECKING_TEXT);
+        assert_eq!(checking_text(3), checking_text(0));
+        assert_eq!(checking_text(usize::MAX), checking_text(usize::MAX % 3));
+        assert!(is_checking_text(&checking_text(1)));
+        assert!(!is_checking_text("Fixing: stopping Ollama"));
+        assert!(!is_checking_text("Ollama is installed but not running"));
+    }
+
+    /// #828 (d) wired-to-nothing check: a timer message moves the real
+    /// window's Ollama status to the next frame, and the probe's result
+    /// stops the animation for good (nothing ticks once the check is done).
+    #[test]
+    fn the_checking_cue_animates_then_stops_on_the_result() {
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        let h = unsafe { GetModuleHandleW(None) }.expect("GetModuleHandleW");
+        let instance = HINSTANCE(h.0);
+        ensure_test_class(instance);
+        ensure_common_controls();
+        let raw = Box::into_raw(Box::new(SettingsInner::new(Config::default())));
+        let class_name = wide_z(TEST_CLASS_NAME);
+        let title = wide_z("Wingman settings (checking cue test)");
+        let hwnd = unsafe {
+            CreateWindowExW(
+                windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE(0),
+                PCWSTR(class_name.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                WS_CAPTION | WS_SYSMENU,
+                0,
+                0,
+                to_px(WIN_W_DP, 96),
+                to_px(WIN_H_DP, 96),
+                None,
+                None,
+                Some(instance),
+                Some(raw as *const c_void),
+            )
+        }
+        .expect("CreateWindowExW");
+        struct Guard(HWND, *mut SettingsInner);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = DestroyWindow(self.0);
+                    drop(Box::from_raw(self.1));
+                }
+            }
+        }
+        let _guard = Guard(hwnd, raw);
+        let font = build_font(96);
+        let client_h_dp = client_size(hwnd).1;
+        let built = build_ui_recorded(hwnd, instance, 96, font, &Config::default(), client_h_dp);
+        {
+            let inner = unsafe { &mut *raw };
+            inner.hwnd = hwnd;
+            inner.font = font;
+            inner.adopt(built);
+            start_checking_animation(inner, true);
+            assert!(inner.checking_frame.is_some(), "the cue is running");
+        }
+        let status = get_dlg_item(hwnd, ID_OLLAMA_STATUS).expect("status label");
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_TIMER,
+                Some(WPARAM(CHECK_TIMER_ID)),
+                Some(LPARAM(0)),
+            );
+        }
+        assert_eq!(get_text(status), checking_text(0));
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_TIMER,
+                Some(WPARAM(CHECK_TIMER_ID)),
+                Some(LPARAM(0)),
+            );
+        }
+        assert_eq!(get_text(status), checking_text(1));
+
+        // The result arrives: the text is the result, and a late tick
+        // changes nothing.
+        let inner = unsafe { &mut *raw };
+        if let Ok(mut g) = inner.ollama_status.lock() {
+            *g = Some(OllamaSection {
+                text: "Ollama is installed but not running.".to_string(),
+                link: None,
+                fix: false,
+            });
+        }
+        unsafe {
+            SendMessageW(hwnd, WM_OLLAMA_STATUS, None, None);
+            SendMessageW(
+                hwnd,
+                WM_TIMER,
+                Some(WPARAM(CHECK_TIMER_ID)),
+                Some(LPARAM(0)),
+            );
+        }
+        assert!(inner.checking_frame.is_none(), "the cue stopped");
+        assert_eq!(get_text(status), "Ollama is installed but not running.");
+    }
+
+    /// #828: the slider's value reads as a percent, like the rest of Windows.
+    #[test]
+    fn text_scale_label_is_a_percent() {
+        assert_eq!(text_scale_label(1.0), "100%");
+        assert_eq!(text_scale_label(1.25), "125%");
+        assert_eq!(text_scale_label(0.5), "50%");
+        assert_eq!(text_scale_label(9.0), "200%");
+        assert_eq!(text_scale_label(f32::NAN), "100%");
+    }
+
+    /// #828: a Windows title is "Settings" in title case.
+    #[test]
+    fn window_title_is_title_case() {
+        assert_eq!(SETTINGS_TITLE, "Wingman Settings");
+    }
 
     #[test]
     fn clamp_text_scale_within_range_is_unchanged() {
@@ -13409,6 +15872,9 @@ mod tests {
             card_corner: card_corner_label(original.ui.card_corner).to_string(),
             card_monitor: card_monitor_display(&original.ui.card_monitor, 2),
             redact: original.capture.redact,
+            key_mode: key_mode_label(original.hotkeys.key_mode_value()).to_string(),
+            double_press_text: original.hotkeys.double_press_ms.to_string(),
+            click_away_dismiss: original.options.click_away_dismiss,
         }
     }
 
@@ -13798,6 +16264,14 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_provider_combo_reads_as_no_selection() {
+        assert_eq!(provider_choice_from(None), usize::MAX);
+        assert_eq!(provider_choice_from(Some(-1)), usize::MAX);
+        assert_eq!(provider_choice_from(Some(0)), 0);
+        assert_eq!(provider_choice_from(Some(2)), 2);
+    }
+
+    #[test]
     fn build_config_applies_edited_fields() {
         let original = Config::default();
         let mut raw = raw_from(&original);
@@ -13927,13 +16401,14 @@ mod tests {
     /// Draws a combo's selected item through the real `draw_combo_item` into
     /// a white bitmap and returns the first column with ink, and the width.
     fn first_ink_column(dpi: u32, disabled: bool) -> (i32, i32) {
-        let (first, w, _) = probe_combo(dpi, if disabled { ODS_DISABLED } else { 0 });
+        let (first, w, _, _) = probe_combo(dpi, if disabled { ODS_DISABLED } else { 0 });
         (first, w)
     }
 
     /// [`first_ink_column`] for any item state; also returns the item's
-    /// background colour (its top-left pixel as a `COLORREF`).
-    fn probe_combo(dpi: u32, state: u32) -> (i32, i32, u32) {
+    /// colour at its middle right (clear of the text, as a `COLORREF`) and
+    /// at its top-left pixel.
+    fn probe_combo(dpi: u32, state: u32) -> (i32, i32, u32, u32) {
         use windows::Win32::Foundation::RECT;
         use windows::Win32::Graphics::Gdi::{
             CreateCompatibleDC, CreateDIBSection, DeleteDC, GdiFlush, SelectObject, BITMAPINFO,
@@ -13975,7 +16450,7 @@ mod tests {
         }
         let (w, h) = (300i32, 24i32);
         let mut first = -1;
-        let back;
+        let (back, corner);
         unsafe {
             let dc = CreateCompatibleDC(None);
             let bmi = BITMAPINFO {
@@ -14015,7 +16490,12 @@ mod tests {
             let _ = GdiFlush();
             let px = std::slice::from_raw_parts(pixels as *const u8, (w * h * 4) as usize);
             let bg = [px[0], px[1], px[2]];
-            back = u32::from(px[2]) | u32::from(px[1]) << 8 | u32::from(px[0]) << 16;
+            let at = |x: i32, y: i32| {
+                let i = ((y * w + x) * 4) as usize;
+                u32::from(px[i + 2]) | u32::from(px[i + 1]) << 8 | u32::from(px[i]) << 16
+            };
+            corner = at(0, 0);
+            back = at(w - 24, h / 2);
             'cols: for x in 0..w {
                 for y in 0..h {
                     let i = ((y * w + x) * 4) as usize;
@@ -14030,7 +16510,7 @@ mod tests {
             let _ = DeleteDC(dc);
             let _ = DestroyWindow(combo);
         }
-        (first, w, back)
+        (first, w, back, corner)
     }
 
     #[test]
@@ -14040,11 +16520,103 @@ mod tests {
         let highlight = unsafe { GetSysColor(COLOR_HIGHLIGHT) } & 0x00FF_FFFF;
         assert_ne!(window, highlight, "the check needs two different colours");
         // The closed field, focused: the combo hands us ODS_SELECTED with it.
-        let (_, _, field) = probe_combo(96, ODS_COMBOBOXEDIT | ODS_SELECTED | ODS_FOCUS);
+        let (_, _, field, _) = probe_combo(96, ODS_COMBOBOXEDIT | ODS_SELECTED | ODS_FOCUS);
         assert_eq!(field, window, "a focused field stays on the window colour");
-        // A list item under the pointer or cursor still highlights.
-        let (_, _, item) = probe_combo(96, ODS_SELECTED);
-        assert_eq!(item, highlight, "a selected list item highlights");
+        // A list item under the pointer or cursor still highlights, in the
+        // theme's own hover fill and not the system's bright blue (#1169).
+        let (_, _, item, _) = probe_combo(96, ODS_SELECTED);
+        let hover = unsafe { edit_style() }.colors.item_hover;
+        assert_eq!(item, hover, "a selected list item takes the hover fill");
+        assert_ne!(item, highlight, "and not the system highlight");
+    }
+
+    #[test]
+    fn a_list_item_is_a_rounded_pill_on_the_list_fill() {
+        use crate::ui::theme::{CONTROL_RADIUS_DP, MENU_EDGE_PAD_DP};
+        if crate::ui::card_buttons::system_high_contrast().is_some() {
+            return; // high contrast fills the whole row, square
+        }
+        let colors = unsafe { edit_style() }.colors;
+        for dpi in [96u32, 144, 240] {
+            let (_, _, idle, corner) = probe_combo(dpi, 0);
+            assert_eq!(idle, colors.fill, "an idle item is the list fill at {dpi}");
+            let (_, _, hot, hot_corner) = probe_combo(dpi, ODS_SELECTED);
+            assert_eq!(hot, colors.item_hover, "pill fill at {dpi}");
+            assert_eq!(corner, colors.fill);
+            assert_eq!(
+                hot_corner, colors.fill,
+                "the pill is inset from the row at {dpi}"
+            );
+            assert!(to_px(MENU_EDGE_PAD_DP, dpi) > 0 && to_px(CONTROL_RADIUS_DP, dpi) > 0);
+        }
+    }
+
+    /// High contrast: the hovered row is the system Highlight with
+    /// HighlightText on it, whatever the tokens say.
+    #[test]
+    fn high_contrast_list_rows_use_the_system_highlight() {
+        use crate::ui::theme::{rgb, HC_BLACK, HC_WHITE};
+        for sys in [HC_BLACK, HC_WHITE] {
+            let c = edit_colors(
+                crate::ui::theme::Theme::HighContrast,
+                &sys,
+                rgb(0, 103, 192),
+                sys.window,
+            );
+            assert_eq!(c.item_hover, sys.highlight);
+            assert_eq!(c.item_text_hot, sys.highlight_text);
+        }
+    }
+
+    /// Every combo's drop list is the one the frame and fill are given to.
+    /// Debug builds only on purpose: it needs `GalleryWindow`, which release
+    /// builds do not contain.
+    #[cfg(debug_assertions)]
+    /// #1246: the gallery's scrolled state really moves the body: with every
+    /// provider shown, scrolling to the end leaves a position above zero.
+    #[test]
+    fn scroll_to_end_moves_a_body_that_overflows() {
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        let h = unsafe { GetModuleHandleW(None) }.expect("GetModuleHandleW");
+        let mut w = GalleryWindow::open(HINSTANCE(h.0), Some(96)).expect("open");
+        w.show_page(Page::Models);
+        w.reveal_providers();
+        assert_eq!(w.scroll_pos(), 0, "starts at the top");
+        w.scroll_to_end();
+        assert!(w.scroll_pos() > 0, "the body must have scrolled");
+    }
+
+    #[test]
+    fn a_settings_combo_list_gets_the_list_subclass() {
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::Controls::COMBOBOXINFO;
+        use windows::Win32::UI::Shell::GetWindowSubclass;
+        use windows::Win32::UI::WindowsAndMessaging::CB_GETCOMBOBOXINFO;
+        let h = unsafe { GetModuleHandleW(None) }.expect("GetModuleHandleW");
+        let w = GalleryWindow::open(HINSTANCE(h.0), Some(96)).expect("open");
+        let combo = get_dlg_item(w.hwnd(), ID_ACTIVE_PROVIDER).expect("combo");
+        let mut info = COMBOBOXINFO {
+            cbSize: std::mem::size_of::<COMBOBOXINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe {
+            SendMessageW(
+                combo,
+                CB_GETCOMBOBOXINFO,
+                Some(WPARAM(0)),
+                Some(LPARAM(&mut info as *mut COMBOBOXINFO as isize)),
+            );
+            assert!(!info.hwndList.is_invalid(), "the combo has a list window");
+            let mut data = 0usize;
+            let found = GetWindowSubclass(
+                info.hwndList,
+                Some(combo_list_subclass),
+                COMBO_LIST_SUBCLASS_ID,
+                Some(&mut data),
+            );
+            assert!(found.as_bool(), "the list is subclassed");
+        }
+        drop(w);
     }
 
     /// The combo is a real Settings combo, and the body window really draws it.
@@ -15879,6 +18451,168 @@ mod tests {
         });
     }
 
+    /// #393, the observable: picking a key mode in the window sends exactly
+    /// `hotkeys.key_mode` to the writer, under its row's name, and the window's
+    /// picture of what is applied holds the mode the key reads. Wired to
+    /// nothing, the sink would hear nothing.
+    #[test]
+    fn picking_a_key_mode_sends_only_hotkeys_key_mode() {
+        use crate::keypress::KeyMode;
+        for (label, mode) in [
+            ("Always closes the card", KeyMode::Close),
+            ("Always picks an option", KeyMode::Pick),
+        ] {
+            with_window(Config::default(), |hwnd, raw| {
+                let seen = record_sink(raw);
+                set_text(get_dlg_item(hwnd, ID_DOUBLE_PRESS).unwrap(), "450");
+                pick(hwnd, ID_KEY_MODE, label);
+                assert_eq!(
+                    *seen.borrow(),
+                    vec![(
+                        "Wingman key on a card".to_string(),
+                        vec!["hotkeys.key_mode".to_string()]
+                    )]
+                );
+                let inner = unsafe { &*raw };
+                assert_eq!(inner.original.hotkeys.key_mode_value(), mode);
+                assert_eq!(inner.original.hotkeys.double_press_ms, 300);
+            });
+        }
+    }
+
+    /// The press time applies when the box is left, an out of range number is a
+    /// row error that sends nothing, and a blank box keeps the applied value.
+    #[test]
+    fn the_press_time_box_applies_on_leave_and_refuses_out_of_range() {
+        with_window(Config::default(), |hwnd, raw| {
+            let seen = record_sink(raw);
+            let field = get_dlg_item(hwnd, ID_DOUBLE_PRESS).unwrap();
+            set_text(field, " 450 ");
+            leave(hwnd, ID_DOUBLE_PRESS);
+            assert_eq!(
+                *seen.borrow(),
+                vec![(
+                    "Double press time".to_string(),
+                    vec!["hotkeys.double_press_ms".to_string()]
+                )]
+            );
+            assert_eq!(unsafe { &*raw }.original.hotkeys.double_press_ms, 450);
+            set_text(field, "50");
+            leave(hwnd, ID_DOUBLE_PRESS);
+            assert_eq!(seen.borrow().len(), 1, "an out of range time was sent");
+            assert_eq!(get_text(field), "50", "the text stays for fixing");
+            let line = status(hwnd);
+            assert!(line.starts_with("Error: Double press time."), "{line}");
+            assert!(!line.contains('\u{2014}'), "{line}");
+            set_text(field, "");
+            leave(hwnd, ID_DOUBLE_PRESS);
+            assert_eq!(seen.borrow().len(), 1, "a blank box wrote something");
+            assert_eq!(unsafe { &*raw }.original.hotkeys.double_press_ms, 450);
+        });
+    }
+
+    /// A press time written by hand outside the honoured range is not touched by
+    /// changing any other row, and the box shows it as written.
+    #[test]
+    fn a_hand_edited_press_time_and_key_mode_survive_another_rows_change() {
+        let mut cfg = Config::default();
+        cfg.hotkeys.double_press_ms = 5000;
+        cfg.hotkeys.key_mode = "PICK ".to_string();
+        with_window(cfg, |hwnd, raw| {
+            let seen = record_sink(raw);
+            assert_eq!(
+                get_text(get_dlg_item(hwnd, ID_DOUBLE_PRESS).unwrap()),
+                "5000"
+            );
+            pick(hwnd, ID_CARD_CORNER, "Top left");
+            assert_eq!(seen.borrow().len(), 1);
+            assert_eq!(seen.borrow()[0].1, vec!["ui.card_corner".to_string()]);
+            let inner = unsafe { &*raw };
+            assert_eq!(inner.original.hotkeys.double_press_ms, 5000);
+            assert_eq!(inner.original.hotkeys.key_mode, "PICK ");
+        });
+    }
+
+    /// The click-away checkbox applies on a click and sends only its own key.
+    #[test]
+    fn the_click_away_checkbox_sends_options_click_away_dismiss() {
+        with_window(Config::default(), |hwnd, raw| {
+            let seen = record_sink(raw);
+            let box_ = get_dlg_item(hwnd, ID_CLICK_AWAY).unwrap();
+            assert!(checkbox_checked(hwnd, ID_CLICK_AWAY), "on by default");
+            set_checkbox(box_, false);
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_COMMAND,
+                    Some(WPARAM(
+                        ID_CLICK_AWAY as usize | ((BN_CLICKED as usize) << 16),
+                    )),
+                    Some(LPARAM(box_.0 as isize)),
+                );
+            }
+            assert_eq!(
+                *seen.borrow(),
+                vec![(
+                    "Click away closes the card".to_string(),
+                    vec!["options.click_away_dismiss".to_string()]
+                )]
+            );
+            assert!(!unsafe { &*raw }.original.options.click_away_dismiss);
+        });
+        assert_eq!(
+            commit_trigger(ID_CLICK_AWAY, BN_CLICKED),
+            Some(Field::ClickAway)
+        );
+    }
+
+    #[test]
+    fn build_config_keeps_a_hand_written_key_mode_until_one_is_picked() {
+        use crate::keypress::KeyMode;
+        let mut original = Config::default();
+        original.hotkeys.key_mode = "PICK ".to_string();
+        let raw = raw_from(&original);
+        assert_eq!(build_config(&original, &raw).hotkeys.key_mode, "PICK ");
+        let mut raw = raw_from(&original);
+        raw.key_mode = key_mode_label(KeyMode::Close).to_string();
+        let picked = build_config(&original, &raw);
+        assert_eq!(picked.hotkeys.key_mode_value(), KeyMode::Close);
+        let mut raw = raw_from(&original);
+        raw.key_mode = String::new();
+        assert_eq!(build_config(&original, &raw).hotkeys.key_mode, "PICK ");
+        for mode in [KeyMode::Dynamic, KeyMode::Pick, KeyMode::Close] {
+            assert_eq!(label_to_key_mode(key_mode_label(mode)), Some(mode));
+        }
+        assert_eq!(KEY_MODE_LABELS.len(), 3);
+    }
+
+    /// A value `KeyMode::parse` does not know ("nope") survives as written when
+    /// another row changes, until a mode is picked. ("PICK " is not such a
+    /// value: parse trims and ignores case, so it reads as Pick.)
+    #[test]
+    fn build_config_keeps_an_unknown_key_mode_when_another_row_changes() {
+        let mut original = Config::default();
+        original.hotkeys.key_mode = "nope".to_string();
+        let mut raw = raw_from(&original);
+        raw.double_press_text = "300".to_string();
+        let built = build_config(&original, &raw);
+        assert_eq!(built.hotkeys.double_press_ms, 300);
+        assert_eq!(built.hotkeys.key_mode, "nope");
+    }
+
+    #[test]
+    fn build_config_applies_the_press_time_and_click_away() {
+        let original = Config::default();
+        let mut raw = raw_from(&original);
+        raw.double_press_text = "420".to_string();
+        raw.click_away_dismiss = false;
+        let cfg = build_config(&original, &raw);
+        assert_eq!(cfg.hotkeys.double_press_ms, 420);
+        assert!(!cfg.options.click_away_dismiss);
+        raw.double_press_text = "abc".to_string();
+        assert_eq!(build_config(&original, &raw).hotkeys.double_press_ms, 300);
+    }
+
     /// A sink that cannot take the change puts the control back and says why
     /// (rule 7: never a dialog, never a silent no-op).
     #[test]
@@ -16246,6 +18980,7 @@ mod tests {
             mode,
             fetch_all: KeySeams::REAL.fetch_all,
             spawn: spawn_key_check_thread,
+            late_card: KeySeams::REAL.late_card,
         };
     }
 
@@ -16519,9 +19254,9 @@ mod tests {
         });
     }
 
-    /// A key typed, then the window deactivated, then closed: counted as not
-    /// saved, whether it does not fit its vendor or has not been checked yet.
-    /// Never silently dropped.
+    /// A key typed, then the window deactivated, then closed: one that does not
+    /// fit its vendor is counted as not saved, one still being checked is saved
+    /// unchecked (#1130). Never silently dropped.
     #[test]
     fn closing_while_inactive_does_not_drop_a_typed_key() {
         use windows::Win32::UI::WindowsAndMessaging::WM_ACTIVATE;
@@ -16541,15 +19276,180 @@ mod tests {
             assert_eq!(left.wParam.0, 1, "a key that does not fit is counted");
         });
         with_open_window(|hwnd, owner| {
+            // The check is held until after the close, so the close finds it
+            // still out (a check that answers at once is the window's, not the
+            // close's, and a loop-less test never delivers its answer).
+            let release = gate_check(hwnd, "sk-a-whole-key");
             away(hwnd, "sk-a-whole-key");
             drain_posted(owner, crate::app::WM_APP_SETTINGS_LEFT);
             unsafe { SendMessageW(hwnd, WM_CLOSE, None, None) };
-            // #876: the key was still being checked, so it was not stored, and
-            // closing counts it as not saved instead of dropping it silently.
-            assert!(take_posted(owner, crate::app::WM_APP_SETTINGS_SAVE).is_none());
+            let _ = release.send(());
+            // #1130: the key was still being checked, so closing saves it
+            // unchecked (only a refusal blocks a key) instead of losing it.
+            assert!(take_posted(owner, crate::app::WM_APP_SETTINGS_SAVE).is_some());
             let left = take_last_posted(owner, crate::app::WM_APP_SETTINGS_LEFT)
                 .expect("closing tells the owner");
-            assert_eq!(left.wParam.0, 1, "an unchecked key is counted");
+            assert_eq!(left.wParam.0, 0, "a saved key is not counted as lost");
+        });
+    }
+
+    // -- a key still being checked when the window closes (#1130) ------------
+
+    static GATES: std::sync::Mutex<
+        Option<std::collections::HashMap<String, std::sync::mpsc::Receiver<()>>>,
+    > = std::sync::Mutex::new(None);
+
+    thread_local! {
+        /// One receiver per key-check worker this test's thread started; each
+        /// gets a message when its worker has run to the end.
+        static SPAWNED: std::cell::RefCell<Vec<std::sync::mpsc::Receiver<()>>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// The real worker thread, plus a signal when the whole job has finished
+    /// (verdict posted, late card queued or not): this test's own checks, never
+    /// another test's.
+    fn tracked_spawn(job: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+        let (done, finished) = std::sync::mpsc::channel();
+        SPAWNED.with(|s| s.borrow_mut().push(finished));
+        spawn_key_check_thread(Box::new(move || {
+            job();
+            let _ = done.send(());
+        }))
+    }
+
+    /// A vendor stub that holds each key's answer until the test releases it:
+    /// a key with "bad" in it is refused, any other is "could not check".
+    fn gated_check(_: Vendor, key: &str) -> KeyCheck {
+        let gate = GATES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .and_then(|g| g.remove(key));
+        if let Some(rx) = gate {
+            // Only a stuck test reaches this bound: every test releases its gate.
+            let _ = rx.recv_timeout(std::time::Duration::from_secs(120));
+        }
+        if key.contains("bad") {
+            KeyCheck::Rejected
+        } else {
+            KeyCheck::Unchecked
+        }
+    }
+
+    /// Puts the gated vendor behind the window (real late-card post, real
+    /// owner) and holds `key`'s answer. Send on the result to release it.
+    fn gate_check(hwnd: HWND, key: &str) -> std::sync::mpsc::Sender<()> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        GATES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(Default::default)
+            .insert(key.to_string(), rx);
+        let inner = unsafe { &mut *(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SettingsInner) };
+        inner.key_seams = KeySeams {
+            check: gated_check,
+            mode: auto,
+            fetch_all: KeySeams::REAL.fetch_all,
+            spawn: tracked_spawn,
+            late_card: crate::app::post_late_key_refusal,
+        };
+        tx
+    }
+
+    fn type_key(hwnd: HWND, id: i32, key: &str) {
+        set_text(get_dlg_item(hwnd, id).unwrap(), key);
+        leave(hwnd, id);
+    }
+
+    /// Waits until the `n` checks this test started have run to the end,
+    /// including what the worker does with its verdict. The bound only fails a
+    /// worker that never ends; it is not what makes a test pass.
+    fn wait_checks(n: usize) {
+        let finished: Vec<_> = SPAWNED.with(|s| s.borrow_mut().drain(..).collect());
+        assert_eq!(finished.len(), n, "checks started by this test");
+        for rx in finished {
+            rx.recv_timeout(std::time::Duration::from_secs(120))
+                .expect("a check never ended");
+        }
+    }
+
+    fn queued(headline_start: &str) -> usize {
+        crate::app::queued_shell_open_titles()
+            .iter()
+            .filter(|t| t.starts_with(headline_start))
+            .count()
+    }
+
+    /// The worker glue, end to end: a key still being checked at close is saved
+    /// unchecked and the window does not count it as lost; when the vendor then
+    /// refuses it, exactly one failure is queued for the app and the app is told
+    /// once (`WM_APP_SHELL_OPEN_DONE`). Wired to nothing, either nothing would be
+    /// saved or no card would come.
+    #[test]
+    fn a_key_refused_after_the_window_closed_saved_it_is_one_card() {
+        with_open_window(|hwnd, owner| {
+            let _queue = crate::test_locks::lock_shell_queue();
+            let release = gate_check(hwnd, "sk-bad-whole-key");
+            drain_posted(owner, crate::app::WM_APP_SHELL_OPEN_DONE);
+            while queued("OpenAI did not accept the key") > 0 {
+                crate::app::retract_shell_open_failure(&commit::late_refusal_card(0).0);
+            }
+            type_key(hwnd, ID_OPENAI_KEY, "sk-bad-whole-key");
+            drain_posted(owner, crate::app::WM_APP_SETTINGS_SAVE);
+            drain_posted(owner, crate::app::WM_APP_SETTINGS_LEFT);
+            unsafe { SendMessageW(hwnd, WM_CLOSE, None, None) };
+            assert!(take_posted(owner, crate::app::WM_APP_SETTINGS_SAVE).is_some());
+            let left = take_last_posted(owner, crate::app::WM_APP_SETTINGS_LEFT).unwrap();
+            assert_eq!(left.wParam.0, 0);
+            assert_eq!(queued("OpenAI did not accept the key"), 0, "too early");
+            let _ = release.send(());
+            wait_checks(1);
+            assert_eq!(queued("OpenAI did not accept the key"), 1);
+            assert!(take_posted(owner, crate::app::WM_APP_SHELL_OPEN_DONE).is_some());
+            assert!(take_posted(owner, crate::app::WM_APP_SHELL_OPEN_DONE).is_none());
+            crate::app::retract_shell_open_failure(&commit::late_refusal_card(0).0);
+        });
+    }
+
+    /// Key A is out for checking, key B replaces it, the window closes: B is
+    /// saved, and A's refusal (A is not what was saved) raises no card.
+    #[test]
+    fn a_replaced_keys_refusal_is_not_a_late_card() {
+        with_open_window(|hwnd, owner| {
+            let _queue = crate::test_locks::lock_shell_queue();
+            let a = "sk-ant-bad-key";
+            let b = "sk-ant-ok-key";
+            let release_a = gate_check(hwnd, a);
+            let release_b = gate_check(hwnd, b);
+            drain_posted(owner, crate::app::WM_APP_SHELL_OPEN_DONE);
+            type_key(hwnd, ID_ANTHROPIC_KEY, a);
+            type_key(hwnd, ID_ANTHROPIC_KEY, b);
+            drain_posted(owner, crate::app::WM_APP_SETTINGS_SAVE);
+            unsafe { SendMessageW(hwnd, WM_CLOSE, None, None) };
+            assert!(take_posted(owner, crate::app::WM_APP_SETTINGS_SAVE).is_some());
+            let _ = release_a.send(());
+            let _ = release_b.send(());
+            wait_checks(2);
+            assert_eq!(queued("Anthropic did not accept the key"), 0);
+            assert!(take_posted(owner, crate::app::WM_APP_SHELL_OPEN_DONE).is_none());
+        });
+    }
+
+    /// A plain destroy (not the close button) with a check out: nothing saved
+    /// it, so it is counted as unsaved, not dropped silently.
+    #[test]
+    fn a_plain_destroy_with_a_key_check_out_counts_the_key_as_unsaved() {
+        with_open_window(|hwnd, owner| {
+            let release = gate_check(hwnd, "sk-ok-whole-key");
+            type_key(hwnd, ID_OPENAI_KEY, "sk-ok-whole-key");
+            drain_posted(owner, crate::app::WM_APP_SETTINGS_SAVE);
+            drain_posted(owner, crate::app::WM_APP_SETTINGS_LEFT);
+            close_now();
+            assert!(take_posted(owner, crate::app::WM_APP_SETTINGS_SAVE).is_none());
+            let left = take_last_posted(owner, crate::app::WM_APP_SETTINGS_LEFT).unwrap();
+            assert_eq!(left.wParam.0, 1, "the unsaved key is counted");
+            let _ = release.send(());
         });
     }
 
@@ -16625,8 +19525,9 @@ mod tests {
                 }
                 let target = changed(field, &base);
                 show_field(inner, field, &target);
-                let mut form = build_config(&base, &read_raw_form(inner));
-                form.hotkeys = inner.hotkeys.clone();
+                // The form the commit reads: the staged chords, and the key
+                // mode and press time from their own rows (#393).
+                let form = finalize_config(inner, &read_raw_form(inner));
                 assert!(
                     !commit::differs(field, &form, &target),
                     "{field:?} was not shown"
@@ -16672,8 +19573,10 @@ mod tests {
         assert!(command.contains("commit_trigger(id, notify)"));
         assert!(command.contains("ID_UNDO if notify == BN_CLICKED"));
         assert!(command.contains("ID_APPLY_FOCUSED => commit_focused(inner)"));
-        // No timer but the one a pending shortcut needs, and no polling.
-        assert_eq!(code.matches("SetTimer(").count(), 1, "a timer was added");
+        // No timer but the one a pending shortcut needs and the "Checking
+        // Ollama" cue (#828, stopped by the result), and no polling.
+        assert_eq!(code.matches("SetTimer(").count(), 2, "a timer was added");
+        assert!(code.contains("fn stop_checking_animation("));
         // The commit path never touches the file.
         let a = code.find("fn commit_field(").unwrap();
         let b = code.find("fn commit_autostart(").unwrap();

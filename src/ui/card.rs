@@ -109,15 +109,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos,
-    GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    IsChild, IsWindow, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW, SendMessageW,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    GetForegroundWindow, GetMessageTime, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, IsChild, IsWindow, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW,
+    SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     SystemParametersInfoW, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, GWL_EXSTYLE,
     HMENU, HWND_TOPMOST, IDC_ARROW, NONCLIENTMETRICSW, SPI_GETCLIENTAREAANIMATION,
     SPI_GETNONCLIENTMETRICS, SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     WM_APP, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND,
-    WM_GETOBJECT, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_GETOBJECT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SETCURSOR, WM_SETFOCUS, WM_SETFONT, WM_SETTINGCHANGE,
     WM_SHOWWINDOW, WM_SYSCOLORCHANGE, WM_THEMECHANGED, WM_TIMER, WM_USER, WNDCLASSEXW, WS_CHILD,
     WS_DISABLED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP,
@@ -164,6 +164,13 @@ pub const WM_APP_CARD_COPY_DETAILS: u32 = WM_APP + 17;
 /// Registered in `app.rs`'s `ALL_WM_APP_IDS` (issue #163).
 pub const WM_APP_CARD_REPORT_PROBLEM: u32 = WM_APP + 25;
 
+/// Posted to the card's owner window when the user activates the one extra
+/// link an answer card can carry ([`Card::show_answer_with_action`], #699).
+/// Carries no payload: the owner knows which card it showed. A stale post
+/// after another card replaced it is harmless, the owner re-checks its own
+/// state. Registered in `app.rs`'s `ALL_WM_APP_IDS` (issue #163).
+pub const WM_APP_CARD_ACTION: u32 = WM_APP + 29;
+
 mod options;
 #[cfg(test)]
 mod uia_tests;
@@ -192,7 +199,8 @@ pub enum CardState {
     /// The confirmation state (#26): a proposal rendered as a compact form
     /// (title + one row per schema field), with "Do it" / "Edit" buttons.
     /// No Cancel button (#392): nothing has run yet, so there is nothing to
-    /// undo -- Esc or a click elsewhere dismiss it instead. See
+    /// undo -- Esc or the Wingman key dismiss it instead (#324: it survives
+    /// focus loss and a click elsewhere; only the send preview does not). See
     /// [`Card::show_preview`].
     Preview,
     /// The options card (#307): a summary and 2 to 4 one-click choices for
@@ -292,11 +300,18 @@ impl Card {
             copy_feedback: CopyFeedback::None,
             read_aloud_available: false,
             read_aloud_rect: None,
+            action_label: None,
+            action_rect: None,
             speaker: None,
             reading: false,
             reading_stream: 0,
             preview_decision_pending: false,
             preview_generation: 0,
+            preview_key_arm_ms: if class_name == CLASS_NAME {
+                PREVIEW_KEY_ARM_MS
+            } else {
+                0
+            },
             edit_bg_brush: HBRUSH(std::ptr::null_mut()),
             pending_stage: PendingStage::Working,
             animations_enabled: true,
@@ -406,6 +421,23 @@ impl Card {
             .show_collapsed(headline, detail, auto_dismiss_secs, difficulty);
         // Issue #77: an answer card offers "Read aloud" once expanded.
         self.inner.read_aloud_available = true;
+    }
+
+    /// #699: a status answer that also offers one action as a footer link
+    /// (after the card is expanded). The link takes the place of "Read
+    /// aloud"; activating it posts [`WM_APP_CARD_ACTION`] to the owner. Only
+    /// for an opt-in step the user must ask for, like the PC check's timed
+    /// request.
+    pub fn show_answer_with_action(
+        &mut self,
+        headline: &str,
+        detail: &str,
+        auto_dismiss_secs: u32,
+        action_label: &'static str,
+    ) {
+        self.show_answer(headline, detail, auto_dismiss_secs, None);
+        self.inner.read_aloud_available = false;
+        self.inner.action_label = Some(action_label);
     }
 
     /// Issue #531: like [`Card::show_answer`], and the card also offers
@@ -676,6 +708,21 @@ impl Card {
         }
     }
 
+    /// The UI gallery's preview with a confirm label far wider than the
+    /// button, to look at the end ellipsis (#828).
+    #[cfg(any(test, debug_assertions))]
+    pub(crate) fn show_preview_long_button_for_gallery(
+        &mut self,
+        title: &str,
+        schema: &serde_json::Value,
+        proposal_value: &serde_json::Value,
+        label: &'static str,
+    ) -> u32 {
+        self.inner
+            .show_preview_labeled(title, schema, proposal_value, false, label, None);
+        self.inner.preview_generation
+    }
+
     /// The card's own window proc dispatches internally; this is the seam
     /// tests use to feed synthetic messages.
     #[allow(dead_code)]
@@ -712,7 +759,8 @@ impl Drop for Card {
 const WM_CARD_SPEECH_END: u32 = WM_USER + 0x77;
 
 /// #255: a preview command (Do it, Cancel, Edit) posted by a preview child
-/// control's subclass: Enter, Esc, or a click-away `WM_KILLFOCUS`. `wparam`
+/// control's subclass: Enter, Esc, or (send preview only) a click-away
+/// `WM_KILLFOCUS`. `wparam`
 /// is the command id, `lparam` the preview generation that was live when it
 /// was posted. A real button click still arrives as `WM_COMMAND`. The tag is
 /// why this is its own message: a `WM_COMMAND` `lparam` already holds the
@@ -834,15 +882,21 @@ struct Palette {
 
 /// The card's colours for `theme`, from the shared tokens (#362). Light and
 /// dark are fixed; high contrast takes the system colours in `sys`.
-fn palette_for(theme: Theme, sys: &SysColors) -> Palette {
+fn palette_for(theme: Theme, sys: &SysColors, accent: crate::ui::theme::AccentShades) -> Palette {
     let tokens = Tokens::for_theme(theme, sys);
+    // Links follow the user's accent in light and dark (#998); high contrast
+    // keeps the system hotlight the token already holds.
+    let link = match theme {
+        Theme::HighContrast => tokens.link,
+        _ => crate::ui::theme::link_ink(theme, accent, tokens.surface),
+    };
     Palette {
         bg: tokens.surface,
         border: tokens.border,
         headline: tokens.text,
         detail: tokens.text_dim,
         hint: tokens.text_faint,
-        link: tokens.link,
+        link,
         danger: tokens.danger,
     }
 }
@@ -1271,6 +1325,8 @@ enum FooterLink {
     Report,
     ReadAloud,
     Copy,
+    /// The one extra action link (#699).
+    Action,
 }
 
 impl FooterLink {
@@ -1281,6 +1337,7 @@ impl FooterLink {
             FooterLink::Report => 2,
             FooterLink::ReadAloud => 3,
             FooterLink::Copy => 4,
+            FooterLink::Action => 5,
         }
     }
 
@@ -1290,6 +1347,7 @@ impl FooterLink {
             FooterLink::Report,
             FooterLink::ReadAloud,
             FooterLink::Copy,
+            FooterLink::Action,
         ]
         .into_iter()
         .find(|l| l.uia_id() == id)
@@ -1435,6 +1493,7 @@ fn footer_glyph(label: &str) -> char {
         "Stop reading" => '\u{E71A}',
         "Report a problem" => '\u{E939}',
         "Copied" => '\u{E73E}',
+        "Time a request" => '\u{E916}',
         // "Copy", "Copy details" and "Couldn't copy".
         _ => '\u{E8C8}',
     }
@@ -1522,7 +1581,7 @@ const STILL_WORKING_DELAY_MS: u32 = 4000;
 /// (animate) on any Win32 failure, matching this module's existing degrade
 /// pattern of "keep the pre-existing behaviour" rather than inventing a new
 /// failure mode.
-fn client_area_animation_enabled() -> bool {
+pub(crate) fn client_area_animation_enabled() -> bool {
     // SPI_GETCLIENTAREAANIMATION writes a Win32 BOOL (a plain 4-byte int, 0
     // or nonzero) through pvParam -- a raw i32 avoids depending on exactly
     // which module this `windows` crate version exports its BOOL type from.
@@ -1695,6 +1754,12 @@ struct CardInner {
     /// The "Read aloud" footer's hit-test rect while Expanded, same
     /// coordinates and same no-scroll-math reasoning as `copy_details_rect`.
     read_aloud_rect: Option<RECT>,
+    /// #699: the label of the one extra action link, set only by
+    /// [`Card::show_answer_with_action`] and cleared by every other card.
+    action_label: Option<&'static str>,
+    /// Its hit rectangle in the pinned footer, same coordinates as
+    /// `read_aloud_rect`.
+    action_rect: Option<RECT>,
     /// Issue #531: `true` while the card is an answer card, i.e. one with a
     /// "Copy" link in the footer once Expanded.
     copy_available: bool,
@@ -1731,6 +1796,9 @@ struct CardInner {
     /// without a generation the owner would process that abandonment later
     /// and clear the state belonging to the preview now on screen.
     preview_generation: u32,
+    /// #1212: how long after a preview is shown a key press may not confirm
+    /// it. Zero (the test window class) turns the time rule off.
+    preview_key_arm_ms: u32,
     /// Issue #350: the brush WM_CTLCOLOREDIT returns for preview EDIT
     /// fields, matching `self.theme`. Created lazily on first use and cached
     /// rather than created per-paint (WM_CTLCOLOREDIT fires on every
@@ -1975,6 +2043,9 @@ impl CardInner {
         // on, right after this call returns.
         self.read_aloud_available = false;
         self.read_aloud_rect = None;
+        // #699: and the extra action link.
+        self.action_label = None;
+        self.action_rect = None;
         // Issue #531: same for "Copy"; `reset_activation_and_timers` above
         // already killed its timer.
         self.copy_available = false;
@@ -2130,7 +2201,7 @@ impl CardInner {
 
     /// The card's colours in its current theme.
     fn palette(&self) -> Palette {
-        palette_for(self.theme, &self.sys)
+        palette_for(self.theme, &self.sys, self.accent_shades)
     }
 
     /// The colours for the preview buttons while high contrast is on, from
@@ -2310,6 +2381,24 @@ impl CardInner {
         }
     }
 
+    /// #699: `true` when `(x, y)` lands on the extra action link.
+    fn point_hits_action(&self, x: i32, y: i32) -> bool {
+        let Some(r) = self.action_rect else {
+            return false;
+        };
+        (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y)
+    }
+
+    /// #699: click, Enter or Space on the extra action link. Only notifies
+    /// the owner, which does the work off the UI thread.
+    fn action_activated(&mut self) {
+        if let Some(owner) = self.owner {
+            unsafe {
+                let _ = PostMessageW(Some(owner), WM_APP_CARD_ACTION, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
     /// Issue #77: `true` when `(x, y)` (client-window coordinates) lands on
     /// the pinned "Read aloud" footer; `false` when there is no such footer.
     fn point_hits_read_aloud(&self, x: i32, y: i32) -> bool {
@@ -2398,6 +2487,7 @@ impl CardInner {
             (FooterLink::Report, self.report_rect),
             (FooterLink::ReadAloud, self.read_aloud_rect),
             (FooterLink::Copy, self.copy_rect),
+            (FooterLink::Action, self.action_rect),
         ]
         .into_iter()
         .filter_map(|(link, rect)| rect.map(|_| link))
@@ -2411,6 +2501,7 @@ impl CardInner {
             FooterLink::Report => "Report a problem",
             FooterLink::ReadAloud => self.read_aloud_label(),
             FooterLink::Copy => self.copy_label(),
+            FooterLink::Action => self.action_label.unwrap_or(""),
         }
     }
 
@@ -2591,6 +2682,7 @@ impl CardInner {
             Some(FooterLink::Report) => self.report_activated(),
             Some(FooterLink::ReadAloud) => self.read_aloud_activated(),
             Some(FooterLink::Copy) => self.copy_activated(),
+            Some(FooterLink::Action) => self.action_activated(),
             None => return false,
         }
         true
@@ -2602,6 +2694,7 @@ impl CardInner {
             .or(self.report_rect)
             .or(self.read_aloud_rect)
             .or(self.copy_rect)
+            .or(self.action_rect)
     }
 
     /// Issue #531: `true` when `(x, y)` lands on the "Copy" link.
@@ -2865,12 +2958,15 @@ impl CardInner {
         // needs no scroll_offset math (see `copy_details_rect`'s doc
         // comment). Only an error card (`copy_details_available`) reserves
         // the space at all.
-        let footer_h =
-            if self.copy_details_available || self.read_aloud_available || self.copy_available {
-                self.line_height(self.fonts.caption).max(1)
-            } else {
-                0
-            };
+        let footer_h = if self.copy_details_available
+            || self.read_aloud_available
+            || self.copy_available
+            || self.action_label.is_some()
+        {
+            self.line_height(self.fonts.caption).max(1)
+        } else {
+            0
+        };
         let footer_gap = if footer_h > 0 { gap } else { 0 };
 
         let work_h = (work.bottom - work.top).max(1);
@@ -2937,6 +3033,14 @@ impl CardInner {
             let (read, copy) = footer_links_layout(f, read_w, copy_w, gap);
             self.read_aloud_rect = read;
             self.copy_rect = (self.copy_available && rect_has_area(copy)).then_some(copy);
+        }
+        // #699: the extra action link takes the first slot of the row.
+        self.action_rect = None;
+        if let (Some(f), Some(label)) = (footer, self.action_label) {
+            let w = self.measure_label(self.fonts.caption, label).0 + self.footer_icon_indent();
+            let gap = self.scale(FOOTER_LINK_GAP_DP);
+            let (rect, _) = footer_links_layout(f, Some(w), 0, gap);
+            self.action_rect = rect.filter(|r| rect_has_area(*r));
         }
         // #606: a re-layout (a DPI change) can drop the focused link.
         if self
@@ -3601,6 +3705,7 @@ impl CardInner {
             (self.report_rect, "Report a problem"),
             (self.read_aloud_rect, self.read_aloud_label()),
             (self.copy_rect, self.copy_label()),
+            (self.action_rect, self.action_label.unwrap_or("")),
         ];
         let _ = SelectClipRgn(hdc, None);
         SelectObject(hdc, HGDIOBJ(self.fonts.caption.0));
@@ -3672,6 +3777,7 @@ impl CardInner {
             FooterLink::Report => self.report_rect,
             FooterLink::ReadAloud => self.read_aloud_rect,
             FooterLink::Copy => self.copy_rect,
+            FooterLink::Action => self.action_rect,
         }
     }
 
@@ -3846,6 +3952,8 @@ impl CardInner {
                         self.read_aloud_activated();
                     } else if self.point_hits_copy(x, y) {
                         self.copy_activated();
+                    } else if self.point_hits_action(x, y) {
+                        self.action_activated();
                     }
                 } else {
                     self.try_expand();
@@ -3935,10 +4043,29 @@ impl CardInner {
                 {
                     // Issue #77: Enter toggles "Read aloud" the same way.
                     self.read_aloud_activated();
+                } else if self.state == CardState::Expanded
+                    && wparam.0 as u16 == VK_RETURN.0
+                    && self.action_rect.is_some()
+                {
+                    // #699: Enter runs the extra action link.
+                    self.action_activated();
                 } else if self.state == CardState::Preview {
                     let enter_confirms = self.preview.as_ref().map_or(true, |p| p.enter_confirms);
                     if let Some(command_id) = preview_key_command(wparam.0 as u16, enter_confirms) {
-                        self.run_preview_command(command_id);
+                        // #1212: a key meant for another window can land
+                        // here the moment the card takes focus.
+                        let held_back = command_id == ID_PREVIEW_DO_IT
+                            && !self.preview.as_ref().map_or(true, |p| {
+                                preview_confirm_key_allowed(
+                                    unsafe { GetMessageTime() } as u32,
+                                    p.shown_tick,
+                                    p.key_arm_ms,
+                                    lparam.0,
+                                )
+                            });
+                        if !held_back {
+                            self.run_preview_command(command_id);
+                        }
                     }
                 }
                 Some(LRESULT(0))
@@ -4104,6 +4231,8 @@ impl CardInner {
             error: None,
             confirm_label,
             enter_confirms: label_confirms_with_enter(confirm_label),
+            shown_tick: unsafe { windows::Win32::System::SystemInformation::GetTickCount() },
+            key_arm_ms: self.preview_key_arm_ms,
             note: note.filter(|n| !n.is_empty()).map(str::to_string),
         });
         // #225: from here until a decision is reported, tearing this
@@ -5123,6 +5252,10 @@ struct PreviewUi {
     /// Whether Enter presses the confirm button; `false` for the send
     /// preview (#105), which is click-only.
     enter_confirms: bool,
+    /// #1212: `GetTickCount` when the preview was shown, and the delay after
+    /// it during which a key may not confirm (see [`preview_confirm_key_allowed`]).
+    shown_tick: u32,
+    key_arm_ms: u32,
     /// #228: a small display-only line under the fields, naming the model
     /// that answered when a fallback did. Not a field: never confirmed.
     note: Option<String>,
@@ -5185,6 +5318,48 @@ fn preview_key_command(vk: u16, enter_confirms: bool) -> Option<i32> {
     }
 }
 
+/// #1212: how long after a writing preview appears a key may not confirm it.
+/// The model answer arrives seconds after the press, so a user still typing
+/// in the target window can hit Enter or Space just as the card takes focus.
+/// Short enough that nobody waits for it; a click is never held back. This
+/// is a time rule (`GetMessageTime` against the show tick), so there is no
+/// timer and no idle cost. THEORY (unverified): a keystroke that lands later
+/// than this is indistinguishable from a deliberate one.
+const PREVIEW_KEY_ARM_MS: u32 = 500;
+
+/// Whether a confirming key-down (Enter) may press "Do it": not a held key
+/// repeating (bit 30 of `key_lparam`), and stamped `arm_ms` or more after the
+/// preview was shown. `arm_ms == 0` turns the time rule off. Wrap-safe: the
+/// tick counter is a `u32` of milliseconds.
+fn preview_confirm_key_allowed(
+    msg_time: u32,
+    shown_tick: u32,
+    arm_ms: u32,
+    key_lparam: isize,
+) -> bool {
+    if key_lparam & (1 << 30) != 0 {
+        return false;
+    }
+    if arm_ms == 0 {
+        return true;
+    }
+    // The i32 view of the wrapped difference reads negative once the preview
+    // has been open about 24.8 days; accepted, a preview never stays that long.
+    msg_time.wrapping_sub(shown_tick) as i32 >= arm_ms as i32
+}
+
+/// The show tick and arming delay of the preview showing in `card`, for the
+/// child-control subclass. Read-only, like [`live_preview_generation`].
+unsafe fn live_preview_key_gate(card: HWND) -> Option<(u32, u32)> {
+    let ptr = GetWindowLongPtrW(card, GWLP_USERDATA) as *const CardInner;
+    if ptr.is_null() {
+        return None;
+    }
+    (*std::ptr::addr_of!((*ptr).preview))
+        .as_ref()
+        .map(|p| (p.shown_tick, p.key_arm_ms))
+}
+
 /// The confirm button's text on the send preview (#105).
 const SEND_CONFIRM_LABEL: &str = "Send";
 
@@ -5241,8 +5416,17 @@ unsafe fn live_preview_generation(card: HWND) -> u32 {
 /// the card's own and `IsChild` is never true for it, so it already
 /// computes `new_focus_is_card_or_descendant == false` the same as any
 /// other outside window.
-fn preview_focus_left_the_card(new_focus_is_card_or_descendant: bool) -> bool {
-    !new_focus_is_card_or_descendant
+///
+/// #324: only the send preview (#105) cancels. Its worker is blocked on it,
+/// so a forgotten one would hold the app busy, and there is nothing in it to
+/// lose. A Do it / Edit preview can hold edits, so an Alt+Tab to check a date
+/// leaves it up; it closes on Esc, the Wingman key or its own buttons.
+/// `is_send_preview` is `!enter_confirms`, the one flag the card keeps for it.
+fn preview_cancels_on_focus_loss(
+    new_focus_is_card_or_descendant: bool,
+    is_send_preview: bool,
+) -> bool {
+    !new_focus_is_card_or_descendant && is_send_preview
 }
 
 /// Subclass installed on every preview EDIT/BUTTON child control so Enter
@@ -5270,7 +5454,7 @@ fn preview_focus_left_the_card(new_focus_is_card_or_descendant: bool) -> bool {
 /// between THEM, not off the card window itself, until it leaves the whole
 /// group. So this subclass, installed on every one of those children,
 /// checks each `WM_KILLFOCUS`'s own new-focus target (`wparam`) against the
-/// card window group via [`preview_focus_left_the_card`] and posts
+/// card window group via [`preview_cancels_on_focus_loss`] and posts
 /// `ID_PREVIEW_CANCEL` the same way Enter/Esc already do when it has.
 unsafe extern "system" fn preview_control_subclass(
     hwnd: HWND,
@@ -5281,10 +5465,34 @@ unsafe extern "system" fn preview_control_subclass(
     ref_data: usize,
 ) -> LRESULT {
     let parent = HWND(ref_data as *mut c_void);
+    // #1212: Space presses a focused button on its own, so a Space meant for
+    // another window must not reach it inside the arming delay.
+    if (msg == WM_KEYDOWN || msg == WM_KEYUP)
+        && wparam.0 as u16 == VK_SPACE.0
+        && is_owner_drawn_button(hwnd)
+    {
+        if let Some((shown, arm_ms)) = live_preview_key_gate(parent) {
+            if !preview_confirm_key_allowed(GetMessageTime() as u32, shown, arm_ms, lparam.0) {
+                return LRESULT(0);
+            }
+        }
+    }
     if msg == WM_KEYDOWN {
         if let Some(command_id) =
             preview_key_command(wparam.0 as u16, live_preview_enter_confirms(parent))
         {
+            if command_id == ID_PREVIEW_DO_IT {
+                if let Some((shown, arm_ms)) = live_preview_key_gate(parent) {
+                    if !preview_confirm_key_allowed(
+                        GetMessageTime() as u32,
+                        shown,
+                        arm_ms,
+                        lparam.0,
+                    ) {
+                        return LRESULT(0);
+                    }
+                }
+            }
             let _ = PostMessageW(
                 Some(parent),
                 WM_CARD_PREVIEW_COMMAND,
@@ -5298,7 +5506,8 @@ unsafe extern "system" fn preview_control_subclass(
         let new_focus = HWND(wparam.0 as *mut c_void);
         let new_focus_is_card_or_descendant =
             new_focus == parent || unsafe { IsChild(parent, new_focus) }.as_bool();
-        if preview_focus_left_the_card(new_focus_is_card_or_descendant) {
+        let is_send_preview = !live_preview_enter_confirms(parent);
+        if preview_cancels_on_focus_loss(new_focus_is_card_or_descendant, is_send_preview) {
             let _ = PostMessageW(
                 Some(parent),
                 WM_CARD_PREVIEW_COMMAND,
@@ -6293,6 +6502,78 @@ mod tests {
         assert_eq!(card.inner.copy_label(), "Copy");
     }
 
+    // -- the one extra action link on an answer card (#699) ----------------
+
+    #[test]
+    fn an_answer_with_an_action_offers_that_link_instead_of_read_aloud() {
+        let mut card = Card::new_for_test(instance()).expect("Card::new_for_test");
+        card.set_owner(card.hwnd());
+        card.show_answer_with_action("Local models: slow", "detail text", 0, "Time a request");
+        card.inner.try_expand();
+        let rect = card.inner.action_rect.expect("action link");
+        assert!(card.inner.read_aloud_rect.is_none());
+        assert!(card.inner.copy_rect.is_none());
+        assert_eq!(card.inner.footer_links(), vec![FooterLink::Action]);
+        assert_eq!(card.inner.link_label(FooterLink::Action), "Time a request");
+        assert!(card.inner.point_hits_action(rect.left, rect.top));
+        assert!(!card.inner.point_hits_action(rect.left, rect.top - 40));
+        let label = card
+            .inner
+            .measure_label(card.inner.fonts.caption, "Time a request")
+            .0;
+        assert!(rect.right - rect.left >= label + card.inner.footer_icon_indent());
+    }
+
+    #[test]
+    fn a_later_plain_card_drops_the_action_link() {
+        let mut card = Card::new_for_test(instance()).expect("Card::new_for_test");
+        card.set_owner(card.hwnd());
+        card.show_answer_with_action("Local models: slow", "detail text", 0, "Time a request");
+        card.show_answer("Paused", "Resume.", 0, None);
+        card.inner.try_expand();
+        assert!(card.inner.action_rect.is_none());
+        assert!(!card.inner.footer_links().contains(&FooterLink::Action));
+        card.show_answer_with_action("Local models: slow", "detail text", 0, "Time a request");
+        card.show_error("Oops", "detail");
+        card.inner.try_expand();
+        assert!(card.inner.action_rect.is_none());
+    }
+
+    #[test]
+    fn activating_the_action_link_posts_wm_app_card_action_to_the_owner() {
+        use windows::Win32::UI::WindowsAndMessaging::{PeekMessageW, MSG, PM_REMOVE};
+        let mut card = Card::new_for_test(instance()).expect("Card::new_for_test");
+        card.set_owner(card.hwnd());
+        card.show_answer_with_action("Local models: slow", "detail text", 0, "Time a request");
+        card.inner.try_expand();
+        card.inner.focus_link = Some(FooterLink::Action);
+        assert!(card.inner.activate_focused_link());
+        let mut msg = MSG::default();
+        let found = unsafe { PeekMessageW(&mut msg, Some(card.hwnd()), 0, 0, PM_REMOVE).as_bool() };
+        assert!(found, "the link must post to the owner");
+        assert_eq!(msg.message, WM_APP_CARD_ACTION);
+    }
+
+    #[test]
+    fn the_action_link_is_reachable_by_screen_reader() {
+        assert_eq!(
+            FooterLink::from_uia_id(FooterLink::Action.uia_id()),
+            Some(FooterLink::Action)
+        );
+        let ids = [
+            FooterLink::CopyDetails,
+            FooterLink::Report,
+            FooterLink::ReadAloud,
+            FooterLink::Copy,
+            FooterLink::Action,
+        ]
+        .map(FooterLink::uia_id);
+        let mut sorted = ids.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), ids.len(), "UIA ids must be distinct");
+    }
+
     #[test]
     fn only_answer_cards_get_a_copy_link() {
         let mut card = Card::new_for_test(instance()).expect("Card::new_for_test");
@@ -6971,7 +7252,7 @@ mod tests {
             let preview = card.inner.preview.as_ref().unwrap();
             let (do_it, edit) = (preview.do_it_btn, preview.edit_btn.unwrap());
             let do_px = drawn_pixel(&mut card, do_it, ID_PREVIEW_DO_IT, 0, 8, 12);
-            let bg = palette_for(theme, &SysColors::read()).bg;
+            let bg = palette_for(theme, &SysColors::read(), theme::DEFAULT_ACCENT).bg;
             assert_eq!(
                 do_px,
                 system_accent(theme, bg),
@@ -6980,7 +7261,7 @@ mod tests {
             let edit_px = drawn_pixel(&mut card, edit, ID_PREVIEW_EDIT, 0, 8, 12);
             assert_eq!(
                 edit_px,
-                palette_for(theme, &SysColors::read()).bg,
+                palette_for(theme, &SysColors::read(), theme::DEFAULT_ACCENT).bg,
                 "Edit is an outline on the card background"
             );
         }
@@ -7360,7 +7641,7 @@ mod tests {
     #[test]
     fn the_high_contrast_palette_is_the_system_colours() {
         let sys = theme::HC_BLACK;
-        let p = palette_for(Theme::HighContrast, &sys);
+        let p = palette_for(Theme::HighContrast, &sys, theme::DEFAULT_ACCENT);
         assert_eq!(p.bg, sys.window);
         assert_eq!(p.headline, sys.window_text);
         assert_eq!(p.detail, sys.window_text);
@@ -7370,7 +7651,10 @@ mod tests {
         );
         assert_eq!(p.danger, sys.window_text);
         // Dark ignores the system colours.
-        assert_eq!(palette_for(Theme::Dark, &sys).bg, theme::DARK.surface);
+        assert_eq!(
+            palette_for(Theme::Dark, &sys, theme::DEFAULT_ACCENT).bg,
+            theme::DARK.surface
+        );
     }
 
     #[test]
@@ -7406,12 +7690,29 @@ mod tests {
     }
 
     #[test]
+    fn the_card_palette_link_follows_the_accent_it_is_given() {
+        let sys = SysColors::read();
+        let green = theme::AccentShades {
+            light2: theme::rgb(0x6C, 0xE0, 0x9A),
+            dark1: theme::rgb(0x00, 0x7A, 0x3D),
+        };
+        for t in [Theme::Light, Theme::Dark] {
+            let blue = palette_for(t, &sys, theme::DEFAULT_ACCENT).link;
+            let other = palette_for(t, &sys, green).link;
+            assert_ne!(
+                blue, other,
+                "{t:?}: the accent argument must reach the link"
+            );
+        }
+    }
+
+    #[test]
     fn footer_links_use_the_link_colour_not_the_hint() {
-        let p = palette_for(Theme::HighContrast, &theme::HC_BLACK);
+        let p = palette_for(Theme::HighContrast, &theme::HC_BLACK, theme::DEFAULT_ACCENT);
         assert_eq!(p.link, theme::HC_BLACK.hotlight);
         assert_ne!(p.link, p.hint);
-        let l = palette_for(Theme::Light, &theme::HC_BLACK);
-        assert_eq!(l.link, l.hint);
+        let l = palette_for(Theme::Light, &theme::HC_BLACK, theme::DEFAULT_ACCENT);
+        assert_ne!(l.link, l.hint, "#998: light links are not hint text");
     }
 
     #[test]
@@ -7545,7 +7846,7 @@ mod tests {
     fn card_palettes_keep_the_colours_they_always_had() {
         // #362 slice 1 moved the values into `theme`; the card must paint
         // exactly what it painted before. Literal numbers on purpose.
-        let d = palette_for(Theme::Dark, &SysColors::read());
+        let d = palette_for(Theme::Dark, &SysColors::read(), theme::DEFAULT_ACCENT);
         assert_eq!(
             (d.bg, d.border, d.headline, d.detail, d.hint),
             (
@@ -7556,7 +7857,7 @@ mod tests {
                 0x008C_8C8C
             )
         );
-        let l = palette_for(Theme::Light, &SysColors::read());
+        let l = palette_for(Theme::Light, &SysColors::read(), theme::DEFAULT_ACCENT);
         assert_eq!(
             (l.bg, l.border, l.headline, l.detail, l.hint),
             (
@@ -7580,12 +7881,12 @@ mod tests {
         // come from the same Palette the rest of the card paints with, not
         // a hardcoded pair -- otherwise dark mode gets a bright rectangle in
         // the one place the user reads carefully before confirming.
-        let dark = palette_for(Theme::Dark, &SysColors::read());
+        let dark = palette_for(Theme::Dark, &SysColors::read(), theme::DEFAULT_ACCENT);
         let (dark_text, dark_bg) = edit_field_colors(&dark, Theme::Dark, 0);
         assert_eq!(dark_bg, field_look(&dark, Theme::Dark, 0).fill);
         assert_eq!(dark_text, dark.headline);
 
-        let light = palette_for(Theme::Light, &SysColors::read());
+        let light = palette_for(Theme::Light, &SysColors::read(), theme::DEFAULT_ACCENT);
         let (light_text, light_bg) = edit_field_colors(&light, Theme::Light, 0);
         assert_eq!(light_bg, field_look(&light, Theme::Light, 0).fill);
         assert_eq!(light_text, light.headline);
@@ -7642,7 +7943,7 @@ mod tests {
         let sys = SysColors::read();
         let mut checked = 0;
         for theme in [Theme::Light, Theme::Dark] {
-            let p = palette_for(theme, &sys);
+            let p = palette_for(theme, &sys, theme::DEFAULT_ACCENT);
             let f = field_look(&p, theme, 0);
             let ratio =
                 |a: u32, b: u32| contrast_ratio(relative_luminance(a), relative_luminance(b));
@@ -7653,7 +7954,7 @@ mod tests {
             checked += 1;
         }
         // High contrast: the system colours, no custom fill.
-        let hc = palette_for(Theme::HighContrast, &theme::HC_BLACK);
+        let hc = palette_for(Theme::HighContrast, &theme::HC_BLACK, theme::DEFAULT_ACCENT);
         let f = field_look(&hc, Theme::HighContrast, theme::HC_BLACK.highlight);
         assert_eq!((f.fill, f.border, f.text), (hc.bg, hc.border, hc.headline));
         assert_ne!(f.border, f.fill);
@@ -8082,23 +8383,79 @@ mod tests {
         }
     }
 
-    // -- preview_focus_left_the_card: pure decision (#207) -------------------
+    // -- #1212: a key meant for another window must not confirm -------------
+
+    #[test]
+    fn a_confirm_key_is_ignored_until_the_arming_delay_has_passed() {
+        let shown = 10_000u32;
+        // Stamped before the card was shown, at the show, just inside the delay.
+        assert!(!preview_confirm_key_allowed(9_000, shown, 500, 0));
+        assert!(!preview_confirm_key_allowed(10_000, shown, 500, 0));
+        assert!(!preview_confirm_key_allowed(10_499, shown, 500, 0));
+        // At the delay and after it.
+        assert!(preview_confirm_key_allowed(10_500, shown, 500, 0));
+        assert!(preview_confirm_key_allowed(60_000, shown, 500, 0));
+        // The tick counter wrapping between show and key is still ordered.
+        assert!(!preview_confirm_key_allowed(100, u32::MAX - 100, 500, 0));
+        assert!(preview_confirm_key_allowed(600, u32::MAX - 100, 500, 0));
+    }
+
+    #[test]
+    fn a_held_key_repeating_never_confirms() {
+        // Bit 30 of the key-down lparam: the key was already down.
+        assert!(!preview_confirm_key_allowed(60_000, 10_000, 500, 1 << 30));
+        assert!(!preview_confirm_key_allowed(60_000, 10_000, 0, 1 << 30));
+    }
+
+    #[test]
+    fn a_zero_arming_delay_turns_the_time_rule_off() {
+        assert!(preview_confirm_key_allowed(0, 10_000, 0, 0));
+    }
+
+    #[test]
+    fn enter_stamped_inside_the_arming_delay_leaves_the_preview_open() {
+        let mut card = Card::new_for_test(instance()).expect("Card::new_for_test");
+        let (schema, value) = calendar_schema_and_value();
+        card.inner
+            .show_preview("Add to calendar", &schema, &value, false);
+        // A delay no test can outlast, whatever the message clock says.
+        card.inner.preview.as_mut().unwrap().key_arm_ms = 1_000_000;
+
+        let handled = card.handle_message(WM_KEYDOWN, WPARAM(VK_RETURN.0 as usize), LPARAM(0));
+        assert!(handled.is_some());
+        assert_eq!(card.state(), CardState::Preview);
+        assert!(card.take_confirmed().is_none());
+
+        // Esc is never held back.
+        card.handle_message(WM_KEYDOWN, WPARAM(VK_ESCAPE.0 as usize), LPARAM(0));
+        assert_eq!(card.state(), CardState::Hidden);
+    }
+
+    // -- preview_cancels_on_focus_loss: pure decision (#207) -------------------
 
     #[test]
     fn focus_staying_in_the_card_group_does_not_cancel() {
         // Tab between two preview fields, or focus landing on the Do
         // it/Edit button right before its own click fires: the new focus
         // target IS the card or a descendant of it.
-        assert!(!preview_focus_left_the_card(true));
+        for send in [false, true] {
+            assert!(!preview_cancels_on_focus_loss(true, send));
+        }
     }
 
     #[test]
-    fn focus_leaving_the_card_group_cancels() {
+    fn the_send_preview_cancels_when_focus_leaves_the_card_group() {
         // The new focus target is neither the card itself nor a descendant
         // -- covers both "another window" and WM_KILLFOCUS's own
         // wparam == 0 case (see this function's doc comment: both compute
         // new_focus_is_card_or_descendant == false at the call site).
-        assert!(preview_focus_left_the_card(false));
+        assert!(preview_cancels_on_focus_loss(false, true));
+    }
+
+    #[test]
+    fn a_do_it_preview_survives_focus_leaving_the_card_group() {
+        // #324: it can hold edits, and an Alt+Tab must not discard them.
+        assert!(!preview_cancels_on_focus_loss(false, false));
     }
 
     // -- preview state: real Win32 (#26) -------------------------------------
@@ -8336,7 +8693,7 @@ mod tests {
         let brush = result.expect("WM_CTLCOLOREDIT must be handled, not fall through to Def*");
         assert_ne!(brush.0, 0, "must return a real brush, not NULL");
 
-        let dark = palette_for(Theme::Dark, &SysColors::read());
+        let dark = palette_for(Theme::Dark, &SysColors::read(), theme::DEFAULT_ACCENT);
         let text_after = unsafe { GetTextColor(hdc) };
         let bg_after = unsafe { GetBkColor(hdc) };
         assert_eq!(text_after.0, dark.headline);
@@ -9164,6 +9521,86 @@ mod tests {
         assert_eq!((msg.wParam.0 & 0xFFFF) as i32, ID_PREVIEW_DO_IT);
     }
 
+    /// #1212: the child-control subclass is where Enter and Space actually
+    /// arrive while a field or button has focus, so the delay must hold there.
+    #[test]
+    fn the_subclass_holds_back_early_and_repeating_confirm_keys() {
+        use windows::Win32::UI::WindowsAndMessaging::{PeekMessageW, MSG, PM_REMOVE};
+
+        let mut card = Card::new_for_test(instance()).expect("Card::new_for_test");
+        let (schema, value) = calendar_schema_and_value();
+        card.inner
+            .show_preview("Add to calendar", &schema, &value, false);
+        let card_hwnd = card.hwnd();
+        let (do_it, start) = {
+            let p = card.inner.preview.as_ref().unwrap();
+            let start = p.edits.iter().find(|(n, _)| n == "start").unwrap().1;
+            (p.do_it_btn, start)
+        };
+        let send = |hwnd: HWND, msg: u32, vk: u16, lparam: isize| unsafe {
+            let _ = preview_control_subclass(
+                hwnd,
+                msg,
+                WPARAM(vk as usize),
+                LPARAM(lparam),
+                PREVIEW_SUBCLASS_ID,
+                card_hwnd.0 as usize,
+            );
+        };
+        let posted = || {
+            let mut m = MSG::default();
+            // Ranged peeks only: an unfiltered discard could loop on WM_PAINT.
+            let command = unsafe {
+                PeekMessageW(
+                    &mut m,
+                    Some(card_hwnd),
+                    WM_CARD_PREVIEW_COMMAND,
+                    WM_CARD_PREVIEW_COMMAND,
+                    PM_REMOVE,
+                )
+                .as_bool()
+            };
+            let click = unsafe {
+                PeekMessageW(&mut m, Some(card_hwnd), WM_COMMAND, WM_COMMAND, PM_REMOVE).as_bool()
+            };
+            command || click
+        };
+
+        // Inside the delay: Enter on a field, Enter and Space on the button.
+        card.inner.preview.as_mut().unwrap().key_arm_ms = 1_000_000;
+        send(start, WM_KEYDOWN, VK_RETURN.0, 0);
+        send(do_it, WM_KEYDOWN, VK_RETURN.0, 0);
+        send(do_it, WM_KEYDOWN, VK_SPACE.0, 0);
+        send(do_it, WM_KEYUP, VK_SPACE.0, 0);
+        assert!(!posted(), "an early key reached the Do it button");
+
+        // Past the delay: a repeating Space or Enter is still held back...
+        {
+            let p = card.inner.preview.as_mut().unwrap();
+            p.key_arm_ms = 1;
+            p.shown_tick = (unsafe { GetMessageTime() } as u32).wrapping_sub(10_000);
+        }
+        send(do_it, WM_KEYDOWN, VK_SPACE.0, 1 << 30);
+        send(do_it, WM_KEYDOWN, VK_RETURN.0, 1 << 30);
+        assert!(!posted(), "a repeating key reached the Do it button");
+
+        // ...and a fresh Enter is not (the gate is not a blanket refusal).
+        send(start, WM_KEYDOWN, VK_RETURN.0, 0);
+        assert!(posted(), "a fresh Enter past the delay must confirm");
+    }
+
+    #[test]
+    fn live_preview_key_gate_reads_the_showing_preview() {
+        let mut card = Card::new_for_test(instance()).expect("Card::new_for_test");
+        assert_eq!(unsafe { live_preview_key_gate(card.hwnd()) }, None);
+        let (schema, value) = calendar_schema_and_value();
+        card.inner
+            .show_preview("Add to calendar", &schema, &value, false);
+        card.inner.preview.as_mut().unwrap().key_arm_ms = 321;
+        let gate = unsafe { live_preview_key_gate(card.hwnd()) };
+        assert_eq!(gate.map(|g| g.1), Some(321));
+    }
+
     // -- stale preview command must not hijack a later preview (#255) -----
 
     #[test]
@@ -9178,7 +9615,7 @@ mod tests {
         use windows::Win32::UI::WindowsAndMessaging::{PeekMessageW, MSG, PM_REMOVE};
         let mut card = Card::new_for_test(instance()).expect("Card::new_for_test");
         let (schema, value) = calendar_schema_and_value();
-        card.inner.show_preview("Preview A", &schema, &value, false);
+        let _ = card.show_send_preview("Preview A", &schema, &value);
         let start_hwnd = card.inner.preview.as_ref().unwrap().edits[1].1;
         let card_hwnd = card.hwnd();
         unsafe {
@@ -9289,17 +9726,16 @@ mod tests {
     // -- click-away cancels the preview (#207) --------------------------
 
     #[test]
-    fn preview_control_subclass_posts_cancel_when_focus_leaves_the_card() {
+    fn preview_control_subclass_posts_cancel_when_focus_leaves_the_send_preview() {
         // Simulates a real click-away: WM_KILLFOCUS on a preview field whose
         // new focus target (wparam, per the real WM_KILLFOCUS contract) is
         // some other, unrelated window -- not the card, not one of its
-        // children.
+        // children. Only the send preview cancels (#324).
         use windows::Win32::UI::WindowsAndMessaging::{PeekMessageW, MSG, PM_REMOVE};
 
         let mut card = Card::new_for_test(instance()).expect("Card::new_for_test");
         let (schema, value) = calendar_schema_and_value();
-        card.inner
-            .show_preview("Add to calendar", &schema, &value, false);
+        let _ = card.show_send_preview("Send to anthropic?", &schema, &value);
         let start_hwnd = card
             .inner
             .preview
@@ -9356,17 +9792,16 @@ mod tests {
     }
 
     #[test]
-    fn preview_control_subclass_posts_cancel_when_nothing_gains_focus() {
+    fn preview_control_subclass_posts_cancel_when_nothing_gains_focus_in_the_send_preview() {
         // WM_KILLFOCUS's wparam is 0 when no window is gaining the focus at
-        // all (e.g. the whole app losing the foreground) -- must cancel the
-        // same as a click into another window, per preview_focus_left_the_card's
-        // doc comment.
+        // all (e.g. the whole app losing the foreground) -- the send preview
+        // cancels the same as for a click into another window, per
+        // preview_cancels_on_focus_loss's doc comment.
         use windows::Win32::UI::WindowsAndMessaging::{PeekMessageW, MSG, PM_REMOVE};
 
         let mut card = Card::new_for_test(instance()).expect("Card::new_for_test");
         let (schema, value) = calendar_schema_and_value();
-        card.inner
-            .show_preview("Add to calendar", &schema, &value, false);
+        let _ = card.show_send_preview("Send to anthropic?", &schema, &value);
         let start_hwnd = card
             .inner
             .preview
@@ -9398,16 +9833,60 @@ mod tests {
     }
 
     #[test]
-    fn preview_control_subclass_does_not_cancel_on_focus_moving_to_another_preview_control() {
-        // Tab moving focus from the "start" EDIT to the Do it button (both
-        // preview children) must not cancel -- the exact scenario
-        // preview_focus_left_the_card's doc comment names.
+    fn a_do_it_preview_keeps_its_edits_when_focus_leaves_the_card() {
+        // #324: the observable that differs if the cancel is still wired: a
+        // WM_CARD_PREVIEW_COMMAND carrying ID_PREVIEW_CANCEL is posted, or
+        // the card stops being a Preview once it is delivered.
         use windows::Win32::UI::WindowsAndMessaging::{PeekMessageW, MSG, PM_REMOVE};
 
         let mut card = Card::new_for_test(instance()).expect("Card::new_for_test");
         let (schema, value) = calendar_schema_and_value();
         card.inner
             .show_preview("Add to calendar", &schema, &value, false);
+        let start_hwnd = card.inner.preview.as_ref().unwrap().edits[0].1;
+        let card_hwnd = card.hwnd();
+        for new_focus in [0usize, 0x1234] {
+            unsafe {
+                let _ = preview_control_subclass(
+                    start_hwnd,
+                    WM_KILLFOCUS,
+                    WPARAM(new_focus),
+                    LPARAM(0),
+                    PREVIEW_SUBCLASS_ID,
+                    card_hwnd.0 as usize,
+                );
+            }
+            let mut msg = MSG::default();
+            let found = unsafe {
+                PeekMessageW(
+                    &mut msg,
+                    Some(card_hwnd),
+                    WM_CARD_PREVIEW_COMMAND,
+                    WM_CARD_PREVIEW_COMMAND,
+                    PM_REMOVE,
+                )
+                .as_bool()
+            };
+            let cancelled = found && (msg.wParam.0 & 0xFFFF) as i32 == ID_PREVIEW_CANCEL;
+            assert!(
+                !cancelled,
+                "focus {new_focus:#x} must not cancel a Do it preview"
+            );
+        }
+        assert_eq!(card.state(), CardState::Preview);
+    }
+
+    #[test]
+    fn preview_control_subclass_does_not_cancel_on_focus_moving_to_another_preview_control() {
+        // Tab moving focus from the "start" EDIT to the Do it button (both
+        // preview children) must not cancel -- the exact scenario
+        // preview_cancels_on_focus_loss's doc comment names.
+        use windows::Win32::UI::WindowsAndMessaging::{PeekMessageW, MSG, PM_REMOVE};
+
+        let mut card = Card::new_for_test(instance()).expect("Card::new_for_test");
+        let (schema, value) = calendar_schema_and_value();
+        // The send preview, the one kind that cancels on focus loss at all.
+        let _ = card.show_send_preview("Send to anthropic?", &schema, &value);
         let preview = card.inner.preview.as_ref().unwrap();
         let start_hwnd = preview
             .edits

@@ -95,6 +95,11 @@ impl Anthropic {
         let value: Value =
             serde_json::from_str(body).context("anthropic: response body is not valid JSON")?;
 
+        // #1285: a `type: "error"` body in a 2xx.
+        if let Some(e) = super::common::error_in_ok_body("anthropic", &value) {
+            return Err(e);
+        }
+
         let stop_reason = value.get("stop_reason").and_then(Value::as_str);
 
         if stop_reason == Some("refusal") {
@@ -120,9 +125,7 @@ impl Anthropic {
                 // never got to emit the answer -- a specific, reachable
                 // shape, not a generic malformed response (#155).
                 if stop_reason == Some("max_tokens") {
-                    return Err(anyhow!(
-                        "anthropic: The model ran out of room before answering. Lower the effort setting or raise the token limit."
-                    ));
+                    return Err(super::truncated_error("anthropic"));
                 }
                 return Err(match stop_reason {
                     Some("pause_turn") => anyhow!(
@@ -616,6 +619,29 @@ mod tests {
         assert_eq!(answer.difficulty, None);
     }
 
+    /// #1269: `max_tokens` with a text block is still a completion (the text
+    /// may be a whole valid answer); only the chain decides after parsing.
+    #[test]
+    fn parse_completion_keeps_text_when_stopped_at_max_tokens() {
+        let body = r#"{"stop_reason":"max_tokens","content":[{"type":"text","text":"{\"detail\":\"d\",\"headline\":\"h\"}"}]}"#;
+        let c = Anthropic::parse_completion(body).unwrap();
+        assert_eq!(c.stop, StopReason::MaxTokens);
+        assert!(crate::provider::parse_answer(&c.text).is_ok());
+    }
+
+    /// #1269: `max_tokens` with no text at all is the `Truncated` error.
+    #[test]
+    fn parse_completion_reports_truncated_for_max_tokens_with_no_text() {
+        let body =
+            r#"{"stop_reason":"max_tokens","content":[{"type":"thinking","thinking":"..."}]}"#;
+        let err = Anthropic::parse_completion(body).unwrap_err();
+        assert!(
+            err.downcast_ref::<super::super::Truncated>().is_some(),
+            "{err:#}"
+        );
+        assert!(err.to_string().contains("too long and got cut off"));
+    }
+
     #[test]
     fn parse_completion_rejects_refusal() {
         let body = fs::read_to_string("tests/fixtures/anthropic_response_refusal.json")
@@ -675,6 +701,18 @@ mod tests {
         assert_eq!((u.input_tokens, u.output_tokens), (120, 4000));
         assert!(Anthropic::parse_usage("not json").is_none());
         assert!(Anthropic::parse_usage(r#"{"content":[]}"#).is_none());
+    }
+
+    // #1285: Anthropic error bodies are {"type":"error","error":{...}}.
+    #[test]
+    fn parse_completion_surfaces_a_typed_error_body() {
+        let err = Anthropic::parse_completion(
+            r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
+        )
+        .unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("Overloaded"), "{text}");
+        assert!(!text.contains("no content"), "{text}");
     }
 
     #[test]

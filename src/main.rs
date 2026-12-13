@@ -14,6 +14,7 @@ mod config_example;
 mod config_writer;
 mod connectors;
 mod crash_note;
+mod dev_instance;
 mod diagnostics;
 mod dismiss;
 mod dpapi;
@@ -48,6 +49,8 @@ mod secrets;
 mod single_instance;
 mod speech;
 mod store;
+#[cfg(test)]
+mod test_locks;
 mod ui;
 mod ui_thread;
 mod usage;

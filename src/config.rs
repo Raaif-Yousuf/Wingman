@@ -74,6 +74,9 @@ const OLD_DEFAULT_PROMPT_HASHES: &[(u64, &str)] = &[
     // lacked the non-vision-fallback parenthetical and the em-dash
     // instruction that c7c8e68 later added.
     (0x937c2b9f2fc523a9, "0797844"),
+    // c7c8e68 ("Fix model-facing prompt gaps"): the last physics/statistics
+    // wording, before the 2026-11-01 rewrite made the prompt subject-generic.
+    (0xd1a5d0b5d4c34772, "c7c8e68"),
 ];
 
 /// FNV-1a, 64-bit. Deterministic across builds and platforms (unlike
@@ -852,6 +855,12 @@ pub struct Options {
     /// while the card is up, or whose IME uses digits to pick a candidate:
     /// the options are then picked by click.
     pub claim_keys: bool,
+    /// #324: whether a click outside an answer or options card closes it
+    /// (default true). Off for someone who wants the card to stay while they
+    /// work in another window; Esc, the key and the options card's
+    /// auto-dismiss still close it. A Do it / Edit preview never closes on a
+    /// click away, whatever this says.
+    pub click_away_dismiss: bool,
 }
 
 impl Default for Options {
@@ -861,6 +870,7 @@ impl Default for Options {
             min_confidence: crate::router::DEFAULT_MIN_CONFIDENCE,
             auto_dismiss_secs: DEFAULT_OPTIONS_DISMISS_SECS,
             claim_keys: true,
+            click_away_dismiss: true,
         }
     }
 }
@@ -1132,6 +1142,41 @@ fn repair_changes(
     Ok(changes)
 }
 
+/// Compat names that cannot own a store target alone: empty, or used by more
+/// than one entry, compared case-insensitively because Credential Manager
+/// target names are (#1225). Returned lowercased; test membership with
+/// [`is_shared_name`]. Their keys are never imported, written, deleted or
+/// hydrated, so one entry can never overwrite or read another's slot.
+fn shared_compat_names(compat: &[CompatConfig]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (i, e) in compat.iter().enumerate() {
+        let folded = e.name.to_lowercase();
+        let repeated = compat[..i].iter().any(|o| o.name.to_lowercase() == folded);
+        if (folded.is_empty() || repeated) && !out.contains(&folded) {
+            out.push(folded);
+        }
+    }
+    out
+}
+
+fn is_shared_name(shared: &[String], name: &str) -> bool {
+    shared.contains(&name.to_lowercase())
+}
+
+/// What the startup card calls a compat key left in the file because its name
+/// is shared. [`is_shared_name_label`] recognises it again.
+fn shared_name_label(name: &str) -> String {
+    if name.is_empty() {
+        "an endpoint with no name (give it a name)".to_string()
+    } else {
+        format!("{name} (name used more than once, rename one)")
+    }
+}
+
+pub(crate) fn is_shared_name_label(label: &str) -> bool {
+    label.ends_with("(give it a name)") || label.ends_with("(name used more than once, rename one)")
+}
+
 /// Names of the providers whose key `before` (as the file was read) held and
 /// the file still holds, judged by `on_disk`: the file read again after the
 /// import, or `None` when it cannot be (every key it held is then reported).
@@ -1175,6 +1220,34 @@ fn keys_still_in_file(before: &Config, on_disk: Option<&Config>) -> Vec<String> 
         }
     }
     out
+}
+
+/// For openai, anthropic and gemini: does the file hold a `models` key under
+/// `[providers.<name>]`? A text that does not parse as TOML says no for all
+/// (the caller has already failed to read it as a config in that case).
+fn models_keys_in(text: &str) -> [bool; 3] {
+    let Ok(table) = text.parse::<toml::Table>() else {
+        return [false; 3];
+    };
+    let has = |provider: &str| {
+        table
+            .get("providers")
+            .and_then(|p| p.get(provider))
+            .is_some_and(|p| p.get("models").is_some())
+    };
+    [has("openai"), has("anthropic"), has("gemini")]
+}
+
+/// Whether an environment variable's value counts as "set" (#1226). A variable
+/// that is set but empty (a blank `setx`, a stray `export X=`) is treated as
+/// unset, so it never replaces a stored key with nothing.
+pub(crate) fn env_value_usable(value: &str) -> bool {
+    !value.trim().is_empty()
+}
+
+/// [`env_value_usable`] for the process environment.
+pub(crate) fn env_var_usable(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| env_value_usable(&v))
 }
 
 /// The one atomic write of `config.toml`, shared by [`Config::save_to`] and the
@@ -1476,8 +1549,11 @@ impl Config {
         }
         // #16: same import-and-blank lifecycle for every configured compat
         // endpoint, keyed `Wingman/compat:<name>` (see `compat_order_name`).
+        // #1225: entries whose name is empty or shared would write to one
+        // target and overwrite each other, so their keys stay in the file.
+        let shared = shared_compat_names(&self.providers.compat);
         for entry in &mut self.providers.compat {
-            if entry.api_key.is_empty() {
+            if entry.api_key.is_empty() || is_shared_name(&shared, &entry.name) {
                 continue;
             }
             let target = target_name(&compat_order_name(&entry.name));
@@ -1512,7 +1588,22 @@ impl Config {
         let on_disk = fs::read_to_string(path)
             .ok()
             .and_then(|text| toml::from_str::<Config>(&text).ok());
-        self.keys_left_in_file = keys_still_in_file(&before, on_disk.as_ref());
+        let shared = shared_compat_names(&before.providers.compat);
+        let mut left = keys_still_in_file(&before, on_disk.as_ref());
+        for e in &before.providers.compat {
+            if e.api_key.is_empty() || !is_shared_name(&shared, &e.name) {
+                continue;
+            }
+            let label = shared_name_label(&e.name);
+            if left.contains(&label) {
+                continue;
+            }
+            match left.iter_mut().find(|n| **n == e.name) {
+                Some(slot) => *slot = label,
+                None => left.push(label),
+            }
+        }
+        self.keys_left_in_file = left;
     }
     /// Fills any still-empty `api_key` field from `store`. Called after
     /// [`Config::import_secrets_and_blank`] so a freshly imported key
@@ -1545,11 +1636,23 @@ impl Config {
                 Err(_) => *key = UNREADABLE_KEY_MARKER.to_string(),
             }
         }
+        let shared = shared_compat_names(&self.providers.compat);
         for entry in &mut self.providers.compat {
             if !entry.api_key.is_empty() {
                 continue;
             }
             let target = target_name(&compat_order_name(&entry.name));
+            if is_shared_name(&shared, &entry.name) {
+                // #1225: a stored key exists but no entry may take it. Say so
+                // at startup, or the endpoint just fails with a 401.
+                if matches!(store.get(&target), Ok(Some(_))) {
+                    let label = shared_name_label(&entry.name);
+                    if !self.keys_left_in_file.contains(&label) {
+                        self.keys_left_in_file.push(label);
+                    }
+                }
+                continue;
+            }
             match store.get(&target) {
                 Ok(Some(secret)) => entry.api_key = secret,
                 Ok(None) => {}
@@ -1677,8 +1780,13 @@ impl Config {
         // #16: no env override for compat entries (a dynamic, user-named
         // list has no single fixed env var to check), so every entry goes
         // straight through the non-env-overridden rules above.
+        // #1225: a shared name has no slot of its own to write or clear.
+        let shared = shared_compat_names(&self.providers.compat);
         for entry in &mut self.providers.compat {
             let target = target_name(&compat_order_name(&entry.name));
+            if is_shared_name(&shared, &entry.name) {
+                continue;
+            }
             if entry.api_key == UNREADABLE_KEY_MARKER {
                 zeroize_string(&mut entry.api_key);
                 continue;
@@ -1709,7 +1817,7 @@ impl Config {
     #[allow(dead_code)]
     pub fn parse_or_default(toml_str: &str) -> Config {
         let mut cfg: Config = toml::from_str(toml_str).unwrap_or_default();
-        cfg.backfill();
+        cfg.backfill(models_keys_in(toml_str));
         cfg
     }
 
@@ -1718,7 +1826,7 @@ impl Config {
     /// on-disk copy stops disagreeing with what is actually being sent.
     fn parse_reporting_repair(toml_str: &str) -> Result<(Config, bool), toml::de::Error> {
         let mut cfg: Config = toml::from_str(toml_str)?;
-        let repaired = cfg.backfill();
+        let repaired = cfg.backfill(models_keys_in(toml_str));
         Ok((cfg, repaired))
     }
 
@@ -1731,7 +1839,7 @@ impl Config {
     /// Defaults, marked "not loaded" so nothing saves them over the file.
     fn not_loaded(problem: String) -> Config {
         let mut cfg = Config::default();
-        cfg.backfill();
+        cfg.backfill([false; 3]);
         // Fail safe: the file may have said Offline or set a budget, and
         // defaults would be looser. Nothing leaves the machine until it parses.
         cfg.mode = Mode::Offline;
@@ -1746,19 +1854,21 @@ impl Config {
     /// For `models` that means an existing config.toml silently yields an
     /// empty model list and an empty tray submenu, so an absent list is
     /// backfilled here rather than left empty. A list the user has genuinely
-    /// customized is never touched.
-    fn backfill(&mut self) -> bool {
+    /// customized is never touched, and neither is one emptied by hand
+    /// (#1226): `models_set` says, for openai, anthropic and gemini, whether
+    /// the file has a `models` key at all (see [`models_keys_in`]).
+    fn backfill(&mut self, models_set: [bool; 3]) -> bool {
         let d = Providers::default();
         let mut changed = false;
-        if self.providers.openai.models.is_empty() {
+        if self.providers.openai.models.is_empty() && !models_set[0] {
             self.providers.openai.models = d.openai.models;
             changed = true;
         }
-        if self.providers.anthropic.models.is_empty() {
+        if self.providers.anthropic.models.is_empty() && !models_set[1] {
             self.providers.anthropic.models = d.anthropic.models;
             changed = true;
         }
-        if self.providers.gemini.models.is_empty() {
+        if self.providers.gemini.models.is_empty() && !models_set[2] {
             self.providers.gemini.models = d.gemini.models;
             changed = true;
         }
@@ -1871,13 +1981,15 @@ impl Config {
     /// `apply_env_overrides`, passes `std::env::var`; a test passes a
     /// closure over a fixed map (or `|_| None`) instead.
     fn apply_overrides_from(&mut self, lookup: &dyn Fn(&str) -> Option<String>) {
-        if let Some(key) = lookup("OPENAI_API_KEY") {
+        // #1226: a variable that is set but empty is treated as unset.
+        let usable = |name: &str| lookup(name).filter(|v| env_value_usable(v));
+        if let Some(key) = usable("OPENAI_API_KEY") {
             self.providers.openai.api_key = key;
         }
-        if let Some(key) = lookup("ANTHROPIC_API_KEY") {
+        if let Some(key) = usable("ANTHROPIC_API_KEY") {
             self.providers.anthropic.api_key = key;
         }
-        if let Some(key) = lookup("GEMINI_API_KEY") {
+        if let Some(key) = usable("GEMINI_API_KEY") {
             self.providers.gemini.api_key = key;
         }
     }
@@ -1898,9 +2010,7 @@ impl Config {
     /// [`Config::load_from`] does (rule 9).
     pub fn save(&self) -> Result<()> {
         let path = Self::path()?;
-        self.save_with_store(&path, &CredManagerStore, &|name| {
-            std::env::var(name).is_ok()
-        })
+        self.save_with_store(&path, &CredManagerStore, &env_var_usable)
     }
 
     /// [`Config::save`] with the path and secret store injected. The store is
@@ -1941,9 +2051,7 @@ impl Config {
     /// the field-level writer (`config_writer`, #870) keeps keys out of
     /// `config.toml`, and runs this only after the file write has succeeded.
     pub(crate) fn push_changed_secrets(original: &Config, edited: &Config) -> Result<()> {
-        Self::push_changed_secrets_with(original, edited, &CredManagerStore, &|name| {
-            std::env::var(name).is_ok()
-        })
+        Self::push_changed_secrets_with(original, edited, &CredManagerStore, &env_var_usable)
     }
 
     fn push_changed_secrets_with(
@@ -1952,6 +2060,35 @@ impl Config {
         store: &dyn SecretStore,
         env_is_set: &dyn Fn(&str) -> bool,
     ) -> Result<()> {
+        // #1225: a key edited on a shared name has no slot to go to. Say so
+        // (rule 7) before anything is written, instead of dropping it.
+        let shared = shared_compat_names(&edited.providers.compat);
+        let keys_of = |c: &Config| -> Vec<(String, String)> {
+            c.providers
+                .compat
+                .iter()
+                .filter(|e| is_shared_name(&shared, &e.name))
+                .map(|e| (e.name.clone(), e.api_key.clone()))
+                .collect()
+        };
+        if keys_of(original) != keys_of(edited) {
+            let mut names: Vec<String> = keys_of(edited)
+                .into_iter()
+                .map(|(n, _)| {
+                    if n.is_empty() {
+                        "an endpoint with no name".to_string()
+                    } else {
+                        format!("\"{n}\"")
+                    }
+                })
+                .collect();
+            names.dedup();
+            anyhow::bail!(
+                "The key for {} was not saved because another endpoint has the same name. \
+                 Rename one in config.toml, then choose Reload settings",
+                names.join(", ")
+            );
+        }
         let mut changed = Self::only_changed_secrets(original, edited);
         let mut undo = Vec::new();
         let result = changed.push_secrets_logged(store, env_is_set, &mut undo);
@@ -2757,6 +2894,25 @@ double_press_ms = 5000
         // The older keys keep their defaults in a partial table.
         assert_eq!(cfg.options.max_options, 4);
         let text = toml::to_string(&cfg).unwrap();
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(back.options, cfg.options);
+    }
+
+    // -- options.click_away_dismiss (issue #324) -----------------------------
+
+    #[test]
+    fn click_away_dismiss_is_on_by_default_and_a_missing_key_keeps_it_on() {
+        assert!(Config::default().options.click_away_dismiss);
+        let cfg: Config = toml::from_str("[options]\nclaim_keys = false\n").unwrap();
+        assert!(cfg.options.click_away_dismiss);
+    }
+
+    #[test]
+    fn click_away_dismiss_can_be_switched_off_and_round_trips() {
+        let cfg: Config = toml::from_str("[options]\nclick_away_dismiss = false\n").unwrap();
+        assert!(!cfg.options.click_away_dismiss);
+        let text = toml::to_string(&cfg).unwrap();
+        assert!(text.contains("click_away_dismiss = false"), "{text}");
         let back: Config = toml::from_str(&text).unwrap();
         assert_eq!(back.options, cfg.options);
     }
@@ -5243,6 +5399,244 @@ Use plain text only in both fields: no markdown (no asterisks, backticks, header
         assert!(config.keys_left_in_file.is_empty());
         assert!(!fs::read_to_string(&path).unwrap().contains("k-"));
         cleanup(&path);
+    }
+
+    // -- #1225: compat names that share one store target -------------------
+
+    #[test]
+    fn two_compat_entries_with_one_name_keep_their_keys_in_the_file() {
+        let mut config = Config::default();
+        let mut a = compat_entry("lab", "http://127.0.0.1:1/v1");
+        a.api_key = "k-first".into();
+        let mut b = compat_entry("lab", "http://127.0.0.1:2/v1");
+        b.api_key = "k-second".into();
+        config.providers.compat = vec![a, b];
+        let store = InMemoryStore::default();
+
+        assert!(!config.import_secrets_and_blank(&store));
+        assert_eq!(config.providers.compat[0].api_key, "k-first");
+        assert_eq!(config.providers.compat[1].api_key, "k-second");
+        assert_eq!(store.get(&target_name("compat:lab")).unwrap(), None);
+    }
+
+    #[test]
+    fn compat_names_that_differ_only_in_case_share_a_target_and_keep_their_keys() {
+        // Credential Manager target names are case-insensitive.
+        let mut config = Config::default();
+        let mut a = compat_entry("Lab", "http://127.0.0.1:1/v1");
+        a.api_key = "k-first".into();
+        let mut b = compat_entry("lab", "http://127.0.0.1:2/v1");
+        b.api_key = "k-second".into();
+        config.providers.compat = vec![a, b];
+        let store = InMemoryStore::default();
+
+        assert!(!config.import_secrets_and_blank(&store));
+        assert_eq!(config.providers.compat[0].api_key, "k-first");
+        assert_eq!(config.providers.compat[1].api_key, "k-second");
+        assert_eq!(store.get(&target_name("compat:lab")).unwrap(), None);
+        assert_eq!(store.get(&target_name("compat:Lab")).unwrap(), None);
+    }
+
+    #[test]
+    fn a_settings_save_never_writes_or_wipes_the_slot_of_a_shared_name() {
+        let mut config = Config::default();
+        let mut a = compat_entry("lab", "http://127.0.0.1:1/v1");
+        a.api_key = "k1".into();
+        let mut b = compat_entry("lab", "http://127.0.0.1:2/v1");
+        b.api_key = "k2".into();
+        config.providers.compat = vec![a, b];
+        let store = InMemoryStore::default();
+        let slot = target_name("compat:lab");
+
+        // No edits: nothing is written.
+        Config::push_changed_secrets_with(&config, &config, &store, &|_| false).unwrap();
+        assert_eq!(store.get(&slot).unwrap(), None);
+
+        // One entry is retyped: nothing is written, and the save says why.
+        let mut edited = config.clone();
+        edited.providers.compat[1].api_key = "k3".into();
+        let err = Config::push_changed_secrets_with(&config, &edited, &store, &|_| false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not saved"), "{err}");
+        assert!(err.contains("same name"), "{err}");
+        assert!(err.contains("config.toml"), "{err}");
+        assert!(err.contains("lab"), "{err}");
+        assert!(!err.contains("k3"), "{err}");
+        assert_eq!(store.get(&slot).unwrap(), None);
+
+        // A slot that already holds a key is not wiped by a cleared duplicate,
+        // which is reported the same way.
+        store.set(&slot, "kept").unwrap();
+        let mut cleared = config.clone();
+        cleared.providers.compat[1].api_key.clear();
+        assert!(Config::push_changed_secrets_with(&config, &cleared, &store, &|_| false).is_err());
+        assert_eq!(store.get(&slot).unwrap().as_deref(), Some("kept"));
+
+        // A different, unshared endpoint edited alongside is not blocked.
+        let mut mixed = config.clone();
+        mixed
+            .providers
+            .compat
+            .push(compat_entry("solo", "http://127.0.0.1:3/v1"));
+        let mut mixed_edit = mixed.clone();
+        mixed_edit.providers.compat[2].api_key = "k-solo".into();
+        Config::push_changed_secrets_with(&mixed, &mixed_edit, &store, &|_| false).unwrap();
+        assert_eq!(
+            store.get(&target_name("compat:solo")).unwrap().as_deref(),
+            Some("k-solo")
+        );
+    }
+
+    #[test]
+    fn hydrate_never_feeds_a_shared_name_the_slot_of_another() {
+        let mut config = Config::default();
+        let mut a = compat_entry("lab", "http://127.0.0.1:1/v1");
+        a.api_key.clear();
+        let mut b = compat_entry("lab", "http://127.0.0.1:2/v1");
+        b.api_key.clear();
+        config.providers.compat = vec![a, b];
+        let store = InMemoryStore::default();
+        store
+            .set(&target_name("compat:lab"), "someone-elses")
+            .unwrap();
+        config.hydrate_secrets(&store);
+        assert_eq!(config.providers.compat[0].api_key, "");
+        assert_eq!(config.providers.compat[1].api_key, "");
+    }
+
+    #[test]
+    fn a_stored_key_that_a_shared_name_cannot_take_is_named_at_startup() {
+        let mut config = Config::default();
+        let mut a = compat_entry("lab", "http://127.0.0.1:1/v1");
+        a.api_key.clear();
+        let mut b = compat_entry("lab", "http://127.0.0.1:2/v1");
+        b.api_key.clear();
+        config.providers.compat = vec![a, b];
+        let store = InMemoryStore::default();
+        store.set(&target_name("compat:lab"), "stored").unwrap();
+        config.hydrate_secrets(&store);
+        // One line for the one name, not one per entry.
+        assert_eq!(
+            config.keys_left_in_file.len(),
+            1,
+            "{:?}",
+            config.keys_left_in_file
+        );
+        assert!(config
+            .keys_left_in_file
+            .iter()
+            .all(|l| crate::config::is_shared_name_label(l)));
+
+        // Nothing stored, nothing to report.
+        let mut quiet = Config::default();
+        quiet.providers.compat = vec![
+            compat_entry("lab", "http://127.0.0.1:1/v1"),
+            compat_entry("lab", "http://127.0.0.1:2/v1"),
+        ];
+        quiet
+            .providers
+            .compat
+            .iter_mut()
+            .for_each(|e| e.api_key.clear());
+        quiet.hydrate_secrets(&InMemoryStore::default());
+        assert!(quiet.keys_left_in_file.is_empty());
+    }
+
+    #[test]
+    fn an_empty_compat_name_keeps_its_key_in_the_file() {
+        let mut config = Config::default();
+        config.providers.compat = vec![
+            compat_entry("", "http://127.0.0.1:1/v1"),
+            compat_entry("home", "http://127.0.0.1:2/v1"),
+        ];
+        let store = InMemoryStore::default();
+
+        assert!(config.import_secrets_and_blank(&store));
+        assert_eq!(config.providers.compat[0].api_key, "sk-compat-real");
+        assert_eq!(config.providers.compat[1].api_key, "");
+        assert_eq!(store.get(&target_name("compat:")).unwrap(), None);
+    }
+
+    #[test]
+    fn a_duplicate_compat_name_is_reported_and_both_file_keys_survive() {
+        let path = scratch_path("import-duplicate-name");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let text = TWO_COMPAT_KEYS.replace("name = \"home\"", "name = \"lab\"");
+        assert_ne!(text, TWO_COMPAT_KEYS, "the replace must change the fixture");
+        assert_eq!(text.matches("name = \"lab\"").count(), 2);
+        fs::write(&path, &text).unwrap();
+        let mut config = Config::load_from_with(&path, &|_| None).unwrap();
+        config.import_keys_and_write_back(&path, &InMemoryStore::default());
+        let on_disk = fs::read_to_string(&path).unwrap();
+        assert!(
+            on_disk.contains("k-lab") && on_disk.contains("k-home"),
+            "{on_disk}"
+        );
+        assert_eq!(
+            config.keys_left_in_file.len(),
+            1,
+            "{:?}",
+            config.keys_left_in_file
+        );
+        assert!(
+            config.keys_left_in_file[0].contains("lab"),
+            "{:?}",
+            config.keys_left_in_file
+        );
+        assert!(
+            config.keys_left_in_file[0].contains("more than once"),
+            "{:?}",
+            config.keys_left_in_file
+        );
+        cleanup(&path);
+    }
+
+    // -- #1226: empty env vars and hand-emptied model lists ------------------
+
+    #[test]
+    fn an_empty_env_var_does_not_override_a_stored_key() {
+        let mut config = Config::default();
+        config.providers.openai.api_key = "sk-stored".into();
+        config.providers.anthropic.api_key = "sk-ant-stored".into();
+        config.providers.gemini.api_key = "g-stored".into();
+        config.apply_overrides_from(&|name| match name {
+            "OPENAI_API_KEY" => Some(String::new()),
+            "ANTHROPIC_API_KEY" => Some("   ".into()),
+            "GEMINI_API_KEY" => Some("g-env".into()),
+            _ => None,
+        });
+        assert_eq!(config.providers.openai.api_key, "sk-stored");
+        assert_eq!(config.providers.anthropic.api_key, "sk-ant-stored");
+        assert_eq!(config.providers.gemini.api_key, "g-env");
+    }
+
+    #[test]
+    fn an_env_value_only_counts_when_it_has_something_in_it() {
+        assert!(env_value_usable("sk-x"));
+        assert!(!env_value_usable(""));
+        assert!(!env_value_usable(" \t"));
+    }
+
+    #[test]
+    fn a_models_list_emptied_by_hand_is_kept_and_not_written_back() {
+        let path = scratch_path("models-emptied");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let text = "[providers.openai]\nmodels = []\n";
+        fs::write(&path, text).unwrap();
+        let config = Config::load_from_with(&path, &|_| None).unwrap();
+        assert!(config.providers.openai.models.is_empty());
+        // The providers that have no `models` key still get the defaults.
+        assert!(!config.providers.anthropic.models.is_empty());
+        let on_disk = fs::read_to_string(&path).unwrap();
+        assert!(on_disk.contains("models = []"), "{on_disk}");
+        cleanup(&path);
+    }
+
+    #[test]
+    fn a_missing_models_key_is_still_backfilled() {
+        let cfg = Config::parse_or_default("[providers.openai]\nmodel = \"gpt-5\"\n");
+        assert!(!cfg.providers.openai.models.is_empty());
     }
 
     #[test]
