@@ -177,3 +177,33 @@ line "No second provider is set up, so this answer was not checked."
    "Academic mode is on."
 4. Set the duration to 1 minute in a debug build; the end card appears.
 5. Advanced with two keys: the card says "Checked by ...".
+
+## Course difficulty (Advanced only)
+
+Owner request 2026-12-13: Advanced academic turns on the difficulty badge
+(the corner icon Check my work shows when `rate_difficulty` is on), scaled to
+the user's class rather than the global rubric.
+
+- **Asking.** Picking `Advanced academic` in the tray first opens a one-line
+  prompt: "What class is this for?" with a hint such as "2000 level history"
+  or "3000 level computer science". It reuses an existing one-line text
+  surface (the palette's typed line, as #92 uses) rather than a new window.
+  The last answer is prefilled. Enter turns Advanced on with that course;
+  Esc turns nothing on (nothing was done, so no card). An empty line turns it
+  on with the global rubric.
+- **Kept.** `academic.course` in config (plain text, no secret), so the next
+  Advanced start is one Enter. Basic academic never asks and shows no badge.
+- **Scale.** The answer schema gains `difficulty` as its last field (after
+  `user_answer_correct`), enum "1" to "10" plus "U", from the primary's
+  answer. The system prompt appends a course rubric instead of
+  `DIFFICULTY_RUBRIC`: rate the problem for a typical student in <course>;
+  5 = an average question for that course, 7 = hard for it, 10 = extremely
+  hard for it (about the hardest an exam in that course would ask), 1 = far
+  below the course; U = above what the course covers. Rate the problem, not
+  the model's own effort. The course text is the user's own; it is quoted in
+  the prompt and capped at 80 characters.
+- **Escalation.** The badge shows the rating from the round whose answer the
+  card shows. The checker does not rate.
+- **Card.** The badge renders exactly as it does for Check my work today; the
+  tray "On until" line also names the course ("Advanced, 2000 level history,
+  until 3:42 PM").
