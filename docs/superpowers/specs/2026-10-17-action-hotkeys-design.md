@@ -112,6 +112,8 @@ of deciding. So per-action chords join it.
 - Silent while paused, as the palette is: Pause means Wingman does nothing from
   a key. (The pause chord alone works while paused.)
 - Learn mode takes precedence over matching, as it does for the other slots.
+- **This supersedes the options spec** (`2026-10-16-options-card-design.md`, the per-action chord bullet: a locked snapshot, and a message carrying the action id). Here the chord table is atomic and lock-free, not a locked snapshot, and the posted message carries the slot index, not the action id; the main thread maps slot to action id. Where the two specs disagree on those, this one wins.
+- **No Win+key chords in v1.** `set_action_chords` and the load-time check refuse any chord that uses the Windows key, with a note naming the chord. A swallowed Win key leaves Win logically down and the Start menu pending (the Copilot-key pitfall in AGENTS.md), and the cancel trick the Copilot key uses is not safe to repeat per action.
 
 ### Reporting a clash with another app
 
