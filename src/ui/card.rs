@@ -236,6 +236,8 @@ impl Card {
     /// controls, not the production `Card`'s class.
     #[cfg(any(test, debug_assertions))]
     pub(crate) fn new_for_test(instance: HINSTANCE) -> anyhow::Result<Self> {
+        #[cfg(test)]
+        crate::test_locks::serialize_ui_windows();
         if !ensure_test_class_registered(instance) {
             anyhow::bail!("Wingman: failed to register the test card window class");
         }
