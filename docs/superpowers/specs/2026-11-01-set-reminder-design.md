@@ -5,7 +5,7 @@ waits for the owner). Covers #74. Builds on the
 [executor spec](2026-09-17-executor-design.md), the date resolver
 (`src/actions/dates.rs`, `relative_dates.rs`, #336), the `calendar_add` executor
 (`src/executors/calendar_add.rs`, `connectors/ics.rs`) and the single "Undo last
-action" slot (PR #1310, not merged when this was written).
+action" slot (PR #1310, merged).
 
 ## The problem
 
@@ -212,4 +212,4 @@ is `perf-budgets.json`, and the PR records the measured size.
 3. Message only, or also a link back to the page where it was set (the toast would need an activation, which this spec leaves out)?
 4. Is local-time-only acceptable, with no repeats or snooze in v1?
 5. Should "Set a reminder" instead add a calendar event with an alarm through `calendar_add`, and is that a better default?
-6. Depends on PR #1310 for the Undo slot: merge first, or ship without tray Undo?
+6. PR #1310 (merged) provides the Undo slot: use it for tray Undo.
