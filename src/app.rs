@@ -41,8 +41,8 @@ use crate::connectors::civil_time::{CivilDate, CivilDateTime};
 use crate::dismiss::{unpack_point, ClickWatcher, WM_APP_DISMISS};
 use crate::executors;
 use crate::hotkey::{
-    apply_learned, chord_to_string, slot_name, Chord, HotkeyHook, LearnedVerdict, HK_PRIMARY,
-    HK_SECONDARY, WM_APP_HOTKEY, WM_APP_LEARNED, WM_APP_PALETTE_TOGGLE, WM_APP_PAUSE_TOGGLE,
+    apply_learned, chord_to_string, Chord, HotkeyHook, LearnedVerdict, WM_APP_HOTKEY,
+    WM_APP_LEARNED, WM_APP_PALETTE_TOGGLE, WM_APP_PAUSE_TOGGLE,
 };
 use crate::keypress;
 use crate::mode::{self, Mode};
@@ -55,8 +55,8 @@ use crate::provider::{
 };
 use crate::router;
 use crate::ui::card::{
-    Card, OptionRow, OptionsBehavior, WM_APP_CARD_COPY_DETAILS, WM_APP_CARD_OPEN_SETTINGS,
-    WM_APP_CARD_REPORT_PROBLEM, WM_APP_PREVIEW_DECIDED,
+    Card, OptionRow, OptionsBehavior, WM_APP_CARD_ACTION, WM_APP_CARD_COPY_DETAILS,
+    WM_APP_CARD_OPEN_SETTINGS, WM_APP_CARD_REPORT_PROBLEM, WM_APP_PREVIEW_DECIDED,
 };
 use crate::ui::confirm;
 use crate::ui::overlay::{OverlayWindow, Win32Steps, OVERLAY_TIMER_ID, WM_APP_OVERLAY_INPUT};
@@ -210,6 +210,367 @@ pub const WM_APP_MACHINE_CHECK_RESULT: u32 = WM_APP + 21;
 /// `WM_APP + 31`.
 pub const WM_APP_NEED_SCREEN: u32 = WM_APP + 31;
 
+/// #1181: posted by the worker that read today's spend for the tray tooltip.
+/// No payload: the worker leaves the text in [`TOOLTIP_SPEND`] first, so a
+/// message that is dropped or arrives after the window is gone costs nothing.
+/// The read runs off the message thread because it can touch the store file
+/// (an integrity check, even a quarantine and reopen), and that thread also
+/// hosts the keyboard hook, which Windows drops if it stalls. `WM_APP + 32`.
+pub const WM_APP_TOOLTIP_SPEND: u32 = WM_APP + 32;
+
+/// #1199: posted by the worker that gathered the text for "Copy diagnostics"
+/// or "Copy egress log". `lparam` is a `Box<CopyTextResult>` the handler takes
+/// (a dropped message frees it). Gathering reads up to 10,000 store rows under
+/// the store's mutex and asks Windows about Ollama's port and process, so it
+/// runs off the message thread, which also hosts the keyboard hook; the
+/// clipboard is still set on the message thread. `WM_APP + 33`.
+pub const WM_APP_COPY_TEXT_RESULT: u32 = WM_APP + 33;
+
+/// Which tray command a [`CopyTextResult`] answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CopyKind {
+    Diagnostics,
+    EgressLog,
+}
+
+/// The gathered text of one copy command, on its way to the message thread.
+pub(crate) struct CopyTextResult {
+    pub kind: CopyKind,
+    pub text: String,
+}
+
+/// The card for a copy that reached the clipboard (#124, #106).
+fn copy_done_card(kind: CopyKind) -> (&'static str, &'static str) {
+    match kind {
+        CopyKind::Diagnostics => ("Diagnostics copied", "Paste them into a bug report."),
+        CopyKind::EgressLog => (
+            "Egress log copied",
+            "Every request this app has made, oldest first.",
+        ),
+    }
+}
+
+/// The headline of the card for a copy that failed.
+fn copy_failed_headline(kind: CopyKind) -> &'static str {
+    match kind {
+        CopyKind::Diagnostics => "Couldn't copy diagnostics",
+        CopyKind::EgressLog => "Couldn't copy the egress log",
+    }
+}
+
+/// Which copy gathers are running, one flag per command, so a click on the
+/// other command during a gather still gets its own text. A second click on the
+/// same command is refused and the card says it is still gathering.
+///
+/// A gather has no timeout: it only reads local sources (the store file, the
+/// port table, the registry), so it is expected to end. If one ever hangs, its
+/// flag stays set and that command shows "still working" until restart; the
+/// other command and the rest of the app are unaffected.
+#[derive(Default)]
+struct CopyTextGate([std::sync::atomic::AtomicBool; 2]);
+
+impl CopyTextGate {
+    fn slot(&self, kind: CopyKind) -> &std::sync::atomic::AtomicBool {
+        match kind {
+            CopyKind::Diagnostics => &self.0[0],
+            CopyKind::EgressLog => &self.0[1],
+        }
+    }
+
+    /// `true` when this call took the slot; `false` when `kind` is running.
+    fn claim(&self, kind: CopyKind) -> bool {
+        !self
+            .slot(kind)
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn release(&self, kind: CopyKind) {
+        self.slot(kind)
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+static COPY_TEXT_RUNNING: CopyTextGate = CopyTextGate([
+    std::sync::atomic::AtomicBool::new(false),
+    std::sync::atomic::AtomicBool::new(false),
+]);
+
+/// The spend part of the tooltip as the last worker read it (#1181). Written
+/// by the worker, read by `update_tooltip` on the UI thread: no IO there.
+static TOOLTIP_SPEND: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn store_tooltip_spend(part: Option<String>) {
+    *TOOLTIP_SPEND.lock().unwrap_or_else(|e| e.into_inner()) = part;
+}
+
+fn tooltip_spend() -> Option<String> {
+    TOOLTIP_SPEND
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// #1203: posted by the one-shot worker that opens `config.toml` or the
+/// knowledge folder, only when that failed. No payload: the worker leaves the
+/// failure in [`SHELL_OPEN_FAILURES`] first, so a message that is dropped or
+/// arrives after the window is gone costs nothing. The file and shell work
+/// runs off the message thread because it can block (a network share, a slow
+/// shell extension, `icacls`), and that thread also hosts the keyboard hook,
+/// which Windows drops if it stalls. `WM_APP + 34`: `+33` is the copy-text
+/// result (#1199).
+pub const WM_APP_SHELL_OPEN_DONE: u32 = WM_APP + 34;
+
+/// What a failed open puts on the card.
+struct ShellOpenFailure {
+    title: String,
+    detail: String,
+    /// A save failure keeps the "Copy details" text; a plain open failure does not.
+    with_details: bool,
+    /// The raw error chain for "Copy diagnostics" (empty when with_details is false).
+    raw: String,
+}
+
+/// A queue, not a slot: two failures close together must both be reported.
+static SHELL_OPEN_FAILURES: std::sync::Mutex<Vec<ShellOpenFailure>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn store_shell_open_failure(failure: ShellOpenFailure) {
+    SHELL_OPEN_FAILURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(failure);
+}
+
+/// #1130: a key Settings saved unchecked on close was then refused by its
+/// vendor. Settings is gone, so the worker leaves the card text in the same
+/// queue as a failed open and posts the same message. A null owner (the tests'
+/// windows) says nothing.
+pub(crate) fn post_late_key_refusal(owner: isize, headline: String, detail: String) -> bool {
+    if owner == 0 {
+        return false;
+    }
+    let title = headline.clone();
+    store_shell_open_failure(ShellOpenFailure {
+        title: headline,
+        detail,
+        with_details: false,
+        raw: String::new(),
+    });
+    let posted = unsafe {
+        windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+            Some(HWND(owner as *mut _)),
+            WM_APP_SHELL_OPEN_DONE,
+            WPARAM(0),
+            LPARAM(0),
+        )
+        .is_ok()
+    };
+    if !posted {
+        // Nothing will come for it: it must not surface in a later, unrelated card.
+        retract_shell_open_failure(&title);
+    }
+    posted
+}
+
+/// Takes back the newest queued failure titled `title`.
+pub(crate) fn retract_shell_open_failure(title: &str) {
+    let mut queue = SHELL_OPEN_FAILURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(at) = queue.iter().rposition(|f| f.title == title) {
+        queue.remove(at);
+    }
+}
+
+/// The titles queued now, left in place (tests). Not `cfg(test)`: the source-scanning
+/// tests split this file at its first test-only item.
+#[allow(dead_code)]
+pub(crate) fn queued_shell_open_titles() -> Vec<String> {
+    SHELL_OPEN_FAILURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|f| f.title.clone())
+        .collect()
+}
+
+fn take_shell_open_failures() -> Vec<ShellOpenFailure> {
+    std::mem::take(
+        &mut *SHELL_OPEN_FAILURES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()),
+    )
+}
+
+/// One card for everything that failed since the last one: a single failure
+/// as itself, several as one list.
+fn merge_shell_open_failures(mut failures: Vec<ShellOpenFailure>) -> Option<ShellOpenFailure> {
+    match failures.len() {
+        0 => None,
+        1 => failures.pop(),
+        _ => Some(ShellOpenFailure {
+            title: "Couldn't open it".into(),
+            detail: failures
+                .iter()
+                .map(|f| format!("{}: {}", f.title, f.detail))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            with_details: failures.iter().any(|f| f.with_details),
+            raw: failures
+                .iter()
+                .map(|f| f.raw.as_str())
+                .filter(|r| !r.is_empty())
+                .collect::<Vec<_>>()
+                .join("; "),
+        }),
+    }
+}
+
+/// Makes sure `config.toml` exists before the shell is asked to open it:
+/// `save` runs only when the file was missing, and a failed save is the
+/// failure to show (rule 7). Pure so it is unit-tested with a stand-in save.
+fn ensure_config_file(
+    needed_create: bool,
+    save: impl FnOnce() -> anyhow::Result<()>,
+) -> std::result::Result<(), ShellOpenFailure> {
+    let save_result = if needed_create { save() } else { Ok(()) };
+    if App::should_open_config_after_ensuring_it_exists(needed_create, &save_result) {
+        return Ok(());
+    }
+    let (detail, raw) = save_result
+        .err()
+        .map(|e| (human_error_detail(&format!("{e:#}")), format!("{e:#}")))
+        .unwrap_or_default();
+    Err(ShellOpenFailure {
+        title: "Couldn't save settings".into(),
+        detail,
+        raw,
+        with_details: true,
+    })
+}
+
+/// #1203: the file and shell work behind "Edit settings" and "Open knowledge
+/// folder". Runs on a worker.
+enum ShellOpenJob {
+    /// Create `config.toml` from the running config when it is missing, then open it.
+    ConfigFile {
+        config: Box<Config>,
+        path: std::path::PathBuf,
+    },
+    /// Create the folder when it is missing, then open it.
+    Folder { path: std::path::PathBuf },
+}
+
+/// `ShellExecuteW` reports failure as a value of 32 or less.
+fn shell_open_failed(code: isize) -> bool {
+    code <= 32
+}
+
+fn run_shell_open_job(job: ShellOpenJob) -> std::result::Result<(), ShellOpenFailure> {
+    match job {
+        ShellOpenJob::ConfigFile { config, path } => {
+            // Make sure the file exists before asking the shell to open it.
+            ensure_config_file(!path.exists(), || config.save())?;
+            open_with_shell(&path, "Couldn't open config.toml", "Windows")
+        }
+        ShellOpenJob::Folder { path } => {
+            std::fs::create_dir_all(&path).map_err(|e| ShellOpenFailure {
+                title: "Couldn't open the knowledge folder".into(),
+                detail: format!("{} could not be created: {e}", path.display()),
+                with_details: false,
+                raw: String::new(),
+            })?;
+            open_with_shell(&path, "Couldn't open the knowledge folder", "Explorer")
+        }
+    }
+}
+
+fn open_with_shell(
+    path: &std::path::Path,
+    title: &str,
+    opener: &str,
+) -> std::result::Result<(), ShellOpenFailure> {
+    use windows::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    };
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `wide` is a NUL-terminated path that outlives the call. COM is
+    // initialised for the shell's sake (documented for `ShellExecuteW`) and
+    // balanced here only when this call really initialised it.
+    let code = unsafe {
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
+        let result = ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(wide.as_ptr()),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        );
+        if com {
+            CoUninitialize();
+        }
+        result.0 as isize
+    };
+    if shell_open_failed(code) {
+        return Err(ShellOpenFailure {
+            title: title.into(),
+            detail: format!("{opener} would not open {}.", path.display()),
+            with_details: false,
+            raw: String::new(),
+        });
+    }
+    Ok(())
+}
+/// Keeps at most one spend worker alive; a request that arrives while one runs
+/// makes it read once more instead of starting a second thread.
+#[derive(Default)]
+struct SpendRefreshGate {
+    running: std::sync::atomic::AtomicBool,
+    again: std::sync::atomic::AtomicBool,
+}
+
+impl SpendRefreshGate {
+    /// True when the caller must start the worker.
+    fn request(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.running.swap(true, SeqCst) {
+            self.again.store(true, SeqCst);
+            false
+        } else {
+            true
+        }
+    }
+
+    /// The worker could not be started: allow the next request to try again.
+    fn abort(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.again.store(false, SeqCst);
+        self.running.store(false, SeqCst);
+    }
+
+    /// Called by the worker after each read. True when it must read again.
+    fn finish(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.again.swap(false, SeqCst) {
+            return true;
+        }
+        self.running.store(false, SeqCst);
+        // A request that landed between the two steps above.
+        if self.again.load(SeqCst) && !self.running.swap(true, SeqCst) {
+            self.again.store(false, SeqCst);
+            return true;
+        }
+        false
+    }
+}
+
+static SPEND_REFRESH: std::sync::OnceLock<SpendRefreshGate> = std::sync::OnceLock::new();
+
 /// Set while a machine check is gathering, so a second click does not start
 /// a second worker. Cleared by the worker just before it posts, so an
 /// ignored (Settings open) or dropped result can never leave it stuck.
@@ -325,7 +686,7 @@ impl OllamaModelCache {
     }
 }
 
-const WINDOW_CLASS: PCWSTR = w!("Wingman.Owner.Window.4d1b62f0");
+pub(crate) const OWNER_CLASS: &str = "Wingman.Owner.Window.4d1b62f0";
 
 /// How long to wait after hiding a visible card before capturing, so the
 /// compositor has actually taken it off the screen. Without this the old card
@@ -431,7 +792,35 @@ fn refine_key_phase(
         {
             keypress::Phase::Answer
         }
+        keypress::Phase::Other if matches!(card_state, CardState::Preview) => {
+            keypress::Phase::Preview
+        }
         other => other,
+    }
+}
+
+/// #809, #324: after a click hid the overlay's marks, whether the summary card
+/// stays and so needs its line rewritten: the click landed on it, or the click
+/// is outside it and click-away would not hide this card (the setting is off).
+/// Pure; the click-away rule lives in [`click_away_hides`] only.
+fn click_leaves_card_up(
+    click_in_card: bool,
+    card: crate::ui::card::CardState,
+    click_away_dismiss: bool,
+) -> bool {
+    click_in_card || !click_away_hides(card, click_away_dismiss)
+}
+
+/// #324: whether a click outside the card hides it. `click_away_dismiss` is
+/// `options.click_away_dismiss`; it governs answer and options cards. A
+/// preview never closes on a click (it can hold edits), and a card that is
+/// not showing has nothing to hide. Pure.
+fn click_away_hides(card: crate::ui::card::CardState, click_away_dismiss: bool) -> bool {
+    use crate::ui::card::CardState;
+    match card {
+        CardState::Hidden | CardState::Preview => false,
+        CardState::Collapsed | CardState::Expanded | CardState::Options => click_away_dismiss,
+        CardState::Pending => true,
     }
 }
 
@@ -595,8 +984,26 @@ fn option_rows(options: &[router::RouterOption]) -> Vec<OptionRow> {
         .map(|o| OptionRow {
             id: o.intent.clone(),
             label: o.label.clone(),
+            action: String::new(),
         })
         .collect()
+}
+
+/// #937: puts each row's catalogue name on it, looked up from the action id.
+/// The router's label is model text and can name a different action than the
+/// one the button runs; this name never comes from the model.
+fn name_option_rows(
+    mut rows: Vec<OptionRow>,
+    catalogue: &[palette_model::PaletteAction],
+) -> Vec<OptionRow> {
+    for row in &mut rows {
+        row.action = catalogue
+            .iter()
+            .find(|a| a.id == row.id)
+            .map(|a| a.name.clone())
+            .unwrap_or_default();
+    }
+    rows
 }
 
 /// One overlay on screen (#809): the pure state machine, the real hooks and
@@ -641,6 +1048,14 @@ struct App {
     /// then (and not while a model run is busy, whose cards are its own) is a
     /// Pending card the reload's to hide or replace; see `reload_owns_card`.
     reload_card: Option<u64>,
+    /// #699: the show serial of the PC check card that offers "Time a
+    /// request". Only a click on that very card starts a timing; a queued
+    /// click that outlived it is dropped.
+    machine_card: Option<u64>,
+    /// #699: a timed request is in flight. It holds `busy` so a key press
+    /// cannot start a model run on the same GPU, and its result card is not
+    /// held back by that busy flag.
+    machine_timing: bool,
     /// #870: writes handed to the writer thread whose reply has not come back.
     /// Only the last reply swaps in the loaded config; an earlier one was read
     /// before a later choice was made.
@@ -698,14 +1113,10 @@ struct App {
     /// it spawns can label its egress rows. Set around one dispatch, then cleared.
     run_trigger: Option<Trigger>,
     chain: Arc<Chain>,
-    /// #81: the knowledge folder watcher, while a usable folder is set and the
-    /// watch is alive. Dropping it asks its thread to stop.
-    knowledge_watch: Option<crate::knowledge::watch::Watcher>,
-    /// #81: the start-up scan, while it may still be running. Dropping it asks
-    /// it to stop, so a Reload or quit ends it within one file.
-    knowledge_scan: Option<crate::knowledge::ingest::ScanHandle>,
-    /// The `[knowledge] folder` text the scan and watcher were last started for.
-    knowledge_folder: String,
+    /// #81: the knowledge folder watcher and the start-up scan. A Reload or a
+    /// Settings save restarts them on a worker thread (#1201), so the UI
+    /// thread never waits on the old or the new one.
+    knowledge: crate::knowledge::runner::Runner<crate::knowledge::runner::Live>,
     card: Card,
     /// #25: the Quick Ask palette. Pre-created hidden at startup, shown and
     /// hidden repeatedly (never re-created) -- see `ui::palette`'s module
@@ -779,12 +1190,12 @@ struct App {
     /// action result handler from the worker's attribution and `None` unless
     /// a fallback answered.
     fallback_footer: Option<String>,
-    /// #40: the `Undo` the most recent successful `fill_form` run returned,
-    /// so "Restore last form" (tray) can put its fields back. `FnOnce`
+    /// #40, #1281: the `Undo` the most recent successful writing run returned (form fill, calendar, contact, replace),
+    /// so "Undo last action" (tray) can put it back. `FnOnce`
     /// (`executors::Undo::undo` consumes it), so this is `take()`n on use --
     /// a second "Restore" click after a successful restore reports "nothing
     /// to restore" rather than attempting a stale undo twice.
-    last_form_undo: Option<executors::Undo>,
+    last_undo: Option<executors::Undo>,
     /// #712: an executor worker is writing into another window. Quit waits
     /// for it, so a write is never killed half way.
     exec_in_flight: bool,
@@ -1022,17 +1433,24 @@ pub fn run() -> Result<()> {
         card.show_error(&headline, &detail);
     }
 
-    let knowledge_folder = config.knowledge.folder.clone();
+    let knowledge = crate::knowledge::runner::Runner::new(
+        config.knowledge.folder.clone(),
+        Some(crate::knowledge::runner::Live {
+            watch: knowledge_watch,
+            scan: knowledge_scan,
+        }),
+        restart_knowledge,
+    );
     let mut app = Box::new(App {
         instance,
         taskbar_created_msg,
-        knowledge_watch,
-        knowledge_scan,
-        knowledge_folder,
+        knowledge,
         config,
         unsaved: Vec::new(),
         carried_reload: None,
         reload_card: None,
+        machine_card: None,
+        machine_timing: false,
         pending_writes: Arc::default(),
         settings_saves: Arc::default(),
         settings_save_starts: VecDeque::new(),
@@ -1068,7 +1486,7 @@ pub fn run() -> Result<()> {
         first_run_for_options: false,
         first_run_not_running_until: None,
         fallback_footer: None,
-        last_form_undo: None,
+        last_undo: None,
         exec_in_flight: false,
         last_error: None,
     });
@@ -1093,12 +1511,18 @@ pub fn run() -> Result<()> {
     }
 
     // The hook must be installed on the thread that pumps messages — this one.
-    match HotkeyHook::install(
-        hwnd,
-        app.config.hotkeys.primary,
-        app.config.hotkeys.secondary,
-    ) {
-        Ok(h) => {
+    // #1271: a debug dev instance skips the hook so the installed instance
+    // keeps the Copilot key.
+    let hook_result = crate::dev_instance::hook_enabled().then(|| {
+        HotkeyHook::install(
+            hwnd,
+            app.config.hotkeys.primary,
+            app.config.hotkeys.secondary,
+        )
+    });
+    match hook_result {
+        None => {}
+        Some(Ok(h)) => {
             // #181: no default binding, so this is a no-op (packs to the
             // "unconfigured" sentinel) unless the owner hand-edited
             // config.toml.
@@ -1108,7 +1532,7 @@ pub fn run() -> Result<()> {
             h.set_palette_chord(app.config.hotkeys.palette);
             app.hook = Some(h);
         }
-        Err(e) => {
+        Some(Err(e)) => {
             let detail = app.track_error("Hotkeys unavailable", &format!("{e:#}"));
             app.card.show_error_with_details(
                 "Hotkeys unavailable",
@@ -1203,11 +1627,20 @@ fn plaintext_keys_card(providers: &[String]) -> Option<(String, String)> {
     if providers.is_empty() {
         return None;
     }
+    // #1225: for a name that is empty or shared, retyping in Settings would
+    // hit the same shared slot, so the advice is to fix the name first.
+    let advice = if providers
+        .iter()
+        .any(|p| crate::config::is_shared_name_label(p))
+    {
+        "Give each endpoint its own name in config.toml, then choose Reload settings (tray menu, Help and diagnostics)."
+    } else {
+        "Choose Reload settings (tray menu, Help and diagnostics) to try again, or retype it in Settings."
+    };
     Some((
         "API key still in config.toml".to_string(),
         format!(
-            "Wingman could not move the key for {} out of config.toml, so it is still there as plain text. \
-             Choose Reload settings (tray menu, Help and diagnostics) to try again, or retype it in Settings.",
+            "Wingman could not move the key for {} out of config.toml, so it is still there as plain text. {advice}",
             providers.join(", ")
         ),
     ))
@@ -1267,6 +1700,22 @@ fn startup_card(
 /// folder went away) and Reload is the retry. Pure.
 fn knowledge_needs_restart(started_for: &str, wanted: &str, watch_ended: bool) -> bool {
     started_for != wanted || watch_ended
+}
+
+/// #1201: the restart a Reload or Settings save asks for, run on the
+/// runner's worker thread after the old watch and scan have ended. Problems
+/// have no start-up card to ride, so they wait in the scan's own notice queue
+/// for the next result card.
+fn restart_knowledge(folder: &str) -> Option<crate::knowledge::runner::Live> {
+    crate::knowledge::ingest::reset_indexed_files();
+    let (watch, scan, problem) = start_knowledge(folder);
+    for text in [crate::knowledge::ingest::startup_problem(folder), problem]
+        .into_iter()
+        .flatten()
+    {
+        crate::knowledge::notice::report(&text);
+    }
+    Some(crate::knowledge::runner::Live { watch, scan })
 }
 
 /// #81: starts watching the knowledge folder, then the start-up scan. The
@@ -1478,11 +1927,14 @@ fn settings_create_failed_card(folder: &str, error: &str) -> (String, String) {
 }
 
 fn create_owner_window(instance: HINSTANCE) -> Result<HWND> {
+    // #1271: a debug dev instance has its own class name.
+    let class_name = crate::dev_instance::wide_name(OWNER_CLASS);
+    let window_class = PCWSTR(class_name.as_ptr());
     let class = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
         lpfnWndProc: Some(wnd_proc),
         hInstance: instance,
-        lpszClassName: WINDOW_CLASS,
+        lpszClassName: window_class,
         ..Default::default()
     };
     // A duplicate that destroyed its window and starts anyway registers the
@@ -1500,7 +1952,7 @@ fn create_owner_window(instance: HINSTANCE) -> Result<HWND> {
     let hwnd = unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
-            WINDOW_CLASS,
+            window_class,
             w!("Wingman"),
             WS_OVERLAPPED,
             CW_USEDEFAULT,
@@ -1710,6 +2162,28 @@ fn machine_check_card(card: crate::ui::card::CardState, busy: bool) -> MachineCh
         MachineCheckCard::Show
     }
 }
+/// #699: a timed result that cannot be shown still says so, in a short card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MachineResultCard {
+    Show,
+    /// A plain check result is dropped; the check is cheap to run again.
+    Hold,
+    /// A timed result took a while to get, so it is never dropped silently.
+    Notice,
+}
+
+fn machine_result_card(
+    card: crate::ui::card::CardState,
+    busy: bool,
+    timed: bool,
+) -> MachineResultCard {
+    match (machine_check_card(card, busy), timed) {
+        (MachineCheckCard::Show, _) => MachineResultCard::Show,
+        (MachineCheckCard::Hold, false) => MachineResultCard::Hold,
+        (MachineCheckCard::Hold, true) => MachineResultCard::Notice,
+    }
+}
+
 /// #723: whether a press still finds the app busy. A run flagged stuck is
 /// abandoned by the press, so the press can start a new one.
 fn busy_after_press(busy: bool, stuck: bool) -> bool {
@@ -1720,6 +2194,14 @@ fn busy_after_press(busy: bool, stuck: bool) -> bool {
 /// result posted without a generation, which is always kept.
 fn result_is_current(posted_run: usize, current_run: u64) -> bool {
     posted_run == 0 || posted_run as u64 == current_run
+}
+
+/// #1182: whether a result for `result_run` ends the run a held screen step
+/// belongs to, so the step is dropped. The selection was enough (or the run
+/// failed); the step must not wait for the next selection-first run to be
+/// replaced. A result with no generation (0) or for another run leaves it.
+fn finished_run_drops_step(held_run: Option<u64>, result_run: usize) -> bool {
+    result_run != 0 && held_run == Some(result_run as u64)
 }
 
 /// #709: what to do with a worker's request for the screen.
@@ -1781,6 +2263,22 @@ fn is_run_result(msg: u32) -> bool {
             // which drops its reply channel and cancels that send.
             | WM_APP_SEND_PREVIEW
     )
+}
+
+/// #1216: whether an executor may start. Pure so the release behaviour is
+/// tested (a `debug_assert` would vanish there).
+#[derive(Debug, PartialEq, Eq)]
+enum ExecutorStart {
+    Run,
+    Refuse,
+}
+
+fn executor_start_gate(busy: bool) -> ExecutorStart {
+    if busy {
+        ExecutorStart::Refuse
+    } else {
+        ExecutorStart::Run
+    }
 }
 
 fn model_action_gate(busy: bool, paused: bool) -> ModelActionGate {
@@ -2017,7 +2515,7 @@ impl App {
         self.options_generation = options_keys::next_generation(self.options_generation);
         let generation = self.options_generation;
         let content = router::options_content(None, catalogue, false);
-        let rows = option_rows(&content.options);
+        let rows = name_option_rows(option_rows(&content.options), catalogue);
         let key_pickable = option_key_pickable(&rows, catalogue);
         let behavior = self.options_behavior(keypress_runs_first(&key_pickable));
         self.options = Some(OptionsSession {
@@ -2111,7 +2609,7 @@ impl App {
     fn begin_model_action<T>(
         &mut self,
         extra: impl FnOnce(&mut Self) -> Option<T>,
-    ) -> Option<(capture::RawShot, isize, T)> {
+    ) -> Option<(capture::PendingShot, isize, T)> {
         let (raw, foreground_hwnd, value) = self.begin_action(BeginPlan::MODEL, extra)?;
         Some((raw?, foreground_hwnd, value))
     }
@@ -2124,7 +2622,7 @@ impl App {
         &mut self,
         plan: BeginPlan,
         extra: impl FnOnce(&mut Self) -> Option<T>,
-    ) -> Option<(Option<capture::RawShot>, isize, T)> {
+    ) -> Option<(Option<capture::PendingShot>, isize, T)> {
         // #871: never on settings that are about to change, and never over the
         // window being typed in.
         if self.refuse_for_settings() {
@@ -2190,9 +2688,11 @@ impl App {
 
         let extra_value = extra(self)?;
 
-        // Capture (grab the pixels and downscale) runs here, on the main
-        // thread, and must happen before the pending card is shown --
-        // otherwise the card is in its own screenshot. Encoding those pixels
+        // Capture (grab the pixels) runs here, on the main thread, and must
+        // happen before the pending card is shown -- otherwise the card is in
+        // its own screenshot. The downscale does NOT happen here (#1200,
+        // MEASURED 2026-10-17: ~220 ms from 4K in release): the caller's
+        // worker calls `PendingShot::finish`. Encoding those pixels
         // to PNG does NOT happen here: issue #177 measured
         // `CompressionType::Best` PNG encoding at up to ~1s in a release
         // build on a 1402x876 image, which froze the message loop for that
@@ -2227,7 +2727,7 @@ impl App {
                 ),
                 capture::LookupWindow::Foreground,
             );
-            match capture::grab_raw_for(
+            match capture::grab_full_size_for(
                 &self.config.capture.monitor,
                 max_long_edge,
                 max_pixels,
@@ -2316,7 +2816,7 @@ impl App {
     }
 
     fn ask_inner(&mut self, trigger: Trigger) {
-        let Some((mut raw, foreground_hwnd_isize, ())) = self.begin_model_action(|_| Some(()))
+        let Some((pending, foreground_hwnd_isize, ())) = self.begin_model_action(|_| Some(()))
         else {
             return;
         };
@@ -2345,6 +2845,8 @@ impl App {
             crate::activation::set_worker_trigger(trigger);
             let result: std::result::Result<Answer, String> = catch_worker(|| {
                 (|| -> Result<Answer> {
+                    // #1200: the downscale runs here, not on the hook's thread.
+                    let mut raw = pending.finish();
                     let shot = encode_for_upload(&mut raw, &providers, mode, redact)?;
                     worker(
                         &providers,
@@ -2567,7 +3069,7 @@ impl App {
         // A heavily downscaled capture, see `router::ROUTER_IMAGE_LONG_EDGE`.
         // Grabbed on the main thread (Win32 capture must not run on a worker);
         // the PNG encode happens on the worker.
-        let raw = match capture::grab_raw_for(
+        let pending = match capture::grab_full_size_for(
             &self.config.capture.monitor,
             router::ROUTER_IMAGE_LONG_EDGE,
             router::ROUTER_IMAGE_MAX_PIXELS,
@@ -2598,7 +3100,7 @@ impl App {
         self.card
             .show_options(generation, router::LOOKING_SUMMARY, &[], behavior);
         self.set_watch(true);
-        self.start_options_router(raw, candidates, generation, trigger);
+        self.start_options_router(pending, candidates, generation, trigger);
     }
 
     /// Starts the router for the options card showing `generation`. The call
@@ -2608,7 +3110,7 @@ impl App {
     /// `WM_APP_ROUTER_RESULT`, a failure included.
     fn start_options_router(
         &mut self,
-        mut raw: capture::RawShot,
+        pending: capture::PendingShot,
         candidates: Vec<router::RouterCandidate>,
         generation: u32,
         trigger: Trigger,
@@ -2626,6 +3128,8 @@ impl App {
                 crate::activation::set_worker_trigger(trigger);
                 let result: std::result::Result<router::RouterResult, String> =
                     catch_worker(|| {
+                        // #1200: the downscale runs here, not on the hook's thread.
+                        let mut raw = pending.finish();
                         router_worker(&providers, mode, &mut raw, redact, &candidates, limits)
                             .map_err(|e| {
                                 let chain_text = worker_error_chain_text(&e);
@@ -2696,7 +3200,7 @@ impl App {
             }
         };
         let content = router::options_content(routed.as_ref(), &session.catalogue, true);
-        let rows = option_rows(&content.options);
+        let rows = name_option_rows(option_rows(&content.options), &session.catalogue);
         let key_pickable = option_key_pickable(&rows, &session.catalogue);
         self.card
             .set_options_key_runs_first(generation, keypress_runs_first(&key_pickable));
@@ -3014,6 +3518,7 @@ impl App {
             Some(DispatchTarget::ResolveDates) => self.resolve_dates(),
             Some(DispatchTarget::AddToCalendar) => self.add_event_from_screen(),
             Some(DispatchTarget::ReviewEmail) => self.review_this_email(),
+            Some(DispatchTarget::FixSpelling) => self.fix_spelling_grammar(),
             Some(DispatchTarget::FillForm) => self.fill_form_from_screen(),
             Some(DispatchTarget::CalculateSelection) => self.calculate_selection(),
             Some(DispatchTarget::CopyRegion) => self.copy_region(),
@@ -3336,6 +3841,11 @@ impl App {
             self.show_busy_card();
             return;
         }
+        // #1256: Pause means nothing runs, even the model-free actions.
+        if let Err((headline, detail)) = actions::extract_text::gate(pause::is_paused_now()) {
+            self.card.show_answer(headline, detail, 3, None);
+            return;
+        }
 
         if self.refuse_if_password_manager() {
             return;
@@ -3346,7 +3856,18 @@ impl App {
             std::thread::sleep(Duration::from_millis(CARD_SETTLE_MS));
         }
 
-        let raw = match crate::ui::region::select_region(self.instance) {
+        let picked = crate::ui::region::select_region(self.instance);
+        // #1253: the picker's loop reads only its own window, so a Copilot key
+        // press, second launch or palette chord made while it was open is
+        // still queued for this window. Drop them before they run as a new
+        // ask (a billed request) the user did not mean. Cancel and error too.
+        drop_queued_presses(self.hwnd());
+        // A Pause chord pressed meanwhile is state the user meant: apply it
+        // now, so the Pause re-check below reads the real state.
+        for _ in 0..take_queued_pause_toggles(self.hwnd()) {
+            self.toggle_pause();
+        }
+        let raw = match picked {
             Ok(Some(raw)) => raw,
             Ok(None) => return, // cancelled: no card, nothing changed
             Err(e) => {
@@ -3359,11 +3880,18 @@ impl App {
             }
         };
 
-        // The selector pumped its own message loop: a hotkey or tray command
-        // may have started another action meanwhile. Check again, or two runs
-        // would overlap. The picked region is dropped, as on a busy press.
+        // The selector pumped its own message loop, which delivers other
+        // windows' messages only for the ones it dispatches (none for this
+        // window), so nothing should have started meanwhile. Check again
+        // anyway, or two runs would overlap. The picked region is dropped,
+        // as on a busy press.
         if self.busy_now() {
             self.show_busy_card();
+            return;
+        }
+        // #1256: Pause may have been turned on while the selector was open.
+        if let Err((headline, detail)) = actions::extract_text::gate(pause::is_paused_now()) {
+            self.card.show_answer(headline, detail, 3, None);
             return;
         }
 
@@ -3397,7 +3925,7 @@ impl App {
     /// that helper's `extra` closure so it still runs exactly where it did
     /// before -- after the readiness gate, before capture.
     fn add_event_from_screen(&mut self) {
-        let Some((mut raw, foreground_hwnd_isize, (today, offset_minutes))) = self
+        let Some((pending, foreground_hwnd_isize, (today, offset_minutes))) = self
             .begin_model_action(|app| match local_today_and_utc_offset() {
                 Ok(v) => Some(v),
                 Err(e) => {
@@ -3422,6 +3950,7 @@ impl App {
             crate::activation::set_worker_trigger_opt(trigger);
             let result: std::result::Result<Value, String> = catch_worker(|| {
                 (|| -> Result<Value> {
+                    let mut raw = pending.finish();
                     let shot = encode_for_upload(&mut raw, &providers, mode, redact)?;
                     calendar_worker(
                         &providers,
@@ -3647,7 +4176,7 @@ impl App {
                 && actions::generic_inputs::screen_may_be_needed(&action.inputs),
             ..BeginPlan::MODEL
         };
-        let Some((mut raw, foreground_hwnd_isize, ())) = self.begin_action(plan, |_| Some(()))
+        let Some((pending, foreground_hwnd_isize, ())) = self.begin_action(plan, |_| Some(()))
         else {
             return;
         };
@@ -3704,6 +4233,8 @@ impl App {
             crate::activation::set_worker_trigger_opt(trigger);
             let result: GenericResult = catch_worker(|| {
                 (|| -> Result<_, GenericFailure> {
+                    // #1200: the downscale runs here, not on the hook's thread.
+                    let mut raw = pending.map(capture::PendingShot::finish);
                     // #127 step 1: find the link, check it, and hand it back for
                     // confirmation. Nothing is fetched and no model is asked.
                     if link_step == actions::link_summary::Step::Confirm {
@@ -4119,6 +4650,24 @@ impl App {
             Some(PendingPreview::Review(ctx)) => {
                 self.run_review_executor(ctx);
             }
+            Some(PendingPreview::FixText {
+                ctx,
+                new_text,
+                shown,
+            }) => {
+                // What is written must be what the card confirmed.
+                if actions::fix_spelling::confirmed_matches(&shown, confirmed.value()) {
+                    self.run_fix_executor(ctx, new_text);
+                } else {
+                    let detail = self.track_error(
+                        "Couldn't fix the text",
+                        "the confirmed changes are not the ones that were shown",
+                    );
+                    self.card
+                        .show_error_with_details("Couldn't fix the text", &detail);
+                    self.set_watch(true);
+                }
+            }
             Some(PendingPreview::FormFill(original)) => {
                 self.run_confirmed_form_fill(&original, confirmed);
             }
@@ -4303,18 +4852,15 @@ impl App {
     }
 
     /// #268: `run_calendar_executor`'s headline, derived from what actually
-    /// happened rather than hardcoded. `CalendarAddExecutor::execute`
-    /// (`src/executors/calendar_add.rs`) appends ", but it could not be
-    /// opened automatically; open ... yourself" to `Undo.summary` exactly
-    /// when `result.opened == false` -- `Undo` exposes only `summary:
-    /// String` (no `opened` field), so that fixed substring is the only
-    /// signal available here without touching `src/executors/`, which
-    /// another agent owns tonight.
-    fn calendar_headline(summary: &str) -> &'static str {
-        if summary.contains("could not be opened automatically") {
-            "Event added, not opened"
-        } else {
-            "Event opened in your calendar app"
+    /// happened rather than hardcoded. It reads the typed
+    /// [`executors::Outcome::Opened`] the executor attaches (#1215), not
+    /// the summary text, which starts with a title taken from the screen.
+    fn calendar_headline(outcome: &executors::Outcome) -> &'static str {
+        match *outcome {
+            executors::Outcome::Opened(true) => "Event opened in your calendar app",
+            executors::Outcome::Opened(false) => "Event added, not opened",
+            // No typed result: claim nothing about opening it.
+            _ => "Event added",
         }
     }
 
@@ -4349,7 +4895,19 @@ impl App {
     /// `begin_model_action`, exactly like `add_event_from_screen`'s already
     /// does.
     fn review_this_email(&mut self) {
-        let Some((mut raw, foreground_hwnd_isize, ())) = self.begin_model_action(|_| Some(()))
+        self.review_text(actions::review_email::ACTION_ID);
+    }
+
+    /// #1274: "Fix spelling and grammar". The same Look and model steps as
+    /// [`Self::review_this_email`], then its own cards (`on_fix_result`).
+    fn fix_spelling_grammar(&mut self) {
+        self.review_text(actions::fix_spelling::ACTION_ID);
+    }
+
+    /// The shared start of both review flows: `action_id` picks the prompt
+    /// and which result handler shows the cards.
+    fn review_text(&mut self, action_id: &'static str) {
+        let Some((pending, foreground_hwnd_isize, ())) = self.begin_model_action(|_| Some(()))
         else {
             return;
         };
@@ -4366,8 +4924,16 @@ impl App {
             let result: std::result::Result<actions::review_email::ReviewOutcome, String> =
                 catch_worker(|| {
                     (|| -> Result<actions::review_email::ReviewOutcome> {
+                        let mut raw = pending.finish();
                         let shot = encode_for_upload(&mut raw, &providers, mode, redact)?;
-                        review_worker(&providers, mode, &shot, &raw, foreground_hwnd_isize)
+                        review_worker(
+                            action_id,
+                            &providers,
+                            mode,
+                            &shot,
+                            &raw,
+                            foreground_hwnd_isize,
+                        )
                     })()
                     .map_err(|e| {
                         let chain_text = worker_error_chain_text(&e);
@@ -4433,6 +4999,11 @@ impl App {
                 return;
             }
         };
+
+        if actions::review_email::is_fix_flow(&outcome.action_id) {
+            self.on_fix_result(outcome);
+            return;
+        }
 
         if actions::review_email::is_good_to_go(&outcome.proposal) {
             let detail = with_fallback_footer(
@@ -4504,6 +5075,93 @@ impl App {
         // watcher stays disarmed.
     }
 
+    /// #1274: shows what "Fix spelling and grammar" found. Nothing to fix and
+    /// nothing readable are plain cards. Otherwise the preview lists each
+    /// change as `old -> new`, and "Do it" writes the fixed text (or, where
+    /// the box cannot be written, copies it: see `fix_spelling::write_or_copy`).
+    fn on_fix_result(&mut self, outcome: actions::review_email::ReviewOutcome) {
+        use actions::fix_spelling::{self, FixPlan};
+        let footer = self.fallback_footer.clone();
+        let plain =
+            |detail: &str| with_fallback_footer(&with_pending_notices(detail), footer.as_deref());
+        match fix_spelling::plan(&outcome) {
+            FixPlan::NoText => {
+                self.card.show_answer(
+                    "Nothing to fix",
+                    &plain(fix_spelling::NO_TEXT_DETAIL),
+                    0,
+                    None,
+                );
+                self.set_watch(true);
+            }
+            FixPlan::NoChanges => {
+                self.card.show_answer(
+                    actions::generic_replace::NO_CHANGES_HEADLINE,
+                    &plain(fix_spelling::NO_CHANGES_DETAIL),
+                    5,
+                    None,
+                );
+                self.set_watch(true);
+            }
+            FixPlan::TooLong(detail) => {
+                self.card
+                    .show_answer("Fixes found", &plain(&detail), 0, None);
+                self.set_watch(true);
+            }
+            FixPlan::Preview {
+                ctx,
+                new_text,
+                title,
+                shown,
+            } => {
+                self.pending_preview = Some(PendingPreview::FixText {
+                    ctx,
+                    new_text,
+                    shown: shown.clone(),
+                });
+                self.pending_preview_generation = self.card.show_preview_with_note(
+                    &title,
+                    &fix_spelling::display_schema(),
+                    &shown,
+                    false,
+                    self.fallback_footer.as_deref(),
+                );
+            }
+        }
+    }
+
+    /// #1274: the fix flow's half of `on_preview_decided`.
+    fn run_fix_executor(
+        &mut self,
+        ctx: Option<Box<actions::review_email::ReviewContext>>,
+        new_text: String,
+    ) {
+        let executors = executors::registry::resolve("replace_text")
+            .and_then(|replace| Ok((replace, executors::registry::resolve("clipboard")?)));
+        match executors {
+            Ok((replace, copy)) => {
+                self.spawn_executor(Box::new(move || {
+                    let done = actions::fix_spelling::write_or_copy(
+                        replace.as_ref(),
+                        copy.as_ref(),
+                        ctx.as_deref(),
+                        &new_text,
+                    );
+                    ExecDone::FixText {
+                        report: done.report,
+                        undo: done.undo,
+                    }
+                }));
+            }
+            Err(e) => {
+                let detail = self.track_error("Couldn't fix the text", &format!("{e:#}"));
+                self.card
+                    .show_error_with_details("Couldn't fix the text", &detail);
+                self.set_watch(true);
+            }
+        }
+    }
+
     /// #38: the review flow's half of `on_preview_decided` -- resolves the
     /// `replace_text` executor and runs it against the stashed
     /// `pending_review` context via `actions::review_email::do_review_confirmed`.
@@ -4547,7 +5205,7 @@ impl App {
                 .unwrap_or_default(),
         )
         .is_none();
-        let Some((raw, foreground_hwnd_isize, ())) =
+        let Some((pending, foreground_hwnd_isize, ())) =
             self.begin_action(BeginPlan::for_fill_form(use_model), |_| Some(()))
         else {
             return;
@@ -4563,8 +5221,9 @@ impl App {
         std::thread::spawn(move || {
             crate::ui::send_gate::set_worker_run(run);
             crate::activation::set_worker_trigger_opt(trigger);
-            let mut raw = raw;
             let result: std::result::Result<Value, String> = catch_worker(|| {
+                // #1200: the downscale runs here, not on the hook's thread.
+                let mut raw = pending.map(capture::PendingShot::finish);
                 form_fill_worker(
                     &providers,
                     mode,
@@ -4673,42 +5332,20 @@ impl App {
     }
 
     /// #268: `run_form_fill_executor`'s headline, derived from what
-    /// actually happened rather than hardcoded. `executors::fill_form::
-    /// do_fill` (see its module doc, "Refuse the field, not the whole
-    /// fill") returns `Ok` even when every field ended up `Skipped` or
-    /// `Refused`, and `format_outcomes` (which builds `Undo.summary`)
-    /// always starts that summary with the fixed prefix `"Filled {filled}
-    /// of {total} field..."` -- see `format_outcomes`'s definition and its
-    /// own test `format_outcomes_counts_filled_and_lists_the_rest` in
-    /// `src/executors/fill_form.rs`. `src/executors/` is owned by another
-    /// agent tonight (and mid-change for #266, which will only make the
-    /// zero-filled case more common), so this reads that already-stable
-    /// prefix rather than adding any new field to `Undo` -- `Undo` exposes
-    /// only `summary: String`.
-    ///
-    /// Falls back to the old "Form filled" text if the prefix cannot be
-    /// parsed (should not happen given `format_outcomes`'s own coverage of
-    /// that prefix; a change to it that broke this would also break that
-    /// test first).
-    fn form_fill_headline(summary: &str) -> &'static str {
-        match Self::parse_filled_of_total(summary) {
-            Some((0, _)) => "Nothing filled",
-            Some((filled, total)) if filled < total => "Form partially filled",
-            Some(_) => "Form filled",
-            None => "Form filled",
+    /// actually happened rather than hardcoded. `do_fill` returns `Ok` even
+    /// when every field ended up `Skipped` or `Refused`, so the headline
+    /// reads the typed [`executors::Outcome::Filled`] counts (#1215), never
+    /// the summary text. Without an outcome it says "Form filled".
+    fn form_fill_headline(outcome: &executors::Outcome) -> &'static str {
+        match *outcome {
+            executors::Outcome::Filled { filled: 0, .. } => "Nothing filled",
+            executors::Outcome::Filled { filled, total } if filled < total => {
+                "Form partially filled"
+            }
+            executors::Outcome::Filled { .. } => "Form filled",
+            // No typed counts: claim nothing about how many were filled.
+            _ => "Form fill finished",
         }
-    }
-
-    /// Parses the `"Filled {filled} of {total} field..."` prefix
-    /// `executors::fill_form::format_outcomes` always writes. Returns
-    /// `None` for anything else rather than guessing.
-    fn parse_filled_of_total(summary: &str) -> Option<(usize, usize)> {
-        let rest = summary.strip_prefix("Filled ")?;
-        let (filled_str, rest) = rest.split_once(" of ")?;
-        let total_str = rest.split(|c: char| !c.is_ascii_digit()).next()?;
-        let filled = filled_str.parse().ok()?;
-        let total = total_str.parse().ok()?;
-        Some((filled, total))
     }
 
     /// Runs the `fill_form` executor and shows the result card (rule 5:
@@ -4716,7 +5353,7 @@ impl App {
     /// `executors::fill_form::format_outcomes`, already lists filled,
     /// skipped and refused fields by name; #268: the headline above it
     /// must agree, via [`Self::form_fill_headline`]). On success, stashes
-    /// the `Undo` for "Restore last form" (tray, `restore_last_form`).
+    /// the `Undo` for "Undo last action" (tray, `undo_last_action`).
     fn run_form_fill_executor(
         &mut self,
         executor: Box<dyn executors::Executor>,
@@ -4737,10 +5374,21 @@ impl App {
     /// touches the foreground window. The outcome comes back as
     /// `WM_APP_EXECUTOR_DONE` and ends in a card on every path.
     fn spawn_executor(&mut self, work: Box<dyn FnOnce() -> ExecDone + Send + 'static>) {
-        debug_assert!(
-            !self.busy,
-            "an executor must not start over a running action"
-        );
+        // #1216: a real check, present in release builds too.
+        // A confirmed preview is handled from a posted message, so another
+        // press may have started a run in between. Starting over it would
+        // draw the Working card over that run and clear `busy` while it is
+        // still going. The confirmed work is dropped and the card says so.
+        if executor_start_gate(self.busy_now()) == ExecutorStart::Refuse {
+            self.card.show_answer(
+                "Still working",
+                "Nothing was changed. Ask again once the current action has finished.",
+                5,
+                None,
+            );
+            self.set_watch(true);
+            return;
+        }
         self.exec_in_flight = true;
         self.set_busy(true);
         self.card
@@ -4768,13 +5416,15 @@ impl App {
     /// #712: shows the card for a finished executor run, whichever action
     /// it was. Each arm is what that action's own handler showed when it ran
     /// the executor inline. On the form fill, stashes the `Undo` for
-    /// "Restore last form" (#645: only when something can be restored).
+    /// "Undo last action" (#645: only when something can be restored).
     fn on_exec_done(&mut self, result: std::result::Result<ExecDone, String>) {
         self.exec_in_flight = false;
         self.set_busy(false);
         let done = match result {
             Ok(done) => done,
             Err(packed) => {
+                // Nothing was written: an older undo must not stay live.
+                self.last_undo = None;
                 if self.show_empty_chain_failure(&packed) {
                     return;
                 }
@@ -4787,11 +5437,15 @@ impl App {
                 return;
             }
         };
-        match done {
+        match &done {
             ExecDone::Calendar(Ok(undo)) => {
-                let headline = Self::calendar_headline(&undo.summary);
-                self.card
-                    .show_answer(headline, &with_pending_notices(&undo.summary), 0, None);
+                let headline = Self::calendar_headline(&undo.outcome);
+                self.card.show_answer(
+                    headline,
+                    &with_pending_notices(&undo.summary_with_hint()),
+                    0,
+                    None,
+                );
             }
             ExecDone::Calendar(Err(e)) => {
                 let detail = self.track_error("Couldn't add the event", &format!("{e:#}"));
@@ -4801,7 +5455,7 @@ impl App {
             ExecDone::Review(Ok(undo)) => {
                 self.card.show_answer(
                     "Email updated",
-                    &with_pending_notices(&undo.summary),
+                    &with_pending_notices(&undo.summary_with_hint()),
                     0,
                     None,
                 );
@@ -4811,11 +5465,51 @@ impl App {
                 self.card
                     .show_error_with_details("Couldn't update the email", &detail);
             }
+            ExecDone::FixText { report, undo } => {
+                use actions::generic_replace::ReplaceReport;
+                match report {
+                    ReplaceReport::Replaced(summary) => {
+                        let summary = undo
+                            .as_ref()
+                            .map_or_else(|| summary.clone(), |u| u.summary_with_hint());
+                        self.card.show_answer(
+                            "Text fixed",
+                            &with_pending_notices(&summary),
+                            0,
+                            None,
+                        );
+                    }
+                    ReplaceReport::Copied(detail) => {
+                        self.card.show_answer(
+                            "Fixed text copied to the clipboard",
+                            &with_pending_notices(detail),
+                            0,
+                            None,
+                        );
+                    }
+                    ReplaceReport::NothingToReplace => {
+                        self.card.show_answer(
+                            actions::generic_replace::NO_CHANGES_HEADLINE,
+                            &with_pending_notices(""),
+                            0,
+                            None,
+                        );
+                    }
+                    ReplaceReport::Failed(reason) => {
+                        let detail = self.track_error("Couldn't fix the text", reason);
+                        self.card
+                            .show_error_with_details("Couldn't fix the text", &detail);
+                    }
+                }
+            }
             ExecDone::FormFill(Ok(undo)) => {
-                let headline = Self::form_fill_headline(&undo.summary);
-                self.card
-                    .show_answer(headline, &with_pending_notices(&undo.summary), 0, None);
-                self.last_form_undo = undo.is_restorable().then_some(undo);
+                let headline = Self::form_fill_headline(&undo.outcome);
+                self.card.show_answer(
+                    headline,
+                    &with_pending_notices(&undo.summary_with_hint()),
+                    0,
+                    None,
+                );
             }
             ExecDone::FormFill(Err(e)) => {
                 let detail = self.track_error("Couldn't fill the form", &format!("{e:#}"));
@@ -4830,12 +5524,17 @@ impl App {
             } => {
                 // #441: a read-only `"none"` action's answer comes from the
                 // proposal the card confirmed.
+                let summary = if keeps_undo(executor_name) {
+                    undo.summary_with_hint()
+                } else {
+                    undo.summary.clone()
+                };
                 let text = actions::generic_answer::result_card_text(
                     &action.name,
-                    &executor_name,
+                    executor_name,
                     &action.proposal,
-                    &undo.summary,
-                    &proposal,
+                    &summary,
+                    proposal,
                 );
                 let detail = with_pending_notices(&text.detail);
                 let detail = with_fallback_footer(&detail, self.fallback_footer.as_deref());
@@ -4854,13 +5553,14 @@ impl App {
             ExecDone::Replace {
                 action_name,
                 report,
+                ..
             } => {
                 use actions::generic_replace::ReplaceReport;
                 match report {
                     ReplaceReport::Replaced(summary) => {
                         self.card.show_answer(
                             "Selection replaced",
-                            &with_pending_notices(&summary),
+                            &with_pending_notices(summary),
                             0,
                             None,
                         );
@@ -4868,7 +5568,7 @@ impl App {
                     ReplaceReport::Copied(detail) => {
                         self.card.show_answer(
                             "Copied to the clipboard",
-                            &with_pending_notices(&detail),
+                            &with_pending_notices(detail),
                             0,
                             None,
                         );
@@ -4883,7 +5583,7 @@ impl App {
                     }
                     ReplaceReport::Failed(reason) => {
                         let title = format!("Couldn't run \"{action_name}\"");
-                        let detail = self.track_error(&title, &reason);
+                        let detail = self.track_error(&title, reason);
                         self.card.show_error_with_details(&title, &detail);
                     }
                 }
@@ -4902,46 +5602,43 @@ impl App {
                     .show_error_with_details("Couldn't copy the region", &detail);
                 self.set_watch(true);
             }
-            ExecDone::RestoreForm(Ok(())) => {
-                self.card.show_answer(
-                    "Form restored",
-                    "The fields this filled have been put back.",
-                    5,
-                    None,
-                );
-            }
-            ExecDone::RestoreForm(Err(e)) => {
-                let detail = self.track_error("Couldn't fully restore the form", &format!("{e:#}"));
+            ExecDone::UndoLast(Ok(())) => {
                 self.card
-                    .show_error_with_details("Couldn't fully restore the form", &detail);
+                    .show_answer("Undone", "The last action has been undone.", 5, None);
+            }
+            ExecDone::UndoLast(Err(e)) => {
+                let detail = self.track_error("Couldn't fully undo that", &format!("{e:#}"));
+                self.card
+                    .show_error_with_details("Couldn't fully undo that", &detail);
             }
         }
+        self.last_undo = undo_slot_after(done);
         self.set_watch(true);
     }
-    /// Tray "Restore last form" (#40's Undo requirement). Takes
-    /// `self.last_form_undo` (an `Undo::undo` is `FnOnce`, consumed on use)
+    /// Tray "Undo last action" (#40's Undo requirement). Takes
+    /// `self.last_undo` (an `Undo::undo` is `FnOnce`, consumed on use)
     /// so a second click after a successful restore reports "nothing to
     /// restore" rather than attempting a stale undo twice. Always shown in
     /// the tray (no dynamic enable/disable state) -- clicking it with
     /// nothing to restore is a plain informational card, never a dialog
     /// box (rule 7).
-    fn restore_last_form(&mut self) {
+    fn undo_last_action(&mut self) {
         // #712: the restore runs off the UI thread, so it needs the same
         // "one thing at a time" as every other run. Keep the undo for later.
         if self.busy {
             self.card.show_answer(
                 "Still working",
-                "Try Restore last form again once the current action has finished.",
+                "Try Undo last action again once the current action has finished.",
                 5,
                 None,
             );
             self.set_watch(true);
             return;
         }
-        let Some(undo) = self.last_form_undo.take() else {
+        let Some(undo) = self.last_undo.take() else {
             self.card.show_answer(
-                "Nothing to restore",
-                "No form fill that can be restored since Wingman started, or it was already restored.",
+                "Nothing to undo",
+                "No action that can be undone since Wingman started, or it was already undone.",
                 5,
                 None,
             );
@@ -4985,6 +5682,17 @@ impl App {
             if let Some((headline, detail)) = setup_failure(&chain) {
                 let _ = self.record_last(Err(pack_error(&headline, &chain)));
                 self.show_setup_card(&headline, &detail);
+                return;
+            }
+        }
+        // The network, not the setup: say which service, and what to check.
+        // Recorded like any failure (the chain goes to Copy diagnostics).
+        if let Err(packed) = &result {
+            let chain = unpack_error(packed).1.to_string();
+            if let Some((headline, detail)) = network_failure(&chain) {
+                let _ = self.record_last(Err(pack_error(&headline, &chain)));
+                self.card.show_error_with_details(&headline, &detail);
+                self.set_watch(true);
                 return;
             }
         }
@@ -5165,7 +5873,11 @@ impl App {
                 return;
             }
             HideReason::OwnerGone => return,
-            HideReason::Click => click.is_some_and(|(x, y)| self.point_in_card(x, y)),
+            HideReason::Click => click_leaves_card_up(
+                click.is_some_and(|(x, y)| self.point_in_card(x, y)),
+                self.card.state(),
+                self.config.options.click_away_dismiss,
+            ),
             HideReason::Changed | HideReason::Age => true,
         };
         if rewrite {
@@ -5350,11 +6062,19 @@ impl App {
     fn show_empty_chain_failure(&mut self, packed: &str) -> bool {
         if !is_no_providers(packed) {
             let chain = unpack_error(packed).1;
-            let Some((headline, detail)) = setup_failure(chain) else {
+            if let Some((headline, detail)) = setup_failure(chain) {
+                self.record_run_failure(&headline, &headline, chain);
+                self.show_setup_card(&headline, &detail);
+                return true;
+            }
+            // #1183: the network, not the setup: the same plain card the
+            // key's ask shows, not the raw transport text.
+            let Some((headline, detail)) = network_failure(chain) else {
                 return false;
             };
             self.record_run_failure(&headline, &headline, chain);
-            self.show_setup_card(&headline, &detail);
+            self.card.show_error_with_details(&headline, &detail);
+            self.set_watch(true);
             return true;
         }
         let (headline, detail) = self.empty_chain_card_now();
@@ -5384,7 +6104,26 @@ impl App {
         human_error_detail(raw_chain)
     }
 
+    /// "Copy diagnostics" (#124). The report is gathered on a worker
+    /// ([`Self::start_copy_text`], #1199) and copied by `on_copy_text_result`.
     fn copy_diagnostics(&mut self) {
+        self.start_copy_text(CopyKind::Diagnostics);
+    }
+
+    /// Gathers the text for `kind` on a one-shot worker and posts it back as
+    /// `WM_APP_COPY_TEXT_RESULT` (#1199). The click is never silent: the
+    /// working card shows at once, and the answer or the failure replaces it.
+    fn start_copy_text(&mut self, kind: CopyKind) {
+        if !COPY_TEXT_RUNNING.claim(kind) {
+            // This command is already gathering: say so, never a silent click.
+            self.card
+                .show_pending(crate::ui::card::PendingStage::StillWorking);
+            return;
+        }
+        self.card
+            .show_pending(crate::ui::card::PendingStage::Working);
+        // What the worker needs, taken here (the app's own state is not Sync).
+        let config = self.config.clone();
         let last_error = self
             .last_error
             .as_ref()
@@ -5396,21 +6135,54 @@ impl App {
                     .as_secs(),
                 chain: e.chain.clone(),
             });
-        let report = crate::diagnostics::render_report(&crate::diagnostics::collect(
-            &self.config,
-            last_error,
-        ));
-        match arboard::Clipboard::new().and_then(|mut c| c.set_text(report)) {
-            Ok(()) => self.card.show_answer(
-                "Diagnostics copied",
-                "Paste them into a bug report.",
-                6,
-                None,
-            ),
+        let target = self.hwnd_isize();
+        let spawned = std::thread::Builder::new()
+            .name("copy-text".into())
+            .spawn(move || {
+                let text = match kind {
+                    CopyKind::Diagnostics => crate::diagnostics::render_report(
+                        &crate::diagnostics::collect(&config, last_error),
+                    ),
+                    CopyKind::EgressLog => crate::diagnostics::egress_report(),
+                };
+                COPY_TEXT_RUNNING.release(kind);
+                let payload = Box::into_raw(Box::new(CopyTextResult { kind, text }));
+                unsafe {
+                    if windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        Some(HWND(target as *mut _)),
+                        WM_APP_COPY_TEXT_RESULT,
+                        WPARAM(0),
+                        LPARAM(payload as isize),
+                    )
+                    .is_err()
+                    {
+                        // Window gone: nobody will take the box, so free it here.
+                        free_boxed_payload(WM_APP_COPY_TEXT_RESULT, LPARAM(payload as isize));
+                    }
+                }
+            });
+        if let Err(e) = spawned {
+            // No thread: say so on the card the click is looking at.
+            COPY_TEXT_RUNNING.release(kind);
+            let headline = copy_failed_headline(kind);
+            let detail = self.track_error(headline, &format!("starting the worker: {e}"));
+            self.card.show_error_with_details(headline, &detail);
+        }
+    }
+
+    /// The gathered text is here: put it on the clipboard (on this thread) and
+    /// say so.
+    fn on_copy_text_result(&mut self, result: CopyTextResult) {
+        let kind = result.kind;
+        match arboard::Clipboard::new().and_then(|mut c| c.set_text(result.text)) {
+            Ok(()) => {
+                let (headline, detail) = copy_done_card(kind);
+                self.card.show_answer(headline, detail, 6, None);
+            }
             Err(e) => {
-                let detail = self.track_error("Couldn't copy diagnostics", &format!("{e}"));
-                self.card
-                    .show_error_with_details("Couldn't copy diagnostics", &detail);
+                let headline = copy_failed_headline(kind);
+                let detail = self.track_error(headline, &format!("{e}"));
+                self.card.show_error_with_details(headline, &detail);
             }
         }
     }
@@ -5491,20 +6263,7 @@ impl App {
     /// `egress::read_all`/`render_human`/`read_all_human` reachable from a
     /// real user gesture rather than from tests only.
     fn copy_egress_log(&mut self) {
-        let report = crate::diagnostics::egress_report();
-        match arboard::Clipboard::new().and_then(|mut c| c.set_text(report)) {
-            Ok(()) => self.card.show_answer(
-                "Egress log copied",
-                "Every request this app has made, oldest first.",
-                6,
-                None,
-            ),
-            Err(e) => {
-                let detail = self.track_error("Couldn't copy the egress log", &format!("{e}"));
-                self.card
-                    .show_error_with_details("Couldn't copy the egress log", &detail);
-            }
-        }
+        self.start_copy_text(CopyKind::EgressLog);
     }
 
     /// Issue #328: "Check this PC for local models". Reads RAM, GPU, battery
@@ -5513,16 +6272,62 @@ impl App {
     /// socket), then `on_machine_check_result` shows the verdict. Nothing is
     /// kept and nothing polls.
     fn check_machine(&mut self) {
+        self.spawn_machine_check(None);
+    }
+
+    /// #699: the opt-in "Time a request" link on the PC check card. One small
+    /// request with a built-in image to the local model, on a worker thread,
+    /// then the same result path as the check itself. Still honours Pause
+    /// (it loads the GPU) and a run in flight.
+    fn time_machine_check(&mut self) {
+        // A click queued before the PC check card was replaced is stale.
+        let on_check_card = self.machine_card == Some(self.card.show_serial())
+            && self.card.state() != crate::ui::card::CardState::Hidden;
+        if !on_check_card {
+            return;
+        }
+        if self.busy_now() {
+            self.show_busy_card();
+            return;
+        }
+        if pause::is_paused_now() {
+            self.card.show_answer(
+                "Paused",
+                "Resume from the tray menu to time a request.",
+                3,
+                None,
+            );
+            return;
+        }
+        let model = self.config.providers.ollama.model.clone();
+        if self.spawn_machine_check(Some(model)) {
+            self.set_busy(true);
+            self.machine_timing = true;
+        }
+    }
+
+    /// Runs the check on a worker thread; with `Some(model)` it also sends the
+    /// one timed request to that model (#699).
+    /// Returns whether a worker was started.
+    fn spawn_machine_check(&mut self, time_model: Option<String>) -> bool {
         use std::sync::atomic::Ordering;
         if MACHINE_CHECK_RUNNING.swap(true, Ordering::SeqCst) {
-            return;
+            // One check at a time; say so rather than do nothing.
+            self.show_busy_card();
+            return false;
         }
         self.card
             .show_pending(crate::ui::card::PendingStage::Working);
         let target = self.hwnd_isize();
         let base_url = self.config.providers.ollama.base_url.clone();
         std::thread::spawn(move || {
-            let facts = crate::machine::gather(&base_url);
+            let mut facts = match &time_model {
+                Some(model) => crate::machine::gather_timed(&base_url, model),
+                None => crate::machine::gather(&base_url),
+            };
+            if let crate::machine::Measured::Failed(why) = &facts.measured {
+                facts.measured = crate::machine::Measured::Failed(humanize_error_chain(why));
+            }
             MACHINE_CHECK_RUNNING.store(false, Ordering::SeqCst);
             let payload = Box::into_raw(Box::new(facts));
             unsafe {
@@ -5539,17 +6344,45 @@ impl App {
                 }
             }
         });
+        true
     }
 
     fn on_machine_check_result(&mut self, facts: &crate::machine::MachineFacts) {
+        // #699: the timed request's own busy hold ends with its result.
+        let timed = std::mem::take(&mut self.machine_timing);
+        if timed {
+            self.set_busy(false);
+        }
         // #845: never cover a preview, an options card or a working card of a
-        // run in flight. The check is on demand and cheap, so it is run again.
-        if machine_check_card(self.card.state(), self.busy) == MachineCheckCard::Hold {
-            return;
+        // run in flight. A plain check is cheap, so it is run again; a timed
+        // one says it finished (#699).
+        match machine_result_card(self.card.state(), self.busy, timed) {
+            MachineResultCard::Hold => return,
+            MachineResultCard::Notice => {
+                self.card.show_answer(
+                    "Timing finished",
+                    "Another card was open, so the result was not shown. Time it again.",
+                    6,
+                    None,
+                );
+                return;
+            }
+            MachineResultCard::Show => {}
         }
         let verdict = crate::machine::verdict(facts);
-        self.card
-            .show_answer(&verdict.headline, &verdict.detail(), 20, None);
+        if crate::machine::can_offer_timing(facts) {
+            self.card.show_answer_with_action(
+                &verdict.headline,
+                &verdict.detail(),
+                20,
+                crate::machine::TIMING_ACTION_LABEL,
+            );
+            self.machine_card = Some(self.card.show_serial());
+        } else {
+            self.card
+                .show_answer(&verdict.headline, &verdict.detail(), 20, None);
+            self.machine_card = None;
+        }
     }
 
     /// Issue #115: "Calculate selection" tray item. Model-free: reads the
@@ -5629,27 +6462,6 @@ impl App {
                 }
             }
         });
-    }
-
-    fn start_learning(&mut self, which: usize) {
-        let Some(hook) = &self.hook else {
-            // Issue #356: same wording as the sibling install failure at
-            // app start (above, around line 379), so re-binding a key hits
-            // the same dead end with the same way out, instead of leaving
-            // the user stuck with no next step.
-            self.card.show_error(
-                "Hotkeys unavailable",
-                "The keyboard hook is not installed. Use Ask now from the tray menu instead.",
-            );
-            return;
-        };
-        hook.start_learning(which);
-        self.card.show_answer(
-            &format!("Press the {} now", slot_name(which)),
-            "Whatever you press next becomes the binding. Modifiers on their own are ignored. Times out in 10 seconds.",
-            11,
-            None,
-        );
     }
 
     fn on_learned(&mut self, which: usize, chord: Chord) {
@@ -5945,6 +6757,9 @@ impl App {
                 DeferredMessage::SettingsCommand(command) => self.on_settings_command(command),
                 DeferredMessage::PauseToggle => self.toggle_pause(),
                 DeferredMessage::NeedScreen(run) => self.on_need_screen(run as usize),
+                DeferredMessage::TooltipSpend => self.on_tooltip_spend(),
+                DeferredMessage::ShellOpenDone => self.on_shell_open_done(),
+                DeferredMessage::CopyText(result) => self.on_copy_text_result(*result),
                 DeferredMessage::RouterResult(generation, result) => {
                     self.on_router_result(generation, *result)
                 }
@@ -6080,30 +6895,11 @@ impl App {
     /// Problems have no start-up card to ride, so they wait for the next
     /// result card like the scan's own notices.
     fn restart_knowledge_if_needed(&mut self) {
-        let folder = self.config.knowledge.folder.clone();
-        let watch_ended = self
-            .knowledge_watch
-            .as_ref()
-            .is_some_and(|w| !w.is_running());
-        if !knowledge_needs_restart(&self.knowledge_folder, &folder, watch_ended) {
-            return;
-        }
-        // Stop the old watch first, so it cannot apply a batch to a root the
-        // new scan is about to retire.
-        // The old start-up scan too: dropping it stops it within one file.
-        self.knowledge_watch = None;
-        self.knowledge_scan = None;
-        crate::knowledge::ingest::reset_indexed_files();
-        self.knowledge_folder = folder.clone();
-        let (watch, scan, problem) = start_knowledge(&folder);
-        self.knowledge_watch = watch;
-        self.knowledge_scan = scan;
-        for text in [crate::knowledge::ingest::startup_problem(&folder), problem]
-            .into_iter()
-            .flatten()
-        {
-            crate::knowledge::notice::report(&text);
-        }
+        // The runner stops the old watch first, so it cannot apply a batch to a
+        // root the new scan is about to retire, and the old start-up scan too.
+        // All of it happens off this thread (#1201).
+        self.knowledge
+            .restart_if_needed(&self.config.knowledge.folder, knowledge_needs_restart);
     }
 
     /// #174: `edit_settings` only needs to save when the file did not exist
@@ -6128,41 +6924,13 @@ impl App {
             self.set_watch(true);
             return;
         };
-        // Make sure the file exists before asking the shell to open it.
-        let needed_create = !path.exists();
-        let save_result = if needed_create {
-            self.config.save()
-        } else {
-            Ok(())
-        };
-        if !Self::should_open_config_after_ensuring_it_exists(needed_create, &save_result) {
-            // Rule 7: the save the user's click just caused must not fail
-            // silently -- before this fix, `let _ = self.config.save();`
-            // dropped the error and still tried to open a file that might
-            // not exist.
-            if let Err(e) = &save_result {
-                let detail = self.track_error("Couldn't save settings", &format!("{e:#}"));
-                self.card
-                    .show_error_with_details("Couldn't save settings", &detail);
-                self.set_watch(true);
-            }
-            return;
-        }
-        let wide: Vec<u16> = path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        unsafe {
-            ShellExecuteW(
-                None,
-                w!("open"),
-                PCWSTR(wide.as_ptr()),
-                None,
-                None,
-                SW_SHOWNORMAL,
-            );
-        }
+        // #1203: the existence check, the first save (Credential Manager and
+        // an `icacls` process) and the shell open all run on a worker. The
+        // message thread also hosts the keyboard hook.
+        self.spawn_shell_open(ShellOpenJob::ConfigFile {
+            config: Box::new(self.config.clone()),
+            path,
+        });
     }
 
     /// #81: opens the knowledge folder in Explorer, creating it first when it
@@ -6178,59 +6946,81 @@ impl App {
             self.set_watch(true);
             return;
         };
-        if let Err(e) = std::fs::create_dir_all(&path) {
+        // #1203: the folder can be on a network share, and the
+        // shell open can block on a slow shell extension: both run on a
+        // worker.
+        self.spawn_shell_open(ShellOpenJob::Folder { path });
+    }
+
+    /// #1203: runs `job` on a one-shot worker and posts `WM_APP_SHELL_OPEN_DONE`
+    /// when it fails. Success posts nothing: the opened window is the answer.
+    fn spawn_shell_open(&mut self, job: ShellOpenJob) {
+        let target = self.hwnd_isize();
+        let spawned = std::thread::Builder::new()
+            .name("shell-open".into())
+            .spawn(move || {
+                if let Err(failure) = run_shell_open_job(job) {
+                    store_shell_open_failure(failure);
+                    unsafe {
+                        // A failed post (window gone) is harmless: no payload.
+                        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                            Some(HWND(target as *mut _)),
+                            WM_APP_SHELL_OPEN_DONE,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            });
+        if spawned.is_err() {
+            // Rule 7: no thread is still a card.
             self.card.show_error(
-                "Couldn't open the knowledge folder",
-                &format!("{} could not be created: {e}", path.display()),
-            );
-            self.set_watch(true);
-            return;
-        }
-        let wide: Vec<u16> = path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        // SAFETY: `wide` is a NUL-terminated path that outlives the call.
-        let result = unsafe {
-            ShellExecuteW(
-                None,
-                w!("open"),
-                PCWSTR(wide.as_ptr()),
-                None,
-                None,
-                SW_SHOWNORMAL,
-            )
-        };
-        // ShellExecuteW reports failure as a value of 32 or less.
-        if result.0 as isize <= 32 {
-            self.card.show_error(
-                "Couldn't open the knowledge folder",
-                &format!("Explorer would not open {}.", path.display()),
+                "Couldn't open it",
+                "Wingman could not start a background task. Try again.",
             );
             self.set_watch(true);
         }
     }
 
+    /// `WM_APP_SHELL_OPEN_DONE` (#1203): the worker's failure becomes a card.
+    fn on_shell_open_done(&mut self) {
+        let Some(failure) = merge_shell_open_failures(take_shell_open_failures()) else {
+            return;
+        };
+        if failure.with_details {
+            // `detail` was made plain on the worker; the raw chain still
+            // goes to "Copy diagnostics".
+            self.record_last_error(&failure.title, &failure.raw);
+            self.card
+                .show_error_with_details(&failure.title, &failure.detail);
+        } else {
+            self.card.show_error(&failure.title, &failure.detail);
+        }
+        self.set_watch(true);
+    }
     /// Apply a model chosen from a tray submenu. The index addresses the
     /// tray's own list, which is not necessarily the config's — it appends a
     /// hand-edited current model that is missing from `models` — so the name
     /// is resolved from the tray rather than re-indexed here.
-    fn pick_model(&mut self, openai: bool, index: usize) {
-        let picked = if openai {
-            self.tray.openai_model_at(index)
-        } else {
-            self.tray.anthropic_model_at(index)
+    fn pick_model(&mut self, provider: ActiveProvider, index: usize) {
+        let picked = match provider {
+            ActiveProvider::OpenAi => self.tray.openai_model_at(index),
+            ActiveProvider::Anthropic => self.tray.anthropic_model_at(index),
+            ActiveProvider::Gemini => self.tray.gemini_model_at(index),
+            // Ollama has its own pick (`pick_ollama_model`); never write
+            // another provider's slot for it.
+            ActiveProvider::Ollama => return,
         }
         .map(str::to_owned);
 
         let Some(model) = picked else { return };
 
         let before = self.config.clone();
-        let slot = if openai {
-            &mut self.config.providers.openai.model
-        } else {
-            &mut self.config.providers.anthropic.model
+        let slot = match provider {
+            ActiveProvider::OpenAi => &mut self.config.providers.openai.model,
+            ActiveProvider::Anthropic => &mut self.config.providers.anthropic.model,
+            ActiveProvider::Gemini => &mut self.config.providers.gemini.model,
+            ActiveProvider::Ollama => return,
         };
         if *slot == model {
             return;
@@ -6336,6 +7126,12 @@ impl App {
             SettingsCommand::Mode(mode) => self.set_mode_with(mode, true),
             SettingsCommand::Pause(choice) => self.pause_for(choice),
             SettingsCommand::Resume => self.resume(),
+            SettingsCommand::ImportAction => self.import_action(),
+            SettingsCommand::ExportPicked => {
+                if let Some(id) = take_export_pick() {
+                    self.export_action_by_id(&id);
+                }
+            }
         }
     }
 
@@ -6663,8 +7459,7 @@ impl App {
 
     fn refresh_tray_labels(&mut self) {
         let primary = chord_to_string(&self.config.hotkeys.primary);
-        let secondary = chord_to_string(&self.config.hotkeys.secondary);
-        self.tray.set_key_bindings(&primary, &secondary);
+        self.tray.set_key_label(&primary);
 
         let p = &self.config.providers;
         self.tray
@@ -6674,6 +7469,8 @@ impl App {
             &p.openai.model,
             &p.anthropic.models,
             &p.anthropic.model,
+            &p.gemini.models,
+            &p.gemini.model,
         );
         // #567: the Ollama submenu keeps its last pulled list; only the
         // checked model follows the config. A fresh list is fetched in the
@@ -6691,28 +7488,73 @@ impl App {
     /// `refresh_tray_labels` always showed. Split out so pausing/resuming
     /// can update just the tooltip without touching the key-binding labels
     /// or model submenus, which haven't changed.
+    ///
+    /// The spend part comes from a worker (#1181): the text is set now from
+    /// the last result, and `WM_APP_TOOLTIP_SPEND` re-sets it when the fresh
+    /// read lands.
     fn update_tooltip(&mut self) {
+        self.apply_tooltip();
+        if !matches!(self.pause, PauseState::Paused { .. }) {
+            self.refresh_tooltip_spend();
+        }
+    }
+
+    /// Build and set the tooltip from what is in memory (#1181): no file or
+    /// store access, this runs on the message thread.
+    fn apply_tooltip(&mut self) {
         if let PauseState::Paused { choice, until } = self.pause {
             let hour_min = until.and_then(local_hour_min);
             self.tray
                 .set_tooltip(&pause::tooltip_text(choice, hour_min));
             return;
         }
-
         let primary = chord_to_string(&self.config.hotkeys.primary);
         let ready = self.chain.ready_provider_names();
-        let tip = if ready.is_empty() {
-            "Wingman: no API key configured".to_string()
-        } else {
-            let base = format!("Wingman: {} · {primary}", ready.join(", "));
-            match crate::usage::tooltip_part() {
-                Some(spend) => format!("{base} · {spend}"),
-                None => base,
-            }
-        };
-        // Issue #327: lead with the state (working / failed / offline).
-        let tip = crate::ui::tray::state_tooltip(self.tray.icon_state(), &tip);
+        let tip = tooltip_text(
+            &ready,
+            &primary,
+            tooltip_spend().as_deref(),
+            self.tray.icon_state(),
+        );
         self.tray.set_tooltip(&tip);
+    }
+
+    /// Read today's spend on a worker thread (#1181), leave it in
+    /// `TOOLTIP_SPEND` and post `WM_APP_TOOLTIP_SPEND`. Event-driven: runs
+    /// only when the tooltip was just updated, never on a timer.
+    fn refresh_tooltip_spend(&mut self) {
+        let gate = SPEND_REFRESH.get_or_init(SpendRefreshGate::default);
+        if !gate.request() {
+            return;
+        }
+        let target = self.hwnd_isize();
+        let spawned = std::thread::Builder::new()
+            .name("tooltip-spend".into())
+            .spawn(move || loop {
+                store_tooltip_spend(crate::usage::tooltip_part());
+                unsafe {
+                    // A failed post (window gone) is harmless: no payload.
+                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        Some(HWND(target as *mut _)),
+                        WM_APP_TOOLTIP_SPEND,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+                if !gate.finish() {
+                    break;
+                }
+            });
+        if spawned.is_err() {
+            // No thread: keep the old text and let the next request try again.
+            gate.abort();
+        }
+    }
+
+    /// The worker's result is in `TOOLTIP_SPEND`: show it. Does not ask for
+    /// another read, or every result would start the next one.
+    fn on_tooltip_spend(&mut self) {
+        self.apply_tooltip();
     }
 
     /// Enter Pause for `choice` (issue #20): compute the deadline, publish
@@ -6900,6 +7742,11 @@ impl App {
         if self.point_in_card(x, y) {
             return;
         }
+        // #324: with click-away off the card stays, and the watcher stays
+        // armed so a later click still reaches this check.
+        if !click_away_hides(self.card.state(), self.config.options.click_away_dismiss) {
+            return;
+        }
         self.hide_card();
         self.set_watch(false);
     }
@@ -7041,6 +7888,12 @@ impl App {
         let Some(id) = self.tray.export_action_at(index).map(str::to_owned) else {
             return;
         };
+        self.export_action_by_id(&id);
+    }
+
+    /// #117, #1152: exports the action `id` to a file the user picks. The tray
+    /// item and Settings' Export button both end here.
+    fn export_action_by_id(&mut self, id: &str) {
         let owner = HWND(self.hwnd_isize() as *mut _);
         let mut turned_off = false;
         let text = actions::load_actions().and_then(|all| {
@@ -7054,7 +7907,7 @@ impl App {
             actions::share::export_toml(&found.action)
         });
         let outcome = text.and_then(|text| {
-            let picked = self.run_os_dialog(|| crate::ui::file_dialog::pick_save_path(owner, &id));
+            let picked = self.run_os_dialog(|| crate::ui::file_dialog::pick_save_path(owner, id));
             let Some(path) = picked else {
                 return Ok(None);
             };
@@ -7210,6 +8063,7 @@ fn calendar_worker(
 /// retry/repair and non-vision fallback machinery are otherwise identical
 /// to `worker`/`calendar_worker`.
 fn review_worker(
+    action_id: &str,
     providers: &Providers,
     mode: Mode,
     shot: &Shot,
@@ -7219,19 +8073,31 @@ fn review_worker(
     let resolved = actions::load_actions().context("failed to load actions")?;
     let action = resolved
         .iter()
-        .find(|r| r.action.id == actions::review_email::ACTION_ID)
+        .find(|r| r.action.id == action_id)
         .map(|r| &r.action)
         .with_context(|| {
-            format!(
-                "the \"{}\" action is disabled or missing; check actions.toml",
-                actions::review_email::ACTION_ID
-            )
+            format!("the \"{action_id}\" action is disabled or missing; check actions.toml")
         })?;
 
     let captured = actions::review_email::capture_input(foreground_hwnd);
     let source = captured.source();
     let original_text = captured.text().unwrap_or_default().to_string();
     let target = captured.target();
+
+    // #1274: with no text to fix there is nothing to ask a model, and the
+    // screenshot fallback is for email only.
+    if actions::review_email::is_fix_flow(action_id)
+        && !actions::fix_spelling::should_ask(captured.text())
+    {
+        return Ok(actions::review_email::ReviewOutcome {
+            proposal: Value::Null,
+            original_text,
+            target,
+            source,
+            cut: false,
+            action_id: action_id.to_string(),
+        });
+    }
 
     let req = match captured.text() {
         Some(text) => review_request_from_text(&action.prompt, text),
@@ -7255,6 +8121,7 @@ fn review_worker(
         target,
         source,
         cut: captured.was_cut(),
+        action_id: action_id.to_string(),
     })
 }
 
@@ -8010,6 +8877,26 @@ fn deadline_until_tomorrow() -> Result<SystemTime> {
     systemtime_utc_to_std(&utc)
 }
 
+/// The normal (not paused) tooltip text from data already in memory (#1181).
+fn tooltip_text(
+    ready: &[&str],
+    primary: &str,
+    spend: Option<&str>,
+    state: crate::ui::tray::IconState,
+) -> String {
+    let tip = if ready.is_empty() {
+        "Wingman: no API key configured".to_string()
+    } else {
+        let base = format!("Wingman: {} · {primary}", ready.join(", "));
+        match spend {
+            Some(spend) => format!("{base} · {spend}"),
+            None => base,
+        }
+    };
+    // Issue #327: lead with the state (working / failed / offline).
+    crate::ui::tray::state_tooltip(state, &tip)
+}
+
 /// The local hour/minute of `t`, for the "Paused until HH:MM" tooltip.
 /// Best-effort (`None` on any conversion failure): the tooltip degrades to
 /// plain "Paused" rather than that being treated as a rule-7 failure --
@@ -8415,6 +9302,12 @@ fn unpack_error(packed: &str) -> (&str, &str) {
 enum ExecDone {
     Calendar(anyhow::Result<executors::Undo>),
     Review(anyhow::Result<executors::Undo>),
+    /// #1274: the fixed text was written, or copied instead.
+    /// The undo is kept in the shared card Undo slot (`undo_slot_after`).
+    FixText {
+        report: actions::generic_replace::ReplaceReport,
+        undo: Option<executors::Undo>,
+    },
     FormFill(anyhow::Result<executors::Undo>),
     /// A non-built-in action's executor. Carries the action and the
     /// confirmed proposal because the card text is built from both.
@@ -8427,8 +9320,9 @@ enum ExecDone {
     Replace {
         action_name: String,
         report: actions::generic_replace::ReplaceReport,
+        undo: Option<executors::Undo>,
     },
-    RestoreForm(anyhow::Result<()>),
+    UndoLast(anyhow::Result<()>),
     /// #772: the region copy's clipboard write, with the size for the card.
     RegionCopy {
         width: u32,
@@ -8444,10 +9338,11 @@ impl std::fmt::Debug for ExecDone {
         f.write_str(match self {
             ExecDone::Calendar(_) => "ExecDone::Calendar",
             ExecDone::Review(_) => "ExecDone::Review",
+            ExecDone::FixText { .. } => "ExecDone::FixText",
             ExecDone::FormFill(_) => "ExecDone::FormFill",
             ExecDone::Generic { .. } => "ExecDone::Generic",
             ExecDone::Replace { .. } => "ExecDone::Replace",
-            ExecDone::RestoreForm(_) => "ExecDone::RestoreForm",
+            ExecDone::UndoLast(_) => "ExecDone::UndoLast",
             ExecDone::RegionCopy { .. } => "ExecDone::RegionCopy",
         })
     }
@@ -8498,7 +9393,7 @@ fn exec_work_replace(
     plan: Option<Box<actions::generic_replace::ReplaceSelection>>,
     confirmed: confirm::Confirmed<Value>,
 ) -> ExecDone {
-    let report = actions::generic_replace::replace_or_copy(
+    let (report, undo) = actions::generic_replace::replace_or_copy(
         replace.as_ref(),
         copy.as_ref(),
         plan.as_deref(),
@@ -8507,11 +9402,42 @@ fn exec_work_replace(
     ExecDone::Replace {
         action_name,
         report,
+        undo,
     }
 }
 
+/// #1281: what the tray's "Undo last action" holds after a result: the
+/// result's own undo when it wrote something that can be put back, and
+/// nothing otherwise, so an old undo never stays live behind a card about
+/// something else.
+fn undo_slot_after(done: ExecDone) -> Option<executors::Undo> {
+    match done {
+        ExecDone::Calendar(Ok(undo))
+        | ExecDone::Review(Ok(undo))
+        | ExecDone::FormFill(Ok(undo)) => undo.remember(),
+        ExecDone::Generic {
+            executor_name,
+            result: Ok(undo),
+            ..
+        } if keeps_undo(&executor_name) => undo.remember(),
+        ExecDone::Replace { undo, .. } | ExecDone::FixText { undo, .. } => {
+            undo.and_then(executors::Undo::remember)
+        }
+        _ => None,
+    }
+}
+
+/// The clipboard executors' undo has no stale check (it could overwrite
+/// something copied later) and their cards never promise one, so it is
+/// not kept.
+fn keeps_undo(executor_name: &str) -> bool {
+    matches!(
+        executor_name,
+        "calendar_add" | "contact_add" | "fill_form" | "replace_text"
+    )
+}
 fn exec_work_restore(undo: executors::Undo) -> ExecDone {
-    ExecDone::RestoreForm(undo.undo())
+    ExecDone::UndoLast(undo.undo())
 }
 
 /// #772: puts the selected region on the clipboard as an image. Encoding the
@@ -8817,23 +9743,32 @@ enum DeferredMessage {
     /// rate limit when it is delivered, and only then may it show the card.
     ActivateDuringMenu,
     /// `WM_APP_LEARNED` (#1013) while a menu, a file dialog or Settings had
-    /// the loop. The hook swallowed that key for a tray "Set ... key", so it
+    /// the loop. The hook swallowed that key for a Settings Change, so it
     /// ends in a card (`learn_lost_card`).
     LearnLost,
     /// `WM_APP_NEED_SCREEN` (#709): the run it was posted for. Checked again
     /// when delivered (`on_need_screen`), so a stale one captures nothing.
     NeedScreen(u64),
+    /// `WM_APP_TOOLTIP_SPEND` (#1181): re-apply the stored spend text once the
+    /// menu or dialog is gone, so the tooltip does not lag a request.
+    TooltipSpend,
+    /// `WM_APP_SHELL_OPEN_DONE` (#1203): a failed open still ends in a card once
+    /// the menu, dialog or Settings is gone.
+    ShellOpenDone,
+    /// `WM_APP_COPY_TEXT_RESULT` (#1199): the text a copy command gathered,
+    /// copied once the menu, dialog or Settings is gone.
+    CopyText(Box<CopyTextResult>),
 }
 
 /// The card for a key the hook captured for a shortcut change that could not be
 /// applied because a menu, a dialog or Settings was up (#1013). The learn state
 /// is cleared by the hook the moment it captures, so `wnd_proc` cannot tell a
-/// tray "Set ... key" from a Settings Change that just ended (a timer race);
-/// the wording therefore fits both and names both ways to retry.
+/// Settings Change from one that just ended (a timer race);
+/// the wording therefore names the one way to retry.
 fn learn_lost_card() -> (&'static str, &'static str) {
     (
         "Shortcut unchanged",
-        "A key was pressed while a window was open, so it was not applied. Use Set key or Change to try again.",
+        "A key was pressed while a window was open, so it was not applied. Use Change in Settings to try again.",
     )
 }
 
@@ -8966,6 +9901,52 @@ pub(crate) fn setup_failure(raw_chain: &str) -> Option<(String, String)> {
     ))
 }
 
+/// First-run failures that are the network's, not Settings': a cloud provider
+/// that cannot be reached (offline, DNS, a firewall, a timeout) or an Ollama
+/// address that does not resolve. A plain headline and what to check, never
+/// the raw transport text (it stays in Copy diagnostics). `None` for anything
+/// else, including a refused local Ollama, which [`setup_failure`] owns. Pure.
+pub(crate) fn network_failure(raw_chain: &str) -> Option<(String, String)> {
+    let mut first: Option<(usize, &str, &str)> = None;
+    for (tag, name) in FAILURE_TAGS {
+        if let Some(at) = raw_chain.find(&format!("{tag}: transport error:")) {
+            if first.map_or(true, |(best, ..)| at < best) {
+                first = Some((at, tag, name));
+            }
+        }
+    }
+    let (at, tag, name) = first?;
+    let rest = raw_chain[at..].to_ascii_lowercase();
+    let timed_out = rest.contains("timed out") || rest.contains("timeout");
+    if tag == "ollama" {
+        // A local Ollama that refuses is `setup_failure`'s; a slow one is
+        // there. Only an address that leads nowhere is the network's.
+        let lost = ["resolve", "unreachable", "no route", "no such host"]
+            .iter()
+            .any(|m| rest.contains(m));
+        if timed_out || !lost {
+            return None;
+        }
+        return Some((
+            "Can't reach Ollama".to_string(),
+            "Check the Ollama address in Settings, and that the PC running it is on. \
+             Details: Ollama could not be reached."
+                .to_string(),
+        ));
+    }
+    let headline = if timed_out {
+        format!("{name} took too long to answer")
+    } else {
+        format!("Can't reach {name}")
+    };
+    Some((
+        headline,
+        format!(
+            "Check your internet connection, then press again. Details: {name} could not be reached."
+        ),
+    ))
+}
+
 /// #832: whether a worker's packed error is the empty chain ("no providers
 /// configured"). Looks at the raw chain half.
 fn is_no_providers(packed: &str) -> bool {
@@ -9020,6 +10001,14 @@ enum PendingPreview {
     /// the card confirmed is only the preview's flat translation, so this is
     /// what `actions::fill_form::rebuild_after_confirm` rebuilds against.
     FormFill(Value),
+    /// #1274 "Fix spelling and grammar": where to write the fixed text, or
+    /// `None` to copy it, and the whole fixed text for the copy.
+    FixText {
+        ctx: Option<Box<actions::review_email::ReviewContext>>,
+        new_text: String,
+        /// The proposal the card was drawn from, to check the confirmation.
+        shown: Value,
+    },
     /// #242: a non-built-in `actions.toml` action awaiting its preview
     /// decision. Carries the resolved `Action` itself (not just its id) so
     /// `run_confirmed_generic_action` does not need a second
@@ -9172,6 +10161,13 @@ fn settings_reentrancy_policy(msg: u32, taskbar_created_msg: u32) -> SettingsRee
         | WM_APP_SETTINGS_COMMAND
         // #709: no payload; checked again (run, busy, Pause) when delivered.
         | WM_APP_NEED_SCREEN
+        // #1181: no payload; delivered after the modal so the tooltip does not
+        // lag a request.
+        | WM_APP_TOOLTIP_SPEND
+        // #1203: a failed open is owed a card.
+        | WM_APP_SHELL_OPEN_DONE
+        // #1199: a copy the user asked for must end in a card, not vanish.
+        | WM_APP_COPY_TEXT_RESULT
         // #1013: the hook swallowed the key, so it ends in a card.
         | WM_APP_LEARNED
         // #845: the verdict the user asked for is shown once Settings is gone,
@@ -9198,6 +10194,9 @@ fn settings_reentrancy_policy(msg: u32, taskbar_created_msg: u32) -> SettingsRee
         | WM_APP_CARD_COPY_DETAILS
         // #373: same treatment as "Copy details" above.
         | WM_APP_CARD_REPORT_PROBLEM
+        // #699: same again: a card link, no payload, and the card cannot be
+        // showing while Settings is modal-open.
+        | WM_APP_CARD_ACTION
         // #25: the palette cannot be shown while Settings is modal-open
         // anyway (Settings takes the foreground; the hook's own chord check
         // still passes the keydown through per the Ignore branch above), so
@@ -9306,6 +10305,41 @@ pub(crate) enum SettingsCommand {
     Mode(Mode),
     Pause(PauseChoice),
     Resume,
+    /// #1152: Settings' Import action button, the tray's Import item.
+    ImportAction,
+    /// #1152: Settings' Export button picked an action: its id waits in
+    /// `EXPORT_PICK` (see `post_export_pick`).
+    ExportPicked,
+}
+
+thread_local! {
+    /// #1152: the action id Settings picked for export. A command carries a
+    /// number, not a string, so the id waits here; Settings and the app share
+    /// the one UI thread. One slot, not a queue: every command is preceded by
+    /// a pick that overwrites it, so a command that was dropped can never
+    /// leave an old id for the next one to export. Two picks before the first
+    /// command runs export the newer one once.
+    static EXPORT_PICK: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn push_export_pick(id: String) {
+    EXPORT_PICK.with(|p| *p.borrow_mut() = Some(id));
+}
+
+fn take_export_pick() -> Option<String> {
+    EXPORT_PICK.with(|p| p.borrow_mut().take())
+}
+
+/// #1152: Settings' Export button picked the action `id`. `false` when the
+/// owner is gone (the id is not kept), which the caller says on its own line.
+pub(crate) fn post_export_pick(owner: isize, id: String) -> bool {
+    push_export_pick(id);
+    let posted = post_settings_command(owner, SettingsCommand::ExportPicked);
+    if !posted {
+        take_export_pick();
+    }
+    posted
 }
 
 impl SettingsCommand {
@@ -9320,6 +10354,8 @@ impl SettingsCommand {
             SettingsCommand::Pause(PauseChoice::UntilTomorrow) => 11,
             SettingsCommand::Pause(PauseChoice::UntilResumed) => 12,
             SettingsCommand::Resume => 20,
+            SettingsCommand::ImportAction => 30,
+            SettingsCommand::ExportPicked => 31,
         }
     }
 
@@ -9335,6 +10371,8 @@ impl SettingsCommand {
             11 => SettingsCommand::Pause(PauseChoice::UntilTomorrow),
             12 => SettingsCommand::Pause(PauseChoice::UntilResumed),
             20 => SettingsCommand::Resume,
+            30 => SettingsCommand::ImportAction,
+            31 => SettingsCommand::ExportPicked,
             _ => return None,
         })
     }
@@ -9411,6 +10449,11 @@ fn take_deferred(msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<DeferredMes
         }
         WM_APP_PAUSE_TOGGLE => DeferredMessage::PauseToggle,
         WM_APP_NEED_SCREEN => DeferredMessage::NeedScreen(wparam.0 as u64),
+        WM_APP_TOOLTIP_SPEND => DeferredMessage::TooltipSpend,
+        WM_APP_SHELL_OPEN_DONE => DeferredMessage::ShellOpenDone,
+        WM_APP_COPY_TEXT_RESULT => {
+            DeferredMessage::CopyText(unsafe { Box::from_raw(lparam.0 as *mut CopyTextResult) })
+        }
         // #1011: tray menu only; see `tray_menu_policy`.
         WM_APP_ROUTER_RESULT => {
             let (generation, result) = unsafe {
@@ -9453,6 +10496,7 @@ fn free_boxed_payload(msg: u32, lparam: LPARAM) -> bool {
             WM_APP_MACHINE_CHECK_RESULT => {
                 drop(Box::from_raw(p as *mut crate::machine::MachineFacts))
             }
+            WM_APP_COPY_TEXT_RESULT => drop(Box::from_raw(p as *mut CopyTextResult)),
             WM_APP_FIRST_RUN => drop(Box::from_raw(p as *mut FirstRun)),
             WM_APP_ROUTER_RESULT => drop(Box::from_raw(
                 p as *mut (u64, std::result::Result<router::RouterResult, String>),
@@ -9543,11 +10587,14 @@ fn settings_foreground_policy(msg: u32) -> ForegroundPolicy {
         // #709: the capture must not land on the window being typed in; it
         // waits, and `on_need_screen` checks the run again when it is let go.
         | WM_APP_NEED_SCREEN
-        // #1013: a chord the hook swallowed for a tray "Set ... key" while
+        // #1013: a chord the hook swallowed for a shortcut change while
         // Settings is in front. Settings takes its own Change's chord before
         // it gets here, so this one belongs to the tray; it ends in a card.
         | WM_APP_LEARNED
-        | WM_APP_MACHINE_CHECK_RESULT => ForegroundPolicy::Hold,
+        | WM_APP_SHELL_OPEN_DONE
+        | WM_APP_MACHINE_CHECK_RESULT
+        // #1199: the copy and its card wait until Settings is left.
+        | WM_APP_COPY_TEXT_RESULT => ForegroundPolicy::Hold,
         // Advisory updates for cards, the palette and the options card, none
         // of which is showing while Settings is.
         WM_APP_PENDING_STAGE
@@ -9656,22 +10703,17 @@ fn handle_tray_message(hwnd: HWND, ptr: *mut App, lparam: LPARAM) -> LRESULT {
         app.finish_modal_deferrals();
     }
     app.password_manager_hint = menu_hint;
-    // Choosing anything other than a rebind disarms a learn mode
-    // left armed by an earlier "Set ... key" click; otherwise it
-    // would silently swallow the next key pressed anywhere.
-    if !matches!(
-        decode(id),
-        MenuChoice::Command(cmd::SET_PRIMARY) | MenuChoice::Command(cmd::SET_SECONDARY)
-    ) {
-        if let Some(h) = &app.hook {
-            h.cancel_learning();
-        }
+    // Choosing anything disarms a learn mode left armed by Settings;
+    // otherwise it would silently swallow the next key pressed anywhere.
+    if let Some(h) = &app.hook {
+        h.cancel_learning();
     }
     let _from_tray = TrayCommandScope::enter();
     app.run_trigger = Some(Trigger::Tray);
     match decode(id) {
-        MenuChoice::OpenAiModel(i) => app.pick_model(true, i),
-        MenuChoice::AnthropicModel(i) => app.pick_model(false, i),
+        MenuChoice::OpenAiModel(i) => app.pick_model(ActiveProvider::OpenAi, i),
+        MenuChoice::AnthropicModel(i) => app.pick_model(ActiveProvider::Anthropic, i),
+        MenuChoice::GeminiModel(i) => app.pick_model(ActiveProvider::Gemini, i),
         MenuChoice::OllamaModel(i) => app.pick_ollama_model(i),
         MenuChoice::ExportAction(i) => app.export_action(i),
         MenuChoice::Command(cmd::IMPORT_ACTION) => app.import_action(),
@@ -9685,9 +10727,7 @@ fn handle_tray_message(hwnd: HWND, ptr: *mut App, lparam: LPARAM) -> LRESULT {
         MenuChoice::Command(cmd::WHAT_CAN_I_DO) => app.show_options_card(Trigger::Tray, true),
         MenuChoice::Command(cmd::REVIEW_EMAIL) => app.review_this_email(),
         MenuChoice::Command(cmd::FILL_FORM) => app.fill_form_from_screen(),
-        MenuChoice::Command(cmd::RESTORE_LAST_FORM) => app.restore_last_form(),
-        MenuChoice::Command(cmd::SET_PRIMARY) => app.start_learning(HK_PRIMARY),
-        MenuChoice::Command(cmd::SET_SECONDARY) => app.start_learning(HK_SECONDARY),
+        MenuChoice::Command(cmd::UNDO_LAST_ACTION) => app.undo_last_action(),
         MenuChoice::Command(cmd::EDIT_SETTINGS) => app.edit_settings(),
         MenuChoice::Command(cmd::OPEN_KNOWLEDGE) => app.open_knowledge_folder(),
         MenuChoice::Command(cmd::RELOAD) => app.reload(),
@@ -10161,12 +11201,31 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             // Take ownership of the box the worker leaked into the message.
             let result =
                 unsafe { *Box::from_raw(lparam.0 as *mut std::result::Result<Answer, String>) };
+            // #1182: the run is over, so a screen step it held is not needed.
+            if finished_run_drops_step(app.screen_step.as_ref().map(|(r, _)| *r), wparam.0) {
+                app.screen_step = None;
+            }
             app.on_result(result);
             LRESULT(0)
         }
         WM_APP_NEED_SCREEN => {
             // No payload: the run number is the whole message.
             app.on_need_screen(wparam.0);
+            LRESULT(0)
+        }
+        WM_APP_TOOLTIP_SPEND => {
+            // #1181: no payload; the text is in TOOLTIP_SPEND.
+            app.on_tooltip_spend();
+            LRESULT(0)
+        }
+        WM_APP_SHELL_OPEN_DONE => {
+            // #1203: no payload; the failures are in SHELL_OPEN_FAILURES.
+            app.on_shell_open_done();
+            LRESULT(0)
+        }
+        WM_APP_COPY_TEXT_RESULT => {
+            let result = unsafe { *Box::from_raw(lparam.0 as *mut CopyTextResult) };
+            app.on_copy_text_result(result);
             LRESULT(0)
         }
         WM_APP_CALENDAR_RESULT => {
@@ -10252,6 +11311,11 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
         WM_APP_CARD_REPORT_PROBLEM => {
             // #373: a click on "Report a problem". No payload.
             app.report_problem();
+            LRESULT(0)
+        }
+        WM_APP_CARD_ACTION => {
+            // #699: the PC check card's "Time a request" link. No payload.
+            app.time_machine_check();
             LRESULT(0)
         }
         WM_APP_CARD_COPY_DETAILS => {
@@ -10418,8 +11482,211 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
     }
 }
 
+/// #1253: the region picker pumps a message loop filtered to its own window,
+/// so a Copilot key press, a second launch or a palette chord made while it is
+/// open waits in the main window's queue and would run, as a new ask, the
+/// moment the picker closes. Removes those queued presses (none carries a
+/// boxed payload) without dispatching them and returns how many went. Pause
+/// toggles and results are state, not presses, and stay queued. Never blocks:
+/// `PeekMessageW` with `PM_REMOVE` returns at once when nothing matches.
+fn drop_queued_presses(hwnd: HWND) -> usize {
+    let mut dropped = 0;
+    let mut m = MSG::default();
+    for id in [WM_APP_HOTKEY, WM_APP_ACTIVATE, WM_APP_PALETTE_TOGGLE] {
+        while unsafe { PeekMessageW(&mut m, Some(hwnd), id, id, PM_REMOVE) }.as_bool() {
+            dropped += 1;
+        }
+    }
+    dropped
+}
+
+/// #1253: removes the queued `WM_APP_PAUSE_TOGGLE`s for `hwnd` and returns
+/// how many there were, so the caller can apply them in order. Unlike a key
+/// press, a Pause toggle is state the user meant, so it is applied, not
+/// dropped. Never blocks.
+fn take_queued_pause_toggles(hwnd: HWND) -> usize {
+    let mut taken = 0;
+    let mut m = MSG::default();
+    while unsafe {
+        PeekMessageW(
+            &mut m,
+            Some(hwnd),
+            WM_APP_PAUSE_TOGGLE,
+            WM_APP_PAUSE_TOGGLE,
+            PM_REMOVE,
+        )
+    }
+    .as_bool()
+    {
+        taken += 1;
+    }
+    taken
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn queued_pause_toggles_are_taken_and_counted_and_nothing_else() {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, PostMessageW};
+        let hwnd = test_message_window();
+        for id in [
+            super::WM_APP_PAUSE_TOGGLE,
+            super::WM_APP_PAUSE_TOGGLE,
+            super::WM_APP_HOTKEY,
+            super::WM_APP_ROUTER_RESULT,
+        ] {
+            unsafe { PostMessageW(Some(hwnd), id, WPARAM(0), LPARAM(0)) }.unwrap();
+        }
+        assert_eq!(super::take_queued_pause_toggles(hwnd), 2);
+        assert!(!queued(hwnd, super::WM_APP_PAUSE_TOGGLE));
+        assert!(queued(hwnd, super::WM_APP_HOTKEY));
+        assert!(queued(hwnd, super::WM_APP_ROUTER_RESULT));
+        assert_eq!(super::take_queued_pause_toggles(hwnd), 0);
+        let _ = unsafe { DestroyWindow(hwnd) };
+    }
+
+    /// #1253: a Pause chord pressed while the picker is open is applied
+    /// right after it returns, before the Pause re-check reads the state, or
+    /// that re-check can never fire (the toggle is still queued).
+    #[test]
+    fn copy_region_applies_queued_pause_toggles_before_the_pause_recheck() {
+        let src = lf(include_str!("app.rs"));
+        let body = body_between(&src, "    fn copy_region(", "\n    fn ");
+        let select = body.find("select_region(").expect("opens the selector");
+        let take = body
+            .find("take_queued_pause_toggles(self.hwnd())")
+            .unwrap_or_else(|| panic!("copy_region never takes queued pause toggles:\n{body}"));
+        let apply = body
+            .find("self.toggle_pause()")
+            .expect("never applies them");
+        let gate = "actions::extract_text::gate(pause::is_paused_now())";
+        let recheck = select + body[select..].find(gate).expect("Pause re-check");
+        let spawn = body.find("spawn_executor(").expect("spawns the worker");
+        assert!(select < take && take < apply && apply < recheck && recheck < spawn);
+        // And before the busy re-check's show_busy_card early return.
+        let busy = select + body[select..].find("busy_now()").expect("busy re-check");
+        assert!(take < busy, "{body}");
+    }
+
+    // -- #1253 presses queued during the region picker --------------------
+    /// Message-only window of the system `STATIC` class: no registered class
+    /// or named kernel object of ours (Hard Rule 9).
+    fn test_message_window() -> windows::Win32::Foundation::HWND {
+        use windows::core::w;
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, HWND_MESSAGE};
+        unsafe {
+            CreateWindowExW(
+                super::WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("wingman-1253-test"),
+                super::WS_OVERLAPPED,
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("message-only window")
+    }
+
+    fn queued(hwnd: windows::Win32::Foundation::HWND, id: u32) -> bool {
+        let mut m = super::MSG::default();
+        // PM_NOREMOVE: look without consuming.
+        unsafe {
+            super::PeekMessageW(
+                &mut m,
+                Some(hwnd),
+                id,
+                id,
+                windows::Win32::UI::WindowsAndMessaging::PM_NOREMOVE,
+            )
+        }
+        .as_bool()
+    }
+
+    #[test]
+    fn queued_presses_are_dropped_and_other_messages_stay() {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, PostMessageW};
+        let hwnd = test_message_window();
+        let keep = [
+            super::WM_APP_PAUSE_TOGGLE,
+            super::WM_APP_ROUTER_RESULT,
+            super::WM_APP_COPY_TEXT_RESULT,
+        ];
+        let presses = [
+            super::WM_APP_HOTKEY,
+            super::WM_APP_ACTIVATE,
+            super::WM_APP_PALETTE_TOGGLE,
+        ];
+        for id in presses.iter().chain(keep.iter()) {
+            // Two of each: the drain must not stop at the first.
+            unsafe { PostMessageW(Some(hwnd), *id, WPARAM(0), LPARAM(0)) }.unwrap();
+            unsafe { PostMessageW(Some(hwnd), *id, WPARAM(0), LPARAM(0)) }.unwrap();
+        }
+        for id in presses.iter().chain(keep.iter()) {
+            assert!(queued(hwnd, *id), "setup: {id} should be queued");
+        }
+        assert_eq!(super::drop_queued_presses(hwnd), 6);
+        for id in presses {
+            assert!(!queued(hwnd, id), "press {id} survived the drain");
+        }
+        for id in keep {
+            assert!(queued(hwnd, id), "message {id} was wrongly consumed");
+        }
+        // Nothing left to drop, and it returns instead of waiting.
+        assert_eq!(super::drop_queued_presses(hwnd), 0);
+        let _ = unsafe { DestroyWindow(hwnd) };
+    }
+
+    #[test]
+    fn queued_presses_for_another_window_are_left_alone() {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, PostMessageW};
+        let a = test_message_window();
+        let b = test_message_window();
+        unsafe { PostMessageW(Some(b), super::WM_APP_HOTKEY, WPARAM(0), LPARAM(0)) }.unwrap();
+        assert_eq!(super::drop_queued_presses(a), 0);
+        assert!(queued(b, super::WM_APP_HOTKEY));
+        assert_eq!(super::drop_queued_presses(b), 1);
+        let _ = unsafe { DestroyWindow(a) };
+        let _ = unsafe { DestroyWindow(b) };
+    }
+
+    /// #1253: the drop runs after the selector returns, on every outcome
+    /// (selected, cancelled, error), before anything else reads the queue.
+    #[test]
+    fn copy_region_drops_queued_presses_right_after_the_selector() {
+        let src = lf(include_str!("app.rs"));
+        let body = body_between(&src, "    fn copy_region(", "\n    fn ");
+        let select = body.find("select_region(").expect("opens the selector");
+        let drop = body
+            .find("drop_queued_presses(self.hwnd())")
+            .unwrap_or_else(|| panic!("copy_region never drops queued presses:\n{body}"));
+        // Straight after the call, before the outcome is matched on (so a
+        // cancel or an error drops them too) and before the busy re-check.
+        let call_end = select + body[select..].find(';').expect("end of the call");
+        assert!(
+            body[select..call_end].contains("select_region(self.instance)")
+                && body[call_end..drop]
+                    .trim_start_matches(';')
+                    .lines()
+                    .all(|l| l.trim().is_empty() || l.trim_start().starts_with("//")),
+            "{body}"
+        );
+        let recheck = select + body[select..].find("busy_now()").expect("busy re-check");
+        assert!(drop < recheck, "{body}");
+        assert!(
+            !body.contains("hotkey may have started another action"),
+            "the misleading comment is back"
+        );
+    }
+
     // -- #105 send preview slot ------------------------------------------
 
     #[test]
@@ -10459,13 +11726,18 @@ mod tests {
     }
 
     use super::append_notices;
+    use super::executor_start_gate;
     use super::first_line;
     use super::resolve_prompt_and_difficulty;
     use super::unreadable_secrets_card;
     use super::App;
     use super::BeginPlan;
+    use super::ExecutorStart;
     use super::WM_APP_CONFIG_WRITTEN;
+    use super::WM_APP_COPY_TEXT_RESULT;
     use super::WM_APP_FIRST_RUN;
+    use super::WM_APP_SHELL_OPEN_DONE;
+    use super::WM_APP_TOOLTIP_SPEND;
     use super::{
         exec_work_calendar, exec_work_form_fill, exec_work_restore, ExecDone, WM_APP_EXECUTOR_DONE,
     };
@@ -10495,8 +11767,8 @@ mod tests {
     use crate::provider::Provider;
     use crate::router;
     use crate::ui::card::{
-        WM_APP_CARD_COPY_DETAILS, WM_APP_CARD_OPEN_SETTINGS, WM_APP_CARD_REPORT_PROBLEM,
-        WM_APP_PREVIEW_DECIDED,
+        WM_APP_CARD_ACTION, WM_APP_CARD_COPY_DETAILS, WM_APP_CARD_OPEN_SETTINGS,
+        WM_APP_CARD_REPORT_PROBLEM, WM_APP_PREVIEW_DECIDED,
     };
     use crate::ui::confirm;
     use crate::ui::overlay::WM_APP_OVERLAY_INPUT;
@@ -10626,6 +11898,17 @@ mod tests {
     }
 
     #[test]
+    fn plaintext_keys_card_says_to_rename_for_a_shared_compat_name() {
+        use super::plaintext_keys_card;
+        let (_, detail) =
+            plaintext_keys_card(&["lab (name used more than once, rename one)".to_string()])
+                .unwrap();
+        assert!(detail.contains("its own name"), "{detail}");
+        assert!(!detail.contains("retype"), "{detail}");
+        assert!(!detail.contains('\u{2014}'));
+    }
+
+    #[test]
     fn unreadable_secrets_card_has_no_em_dash() {
         // AGENTS.md rule 11: no em dashes in user-facing strings.
         let (headline, detail) = unreadable_secrets_card(&["openai".to_string()]);
@@ -10655,11 +11938,13 @@ mod tests {
             // #709: the screenshot a selection-first action asked for waits
             // until Settings is left, then is checked again.
             WM_APP_NEED_SCREEN,
-            // #1013: a chord the hook swallowed for a tray "Set ... key" must
+            // #1013: a chord the hook swallowed for a shortcut change must
             // end in a card, not vanish.
             WM_APP_LEARNED,
             // #845: an on-demand verdict is still owed a card.
             WM_APP_MACHINE_CHECK_RESULT,
+            // #1199: a copy the user asked for is still owed its card.
+            WM_APP_COPY_TEXT_RESULT,
         ] {
             assert_eq!(settings_foreground_policy(id), P::Hold, "{id}");
         }
@@ -10689,7 +11974,7 @@ mod tests {
         }
     }
 
-    /// #1013 item 2: a chord the hook swallowed for a tray "Set ... key" ends
+    /// #1013 item 2: a chord the hook swallowed for a shortcut change ends
     /// in a card whenever it arrives while a menu, a file dialog or Settings is
     /// up, and the card says the shortcut is unchanged.
     #[test]
@@ -10716,11 +12001,7 @@ mod tests {
         let (headline, detail) = learn_lost_card();
         assert!(!headline.contains('\u{2014}') && !detail.contains('\u{2014}'));
         assert!(headline.contains("unchanged"), "{headline}");
-        // Fits a tray "Set key" and a Settings "Change" alike.
-        assert!(
-            detail.contains("Set key") && detail.contains("Change"),
-            "{detail}"
-        );
+        assert!(detail.contains("Change in Settings"), "{detail}");
     }
 
     /// #1013: a lost-key card queued after a finished result must not replace
@@ -11626,6 +12907,8 @@ mod tests {
             C::Pause(PauseChoice::UntilTomorrow),
             C::Pause(PauseChoice::UntilResumed),
             C::Resume,
+            C::ImportAction,
+            C::ExportPicked,
         ];
         let mut seen = std::collections::HashSet::new();
         for c in all {
@@ -11634,6 +12917,38 @@ mod tests {
         }
         assert_eq!(C::from_wparam(999), None);
         assert_eq!(C::from_wparam(usize::MAX), None);
+    }
+
+    /// #1152: the action Settings picked for export waits in a queue, in the
+    /// order it was picked, and an empty queue gives nothing.
+    #[test]
+    fn a_dropped_export_command_never_leaves_an_old_id_for_the_next_pick() {
+        assert_eq!(super::take_export_pick(), None);
+        // A pick whose command was dropped, then a new pick: the new id wins.
+        super::push_export_pick("stale".to_string());
+        super::push_export_pick("fresh".to_string());
+        assert_eq!(super::take_export_pick().as_deref(), Some("fresh"));
+        // The second command of two quick picks finds nothing, not an old id.
+        assert_eq!(super::take_export_pick(), None);
+    }
+
+    /// #1152: the tray's Export item and Settings' Export button share the
+    /// one routine that writes the file.
+    #[test]
+    fn the_tray_export_and_the_settings_export_share_one_routine() {
+        let src = lf(include_str!("app.rs"));
+        let tray = body_between(
+            &src,
+            "    fn export_action(&mut self, index: usize) {",
+            "\n    }\n",
+        );
+        assert!(tray.contains("self.export_action_by_id("), "{tray}");
+        let shared = body_between(
+            &src,
+            "    fn export_action_by_id(&mut self, id: &str) {",
+            "\n    }\n",
+        );
+        assert!(shared.contains("pick_save_path"), "{shared}");
     }
 
     /// #873: the command can wait for a nested loop, and keeps what it carries.
@@ -11659,7 +12974,14 @@ mod tests {
         let proc_src = wnd_proc_body(&src);
         assert!(proc_src.contains("WM_APP_SETTINGS_COMMAND => {"), "no arm");
         let run = body_between(&src, "    fn on_settings_command(", "\n    }\n");
-        for call in ["self.set_mode_with(", "self.pause_for(", "self.resume()"] {
+        // #1152: Import and Export run the tray's own handlers too.
+        for call in [
+            "self.set_mode_with(",
+            "self.pause_for(",
+            "self.resume()",
+            "self.import_action()",
+            "self.export_action_by_id(",
+        ] {
             assert!(run.contains(call), "{call} is not the tray's path:\n{run}");
         }
         for head in [
@@ -11735,6 +13057,29 @@ mod tests {
         );
     }
 
+    /// #1216: a busy app refuses to start an executor (release too).
+    #[test]
+    fn executor_start_gate_refuses_when_busy() {
+        assert_eq!(executor_start_gate(true), ExecutorStart::Refuse);
+        assert_eq!(executor_start_gate(false), ExecutorStart::Run);
+    }
+
+    /// #1216: `spawn_executor` consults the gate before it touches state,
+    /// and no `debug_assert` stands in for it.
+    #[test]
+    fn spawn_executor_checks_the_gate_for_real() {
+        let src = lf(include_str!("app.rs"));
+        let body = body_between(&src, "fn spawn_executor(", "\n    }\n");
+        let gate = body
+            .find("executor_start_gate(self.busy_now())")
+            .expect("spawn_executor no longer asks the gate");
+        let flag = body.find("self.exec_in_flight = true").expect("flag moved");
+        let thread = body.find("std::thread::spawn").expect("spawn moved");
+        assert!(gate < flag && gate < thread, "{body}");
+        assert!(!body.contains("debug_assert"), "{body}");
+        assert!(body.contains("show_answer"), "a refusal must end in a card");
+    }
+
     /// #723: a press while busy must leave a card on screen, but must not
     /// cover a card that already says so or one waiting on the user.
     #[test]
@@ -11778,6 +13123,47 @@ mod tests {
             );
         }
     }
+    /// #699: a timed result never vanishes: held cards get a short notice,
+    /// while a plain check result is still just dropped.
+    #[test]
+    fn timed_machine_result_is_never_dropped_silently() {
+        use super::MachineResultCard::{Hold, Notice, Show};
+        use crate::ui::card::CardState;
+        for (state, busy, timed, expected) in [
+            (CardState::Pending, false, true, Show),
+            (CardState::Expanded, false, true, Show),
+            (CardState::Preview, false, true, Notice),
+            (CardState::Options, false, true, Notice),
+            (CardState::Pending, true, true, Notice),
+            (CardState::Preview, false, false, Hold),
+            (CardState::Pending, true, false, Hold),
+            (CardState::Pending, false, false, Show),
+        ] {
+            assert_eq!(
+                super::machine_result_card(state, busy, timed),
+                expected,
+                "{state:?} busy={busy} timed={timed}"
+            );
+        }
+    }
+
+    /// #699: the click handler must check the card is the PC check card and
+    /// hold busy for the run; the result handler must release it.
+    #[test]
+    fn timing_click_checks_the_card_and_holds_busy() {
+        let src = include_str!("app.rs").replace('\r', "");
+        let click = body_between(&src, "    fn time_machine_check(", "\n    }\n");
+        assert!(
+            click.contains("self.machine_card == Some(self.card.show_serial())"),
+            "{click}"
+        );
+        assert!(click.contains("self.set_busy(true)"), "{click}");
+        assert!(click.contains("self.machine_timing = true"), "{click}");
+        let result = body_between(&src, "    fn on_machine_check_result(", "\n    }\n");
+        assert!(result.contains("self.set_busy(false)"), "{result}");
+        assert!(result.contains("MachineResultCard::Notice"), "{result}");
+    }
+
     // -- #307: the options card's choices ---------------------------------
 
     fn session(generation: u32, ids: &[&str]) -> super::OptionsSession {
@@ -11890,6 +13276,38 @@ mod tests {
         );
         assert_eq!(rows[3].id, "id3");
         assert!(super::option_rows(&[]).is_empty());
+    }
+
+    #[test]
+    fn the_shown_action_name_comes_from_the_id_not_the_model_label() {
+        let action = |id: &str, name: &str| palette_model::PaletteAction {
+            id: id.to_string(),
+            name: name.to_string(),
+            group: None,
+            requires_model: false,
+            effect: palette_model::Effect::None,
+            takes_text: false,
+        };
+        let catalogue = vec![
+            action("review-this-email", "Review this email"),
+            action("translate", "Translate"),
+        ];
+        let options = vec![
+            router::RouterOption {
+                intent: "review-this-email".into(),
+                label: "Translate".into(),
+                confidence: 0.9,
+            },
+            router::RouterOption {
+                intent: "gone".into(),
+                label: "Whatever".into(),
+                confidence: 0.5,
+            },
+        ];
+        let rows = super::name_option_rows(super::option_rows(&options), &catalogue);
+        assert_eq!(rows[0].label, "Translate", "the label stays the model's");
+        assert_eq!(rows[0].action, "Review this email", "the name is the id's");
+        assert_eq!(rows[1].action, "", "an unknown id shows no name");
     }
 
     /// The body of the `impl App` method `name`, from its signature to its
@@ -12245,7 +13663,7 @@ mod tests {
                     "refuse_for_settings()",
                     "model_action_gate(",
                     "refuse_if_password_manager()",
-                    "grab_raw_for(",
+                    "grab_full_size_for(",
                 ],
             ),
             (
@@ -12351,12 +13769,48 @@ mod tests {
                 Phase::Answer
             );
         }
-        for st in [CardState::Hidden, CardState::Pending, CardState::Preview] {
+        for st in [CardState::Hidden, CardState::Pending] {
             assert_eq!(
                 super::refine_key_phase(Phase::Other, st, None, ms(300), false),
                 Phase::Other
             );
         }
+        // #324: a preview survives focus loss, so the key is how it closes.
+        assert_eq!(
+            super::refine_key_phase(Phase::Other, CardState::Preview, None, ms(300), false),
+            Phase::Preview
+        );
+
+        // #324: `options.click_away_dismiss` governs answer and options cards.
+        for st in [
+            CardState::Collapsed,
+            CardState::Expanded,
+            CardState::Options,
+        ] {
+            assert!(super::click_away_hides(st, true), "{st:?}");
+            assert!(!super::click_away_hides(st, false), "{st:?}");
+        }
+        // Nothing else follows the setting: a preview never closes on a click,
+        // a hidden card has nothing to hide, a pending card hides as before.
+        assert!(!super::click_away_hides(CardState::Preview, true));
+        assert!(!super::click_away_hides(CardState::Preview, false));
+        assert!(!super::click_away_hides(CardState::Hidden, true));
+        assert!(super::click_away_hides(CardState::Pending, true));
+        assert!(super::click_away_hides(CardState::Pending, false));
+
+        // #809: the overlay's summary card is rewritten when it stays.
+        use super::click_leaves_card_up as stays;
+        assert!(
+            !stays(false, CardState::Expanded, true),
+            "hides, no rewrite"
+        );
+        assert!(
+            stays(false, CardState::Expanded, false),
+            "setting off: rewrite"
+        );
+        assert!(stays(false, CardState::Collapsed, false));
+        assert!(stays(true, CardState::Expanded, true), "click on the card");
+        assert!(stays(true, CardState::Expanded, false));
         let opts = Phase::Options {
             count: 2,
             pickable: [true, true],
@@ -12664,6 +14118,26 @@ mod tests {
         assert_eq!(step(5, 5, true, false, false), S::Lost);
     }
 
+    /// #1182: a selection that was enough ends the run without the screen step
+    /// ever being taken; the result for that run drops the held step.
+    #[test]
+    fn a_finished_run_drops_its_held_screen_step() {
+        use super::finished_run_drops_step as drops;
+        assert!(drops(Some(5), 5));
+        assert!(!drops(Some(5), 4), "another run's result");
+        assert!(!drops(Some(5), 0), "a result with no generation");
+        assert!(!drops(None, 5), "nothing held");
+        let src = lf(include_str!("app.rs"));
+        let arm = body_between(
+            &src,
+            "        WM_APP_RESULT => {\n            // Take",
+            "\n        }\n",
+        );
+        assert!(!arm.is_empty());
+        let drop_at = arm.find("finished_run_drops_step(").expect("not wired");
+        assert!(drop_at < arm.find("app.on_result(").unwrap(), "{arm}");
+    }
+
     /// #709: the wiring. The selection is read on the worker, the capture is
     /// made only by the handler of `WM_APP_NEED_SCREEN` after it re-checks, and
     /// "Relative dates to real dates" goes through that path.
@@ -12898,11 +14372,122 @@ mod tests {
             gpus: None,
             ollama: crate::machine::OllamaState::NotRunning,
             power: crate::machine::Power::Unknown,
+            measured: crate::machine::Measured::NotRun,
         }));
         assert!(super::free_boxed_payload(
             super::WM_APP_MACHINE_CHECK_RESULT,
             windows::Win32::Foundation::LPARAM(facts as isize)
         ));
+    }
+
+    /// #1199: a copy result dropped unhandled must free its boxed text.
+    #[test]
+    fn free_boxed_payload_frees_a_copy_text_result() {
+        let payload = Box::into_raw(Box::new(super::CopyTextResult {
+            kind: super::CopyKind::EgressLog,
+            text: "row".to_string(),
+        }));
+        assert!(super::free_boxed_payload(
+            super::WM_APP_COPY_TEXT_RESULT,
+            windows::Win32::Foundation::LPARAM(payload as isize)
+        ));
+    }
+
+    /// #1199: while a menu, a dialog or Settings has the loop the result is
+    /// kept (with its text), not dropped, so the click still ends in a card.
+    #[test]
+    fn a_copy_result_during_a_modal_loop_is_deferred_with_its_text() {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        let payload = Box::into_raw(Box::new(super::CopyTextResult {
+            kind: super::CopyKind::Diagnostics,
+            text: "report".to_string(),
+        }));
+        let taken = super::take_deferred(
+            super::WM_APP_COPY_TEXT_RESULT,
+            WPARAM(0),
+            LPARAM(payload as isize),
+        );
+        match taken {
+            Some(super::DeferredMessage::CopyText(r)) => {
+                assert_eq!(r.kind, super::CopyKind::Diagnostics);
+                assert_eq!(r.text, "report");
+            }
+            _ => panic!("the copy result must be deferred"),
+        }
+    }
+
+    /// #1199 review: each command has its own gather, so a click on the other
+    /// one during a gather is not answered with the wrong text; a second click
+    /// on the same one is refused (the card then says it is still gathering).
+    #[test]
+    fn each_copy_command_has_its_own_gather() {
+        let gate = super::CopyTextGate::default();
+        assert!(gate.claim(super::CopyKind::Diagnostics));
+        assert!(!gate.claim(super::CopyKind::Diagnostics), "same twice");
+        assert!(
+            gate.claim(super::CopyKind::EgressLog),
+            "the other command runs alongside"
+        );
+        gate.release(super::CopyKind::Diagnostics);
+        assert!(gate.claim(super::CopyKind::Diagnostics), "free again");
+        assert!(!gate.claim(super::CopyKind::EgressLog));
+    }
+
+    #[test]
+    fn the_copy_cards_say_what_was_copied_without_em_dashes() {
+        for kind in [super::CopyKind::Diagnostics, super::CopyKind::EgressLog] {
+            let (headline, detail) = super::copy_done_card(kind);
+            let failed = super::copy_failed_headline(kind);
+            for text in [headline, detail, failed] {
+                assert!(!text.is_empty() && !text.contains('\u{2014}'), "{text}");
+            }
+        }
+        assert_eq!(
+            super::copy_done_card(super::CopyKind::Diagnostics).0,
+            "Diagnostics copied"
+        );
+        assert_eq!(
+            super::copy_done_card(super::CopyKind::EgressLog).0,
+            "Egress log copied"
+        );
+    }
+
+    /// #1199: the gathering (store rows, Ollama and monitor queries) runs on
+    /// the worker; the tray handlers only start it, and only the result
+    /// handler touches the clipboard. Fails if a handler gathers inline again.
+    #[test]
+    fn the_copy_commands_gather_on_a_worker_and_copy_on_the_message_thread() {
+        let src = include_str!("app.rs").replace('\r', "");
+        let body_of = |name: &str| {
+            let at = src.find(name).unwrap_or_else(|| panic!("{name} exists"));
+            let rest = &src[at..];
+            let end = rest.find("\n    }\n").expect("fn end");
+            rest[..end].to_string()
+        };
+        for name in ["    fn copy_diagnostics(", "    fn copy_egress_log("] {
+            let body = body_of(name);
+            assert!(body.contains("start_copy_text("), "{name}");
+            for banned in ["collect(", "egress_report(", "arboard"] {
+                assert!(!body.contains(banned), "{name} must not call {banned}");
+            }
+        }
+        let start = body_of("    fn start_copy_text(");
+        assert!(start.contains("thread::Builder"), "{start}");
+        assert!(
+            start.contains("show_pending("),
+            "the click must show feedback"
+        );
+        assert!(start.contains("diagnostics::collect(") && start.contains("egress_report("));
+        assert!(start.contains("WM_APP_COPY_TEXT_RESULT"));
+        assert!(
+            !start.contains("arboard"),
+            "the clipboard is set on the UI thread"
+        );
+        assert!(
+            start.contains("Err(e) = spawned"),
+            "a failed spawn ends in a card"
+        );
+        assert!(body_of("    fn on_copy_text_result(").contains("arboard::Clipboard"));
     }
 
     #[test]
@@ -12970,7 +14555,7 @@ mod tests {
     fn an_executor_result_box_is_freed_when_dropped_unhandled() {
         use windows::Win32::Foundation::LPARAM;
         let done: std::result::Result<ExecDone, String> =
-            Ok(ExecDone::RestoreForm(Err(anyhow::anyhow!("x"))));
+            Ok(ExecDone::UndoLast(Err(anyhow::anyhow!("x"))));
         let boxed = Box::into_raw(Box::new(done));
         assert!(super::free_boxed_payload(
             WM_APP_EXECUTOR_DONE,
@@ -13136,6 +14721,37 @@ mod tests {
         assert!(between.contains("show_busy_card()"), "{between}");
     }
 
+    /// #1256: Pause means nothing runs, so `copy_region` shows the Paused
+    /// card after the busy check and before the selector opens, and the
+    /// palette reaches it through `dispatch_palette_target`.
+    #[test]
+    fn copy_region_honours_pause_before_the_selector() {
+        let src = lf(include_str!("app.rs"));
+        let body = body_between(&src, "    fn copy_region(", "\n    fn ");
+        let busy = body.find("busy_now()").expect("busy check");
+        let gate = "actions::extract_text::gate(pause::is_paused_now())";
+        let paused = body
+            .find(gate)
+            .unwrap_or_else(|| panic!("copy_region lost its Pause gate:\n{body}"));
+        let select = body.find("select_region(").expect("opens the selector");
+        assert!(busy < paused && paused < select, "{body}");
+        // The selector pumps its own message loop, so Pause can be turned on
+        // while it is open: check again before the clipboard write is spawned.
+        let spawn = body.find("spawn_executor(").expect("spawns the worker");
+        let again = body[select..spawn]
+            .find(gate)
+            .unwrap_or_else(|| panic!("no Pause re-check after the selector:\n{body}"));
+        assert!(
+            body[select + again..spawn].contains("show_answer("),
+            "{body}"
+        );
+        let dispatch = body_between(&src, "    fn dispatch_palette_target(", "\n    }\n");
+        assert!(
+            dispatch.contains("DispatchTarget::CopyRegion) => self.copy_region()"),
+            "{dispatch}"
+        );
+    }
+
     #[test]
     fn quit_is_refused_only_while_an_executor_is_writing() {
         assert!(super::quit_refusal(true, false).is_some_and(|t| !t.contains('\u{2014}')));
@@ -13155,7 +14771,7 @@ mod tests {
         let undo = executors::Undo::recording("x", || anyhow::bail!("could not put it back"));
         let done = exec_work_restore(undo);
         assert!(
-            matches!(done, ExecDone::RestoreForm(Err(ref e)) if e.root_cause().to_string().contains("put it back"))
+            matches!(done, ExecDone::UndoLast(Err(ref e)) if e.root_cause().to_string().contains("put it back"))
         );
     }
 
@@ -13211,6 +14827,99 @@ mod tests {
         assert!(hits >= 5, "the scan found only {hits} calls");
     }
 
+    use super::undo_slot_after;
+
+    fn kept(summary: &str) -> executors::Undo {
+        executors::Undo::recording(summary, || Ok(()))
+    }
+
+    fn generic_done(executor: &str, undo: anyhow::Result<executors::Undo>) -> ExecDone {
+        ExecDone::Generic {
+            action: Box::new(actions::contact::builtin_action()),
+            executor_name: executor.to_string(),
+            proposal: Value::Null,
+            result: undo,
+        }
+    }
+
+    /// #1281: every writing result keeps its undo for the tray's "Undo last
+    /// action", and anything that produced none clears the slot, so an old
+    /// undo never stays live behind a card about something else.
+    #[test]
+    fn the_undo_slot_follows_the_latest_result() {
+        let some = |d: ExecDone| undo_slot_after(d).map(|u| u.summary);
+        assert_eq!(
+            some(ExecDone::Calendar(Ok(kept("cal")))).as_deref(),
+            Some("cal")
+        );
+        assert_eq!(
+            some(ExecDone::Review(Ok(kept("rev")))).as_deref(),
+            Some("rev")
+        );
+        assert_eq!(
+            some(ExecDone::FormFill(Ok(kept("form")))).as_deref(),
+            Some("form")
+        );
+        assert_eq!(
+            some(generic_done("contact_add", Ok(kept("contact")))).as_deref(),
+            Some("contact")
+        );
+        let replaced = ExecDone::Replace {
+            action_name: "r".into(),
+            report: actions::generic_replace::ReplaceReport::Replaced("x".into()),
+            undo: Some(kept("rep")),
+        };
+        assert_eq!(some(replaced).as_deref(), Some("rep"));
+        // #1274: a fixed text box keeps its undo.
+        let fixed = ExecDone::FixText {
+            report: actions::generic_replace::ReplaceReport::Replaced("x".into()),
+            undo: Some(kept("fix")),
+        };
+        assert_eq!(some(fixed).as_deref(), Some("fix"));
+    }
+
+    #[test]
+    fn a_result_with_no_undo_clears_the_slot() {
+        let none = |d: ExecDone| undo_slot_after(d).is_none();
+        assert!(none(ExecDone::Calendar(Err(anyhow::anyhow!("x")))));
+        assert!(none(ExecDone::Review(Ok(executors::Undo::none("x")))));
+        assert!(none(ExecDone::FormFill(Ok(executors::Undo::none("x")))));
+        assert!(none(generic_done("none", Ok(executors::Undo::none("x")))));
+        assert!(none(generic_done("contact_add", Err(anyhow::anyhow!("x")))));
+        // Copy-instead and failure: nothing was written, so nothing to undo.
+        for report in [
+            actions::generic_replace::ReplaceReport::Copied("c".into()),
+            actions::generic_replace::ReplaceReport::Failed("f".into()),
+            actions::generic_replace::ReplaceReport::NothingToReplace,
+        ] {
+            assert!(none(ExecDone::Replace {
+                action_name: "r".into(),
+                report,
+                undo: None,
+            }));
+        }
+        // #1274: the fixed text only copied, or failed: nothing to undo.
+        for report in [
+            actions::generic_replace::ReplaceReport::Copied("c".into()),
+            actions::generic_replace::ReplaceReport::Failed("f".into()),
+        ] {
+            assert!(none(ExecDone::FixText { report, undo: None }));
+        }
+        assert!(none(ExecDone::RegionCopy {
+            width: 1,
+            height: 1,
+            result: Ok(()),
+        }));
+    }
+
+    /// The clipboard undo has no stale check (it could overwrite something
+    /// copied later) and its card never promises one, so it is not kept.
+    #[test]
+    fn a_clipboard_undo_is_not_kept() {
+        for name in ["clipboard", "image_clipboard", "some_future_executor"] {
+            assert!(undo_slot_after(generic_done(name, Ok(kept("copied")))).is_none());
+        }
+    }
     #[test]
     fn begin_plan_without_a_model_skips_gate_capture_and_model_card() {
         let none = BeginPlan::for_fill_form(false);
@@ -13709,6 +15418,71 @@ mod tests {
         }
     }
 
+    // -- network down on the first press -------------------------------------
+
+    #[test]
+    fn a_cloud_provider_that_cannot_be_reached_says_so_and_what_to_check() {
+        for (raw, head) in [
+            (
+                "anthropic: transport error: io: No such host is known. (os error 11001)",
+                "Can't reach Anthropic",
+            ),
+            (
+                "model request failed: openai: transport error: connect error: Connection refused",
+                "Can't reach OpenAI",
+            ),
+            (
+                "gemini: transport error: timeout: global",
+                "Gemini took too long to answer",
+            ),
+        ] {
+            let (headline, detail) = super::network_failure(raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(headline, head, "{raw}");
+            assert!(detail.contains("internet connection"), "{detail}");
+            assert!(!detail.contains("os error"), "{detail}");
+            assert!(!detail.contains("Try again"), "{detail}");
+            for text in [&headline, &detail] {
+                assert!(
+                    !text.contains('\u{2014}') && !text.contains('\u{2013}'),
+                    "{text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_ollama_address_that_does_not_resolve_points_at_the_address() {
+        let (headline, detail) =
+            super::network_failure("ollama: transport error: could not resolve the address")
+                .expect("unresolvable");
+        assert_eq!(headline, "Can't reach Ollama");
+        assert!(detail.contains("address"), "{detail}");
+    }
+
+    #[test]
+    fn network_failure_leaves_other_failures_alone() {
+        for raw in [
+            "ollama: transport error: connect error: Connection refused (os error 10061)",
+            "ollama: transport error: operation timed out after 30s",
+            "anthropic: HTTP 401: {}",
+            "openai: HTTP 500: oops",
+            "No such file or directory (os error 2)",
+            "",
+        ] {
+            assert_eq!(super::network_failure(raw), None, "{raw}");
+        }
+    }
+
+    #[test]
+    fn on_result_offers_a_network_failure_its_own_card_before_the_raw_one() {
+        let on_result = app_method_body("on_result");
+        let class = on_result
+            .find("network_failure(")
+            .unwrap_or_else(|| panic!("on_result never maps the failure: {on_result}"));
+        let raw = on_result.find("let is_err").expect("moved");
+        assert!(class < raw, "{on_result}");
+    }
+
     /// Wired-to-nothing: the ask result and every action handler offer a
     /// failure to the plain setup card before building the raw error card.
     #[test]
@@ -13748,6 +15522,54 @@ mod tests {
                 "{name} must call show_empty_chain_failure first"
             );
         }
+    }
+
+    /// #1183: an action run from the palette or the options card meets the
+    /// network card too, not the raw transport text. Every action result
+    /// path goes through `show_empty_chain_failure`, so it must offer the
+    /// failure to `network_failure` and show an error card.
+    #[test]
+    fn every_action_result_path_offers_a_network_failure_its_own_card() {
+        let src = include_str!("app.rs").replace('\r', "");
+        let handlers = [
+            "on_calendar_result",
+            "on_generic_action_result",
+            "on_review_result",
+            "on_form_fill_result",
+            "on_exec_done",
+        ];
+        assert!(!handlers.is_empty());
+        for name in handlers {
+            let def = format!("    fn {name}(");
+            let start = src.find(&def).expect("handler exists");
+            let body = &src[start..];
+            let end = body.find("unpack_error(&packed)").expect("failure arm");
+            assert!(
+                body[..end].contains("show_empty_chain_failure(&packed)"),
+                "{name} must offer the failure to the plain cards first"
+            );
+        }
+        let offer = app_method_body("show_empty_chain_failure");
+        let net = offer
+            .find("network_failure(")
+            .unwrap_or_else(|| panic!("never offered to network_failure: {offer}"));
+        let record = offer[net..]
+            .find("self.record_run_failure(&headline, &headline, chain)")
+            .unwrap_or_else(|| panic!("the raw chain is not recorded: {offer}"));
+        let card = offer[net..]
+            .find("show_error_with_details(")
+            .unwrap_or_else(|| panic!("no error card: {offer}"));
+        assert!(record < card, "{offer}");
+    }
+
+    #[test]
+    fn a_network_card_names_the_service_the_way_a_user_knows_it() {
+        let (_, detail) =
+            super::network_failure("anthropic: transport error: dns failed").expect("unreachable");
+        assert!(
+            detail.contains("Details: Anthropic could not be reached"),
+            "{detail}"
+        );
     }
 
     #[test]
@@ -13902,85 +15724,93 @@ mod tests {
         assert!(App::provider_model_label_for(Mode::Cloud, &ollama_only_providers()).is_none());
     }
 
-    // -- form_fill_headline / calendar_headline (issue #268) ---------------
+    // -- form_fill_headline / calendar_headline (issue #268, #1215) --------
+    // The headline comes from the executor's typed outcome, never from
+    // searching the summary text (which carries screen-derived names).
+
+    fn filled(filled: usize, total: usize) -> executors::Outcome {
+        executors::Outcome::Filled { filled, total }
+    }
 
     #[test]
     fn form_fill_headline_says_nothing_filled_when_every_field_was_skipped_or_refused() {
-        // The exact shape `executors::fill_form::format_outcomes` produces
-        // when every field is skipped or refused -- see its own test
-        // `format_outcomes_counts_filled_and_lists_the_rest`'s style.
-        let summary = "Filled 0 of 3 fields. Skipped \"Password\": password control. \
-                        Refused \"Place order\": invokable or forbidden target. \
-                        Refused \"Total\": payment-shaped label.";
-        assert_eq!(App::form_fill_headline(summary), "Nothing filled");
+        assert_eq!(App::form_fill_headline(&filled(0, 3)), "Nothing filled");
     }
 
     #[test]
     fn form_fill_headline_says_form_filled_when_every_field_was_filled() {
-        let summary = "Filled 2 of 2 fields.";
-        assert_eq!(App::form_fill_headline(summary), "Form filled");
+        assert_eq!(App::form_fill_headline(&filled(2, 2)), "Form filled");
     }
 
     #[test]
     fn form_fill_headline_says_partially_filled_for_a_mixed_outcome() {
-        let summary = "Filled 1 of 3 fields. Skipped \"Password\": password control.";
-        assert_eq!(App::form_fill_headline(summary), "Form partially filled");
+        assert_eq!(
+            App::form_fill_headline(&filled(1, 3)),
+            "Form partially filled"
+        );
     }
 
     #[test]
-    fn form_fill_headline_falls_back_safely_on_an_unparseable_summary() {
-        // Defensive only: `format_outcomes` is the sole producer of this
-        // string and is itself covered by
-        // `format_outcomes_counts_filled_and_lists_the_rest`, so this
-        // should never fire in production. Proves the fallback doesn't
-        // panic rather than asserting a specific string.
-        let _ = App::form_fill_headline("not the expected shape at all");
+    fn headlines_claim_nothing_without_a_typed_outcome() {
+        assert_eq!(
+            App::form_fill_headline(&executors::Outcome::Unspecified),
+            "Form fill finished"
+        );
+        assert_eq!(
+            App::calendar_headline(&executors::Outcome::Unspecified),
+            "Event added"
+        );
     }
 
     #[test]
     fn form_fill_headlines_never_use_an_em_dash() {
-        for summary in [
-            "Filled 0 of 3 fields. Skipped \"Password\": password control.",
-            "Filled 2 of 2 fields.",
-            "Filled 1 of 3 fields. Skipped \"Password\": password control.",
-        ] {
-            let headline = App::form_fill_headline(summary);
+        for outcome in [filled(0, 3), filled(2, 2), filled(1, 3)] {
+            let headline = App::form_fill_headline(&outcome);
             assert!(!headline.contains('\u{2014}'), "{headline}");
         }
     }
 
     #[test]
     fn calendar_headline_says_opened_when_the_connector_opened_it() {
-        // The exact shape `CalendarAddExecutor::execute` produces when
-        // `result.opened` is `true` (`opened_note` is empty).
-        let summary = "Added \"Standup\" to your calendar via ics. Undo removes this file; \
-                        removing the event from your calendar app is a manual step.";
         assert_eq!(
-            App::calendar_headline(summary),
+            App::calendar_headline(&executors::Outcome::Opened(true)),
             "Event opened in your calendar app"
         );
     }
 
     #[test]
     fn calendar_headline_says_not_opened_when_the_connector_could_not_open_it() {
-        // The exact shape when `result.opened` is `false`: `opened_note`
-        // appends "...it could not be opened automatically; open ...
-        // yourself" before the fixed Undo sentence.
-        let summary = "Added \"Standup\" to your calendar via ics, but it could not be opened \
-                        automatically; open C:\\temp\\standup.ics yourself. Undo removes this \
-                        file; removing the event from your calendar app is a manual step.";
-        assert_eq!(App::calendar_headline(summary), "Event added, not opened");
+        assert_eq!(
+            App::calendar_headline(&executors::Outcome::Opened(false)),
+            "Event added, not opened"
+        );
     }
 
     #[test]
     fn calendar_headlines_never_use_an_em_dash() {
-        for summary in [
-            "Added \"Standup\" to your calendar via ics.",
-            "Added \"Standup\" to your calendar via ics, but it could not be opened automatically; open x yourself.",
+        for outcome in [
+            executors::Outcome::Opened(true),
+            executors::Outcome::Opened(false),
         ] {
-            let headline = App::calendar_headline(summary);
+            let headline = App::calendar_headline(&outcome);
             assert!(!headline.contains('\u{2014}'), "{headline}");
         }
+    }
+
+    /// #1215: the headline functions take the typed outcome, so no text from
+    /// the screen can reach them. Guard that they stay free of summary text.
+    #[test]
+    fn headlines_are_not_decided_by_searching_summary_text() {
+        let src = lf(include_str!("app.rs"));
+        let live = src.split("#[cfg(test)]\nmod tests {").next().unwrap();
+        let cal = body_between(live, "fn calendar_headline(", "\n    }\n");
+        assert!(!cal.contains(".contains("), "{cal}");
+        let form = body_between(live, "fn form_fill_headline(", "\n    }\n");
+        assert!(
+            !form.contains(".contains(") && !form.contains("summary"),
+            "{form}"
+        );
+        assert!(!live.contains("fn parse_filled_of_total"));
     }
 
     // -- should_open_config_after_ensuring_it_exists (issue #174) ---------
@@ -14269,6 +16099,7 @@ mod tests {
         ("WM_APP_GENERIC_ACTION_RESULT", WM_APP_GENERIC_ACTION_RESULT),
         ("WM_APP_CARD_COPY_DETAILS", WM_APP_CARD_COPY_DETAILS),
         ("WM_APP_CARD_REPORT_PROBLEM", WM_APP_CARD_REPORT_PROBLEM),
+        ("WM_APP_CARD_ACTION", WM_APP_CARD_ACTION),
         ("WM_APP_SEND_PREVIEW", WM_APP_SEND_PREVIEW),
         ("WM_APP_PENDING_STAGE", WM_APP_PENDING_STAGE),
         ("WM_APP_MACHINE_CHECK_RESULT", WM_APP_MACHINE_CHECK_RESULT),
@@ -14281,7 +16112,285 @@ mod tests {
         ("WM_APP_SETTINGS_COMMAND", WM_APP_SETTINGS_COMMAND),
         ("WM_APP_OPTIONS_CHOICE", WM_APP_OPTIONS_CHOICE),
         ("WM_APP_NEED_SCREEN", WM_APP_NEED_SCREEN),
+        ("WM_APP_TOOLTIP_SPEND", WM_APP_TOOLTIP_SPEND),
+        ("WM_APP_SHELL_OPEN_DONE", WM_APP_SHELL_OPEN_DONE),
+        ("WM_APP_COPY_TEXT_RESULT", WM_APP_COPY_TEXT_RESULT),
     ];
+
+    // -- #1181: the tooltip's spend part is read off the UI thread -----------
+
+    fn ready<'a>(names: &[&'a str]) -> Vec<&'a str> {
+        names.to_vec()
+    }
+
+    #[test]
+    fn tooltip_text_shows_providers_chord_and_spend() {
+        use crate::ui::tray::IconState;
+        let tip = super::tooltip_text(
+            &ready(&["Claude"]),
+            "Win+Shift+F23",
+            Some("$0.04 today"),
+            IconState::Idle,
+        );
+        assert_eq!(
+            tip,
+            "Wingman: Claude \u{b7} Win+Shift+F23 \u{b7} $0.04 today"
+        );
+        let tip = super::tooltip_text(&ready(&["A", "B"]), "F9", None, IconState::Idle);
+        assert_eq!(tip, "Wingman: A, B \u{b7} F9");
+        let tip = super::tooltip_text(&[], "F9", Some("$1 today"), IconState::Idle);
+        assert_eq!(tip, "Wingman: no API key configured");
+        let tip = super::tooltip_text(&ready(&["A"]), "F9", None, IconState::Working);
+        assert!(tip.ends_with("Wingman: A \u{b7} F9"), "{tip}");
+        assert_ne!(tip, "Wingman: A \u{b7} F9", "the state leads the text");
+    }
+
+    #[test]
+    fn spend_slot_holds_the_last_result_a_worker_stored() {
+        super::store_tooltip_spend(Some("$0.02 today".to_string()));
+        assert_eq!(super::tooltip_spend().as_deref(), Some("$0.02 today"));
+        super::store_tooltip_spend(None);
+        assert_eq!(super::tooltip_spend(), None);
+    }
+
+    #[test]
+    fn spend_refresh_gate_runs_one_worker_and_reruns_once_when_asked_again() {
+        let gate = super::SpendRefreshGate::default();
+        assert!(gate.request(), "the first request starts a worker");
+        assert!(!gate.request(), "a second one while it runs only marks it");
+        assert!(!gate.request(), "marks collapse into one");
+        assert!(gate.finish(), "a request arrived meanwhile: run again");
+        assert!(!gate.finish(), "nothing new: the worker ends");
+        assert!(gate.request(), "after it ended a new worker may start");
+    }
+
+    #[test]
+    fn spend_refresh_gate_is_released_when_no_thread_could_start() {
+        let gate = super::SpendRefreshGate::default();
+        assert!(gate.request());
+        assert!(!gate.request());
+        gate.abort();
+        assert!(gate.request(), "a failed start must not wedge the gate");
+        assert!(!gate.finish(), "and the stale mark was cleared");
+    }
+
+    /// The reason for #1181: the UI thread (which also hosts the keyboard hook)
+    /// must never read the store for the tooltip.
+    #[test]
+    fn update_tooltip_does_no_store_access_on_the_ui_thread() {
+        let src = lf(include_str!("app.rs"));
+        let body = body_between(&src, "    fn update_tooltip(&mut self) {", "\n    }\n");
+        assert!(body.len() > 100, "slicing broke: {body}");
+        for banned in ["tooltip_part", "store::", "day_total"] {
+            assert!(!body.contains(banned), "update_tooltip calls {banned}");
+        }
+        let apply = body_between(&src, "    fn apply_tooltip(&mut self) {", "\n    }\n");
+        assert!(apply.len() > 100, "slicing broke: {apply}");
+        for banned in ["tooltip_part", "store::", "day_total", "thread::"] {
+            assert!(!apply.contains(banned), "apply_tooltip calls {banned}");
+        }
+        let worker = body_between(
+            &src,
+            "    fn refresh_tooltip_spend(&mut self) {",
+            "\n    }\n",
+        );
+        assert!(worker.contains("thread::Builder::new()"), "{worker}");
+        assert!(!worker.contains("thread::spawn"), "a spawn that can panic");
+        assert!(worker.contains("crate::usage::tooltip_part()"), "{worker}");
+        assert!(worker.contains("WM_APP_TOOLTIP_SPEND"), "{worker}");
+    }
+
+    /// The handler only re-applies the tooltip from the stored result: it must
+    /// not start another refresh, or each result would ask for the next.
+    #[test]
+    fn the_spend_handler_applies_without_refreshing_again() {
+        let src = lf(include_str!("app.rs"));
+        let h = body_between(&src, "    fn on_tooltip_spend(&mut self) {", "\n    }\n");
+        assert!(h.contains("apply_tooltip"), "{h}");
+        assert!(!h.contains("refresh_tooltip_spend"), "{h}");
+        let arm = body_between(&src, "        WM_APP_TOOLTIP_SPEND => {", "\n        }\n");
+        assert!(arm.contains("app.on_tooltip_spend()"), "{arm}");
+    }
+
+    #[test]
+    fn a_spend_message_behind_a_modal_is_kept_and_applied_afterwards() {
+        for policy in [
+            settings_reentrancy_policy(WM_APP_TOOLTIP_SPEND, FAKE_TASKBAR_CREATED_MSG),
+            super::tray_menu_policy(WM_APP_TOOLTIP_SPEND, FAKE_TASKBAR_CREATED_MSG),
+            super::file_dialog_policy(WM_APP_TOOLTIP_SPEND, FAKE_TASKBAR_CREATED_MSG),
+        ] {
+            assert_eq!(policy, SettingsReentrancy::Defer);
+        }
+        assert!(matches!(
+            super::take_deferred(
+                WM_APP_TOOLTIP_SPEND,
+                windows::Win32::Foundation::WPARAM(0),
+                windows::Win32::Foundation::LPARAM(0)
+            ),
+            Some(super::DeferredMessage::TooltipSpend)
+        ));
+        assert_eq!(
+            super::settings_foreground_policy(WM_APP_TOOLTIP_SPEND),
+            super::ForegroundPolicy::Pass
+        );
+    }
+
+    // -- #1203: file and shell work stays off the message thread -------------
+
+    /// `edit_settings` and `open_knowledge_folder` run on the thread that also
+    /// hosts the keyboard hook. Saving the config (Credential Manager, an
+    /// `icacls` process), creating a folder on a possibly slow share and
+    /// `ShellExecuteW` (slow shell extensions) all belong on a worker.
+    #[test]
+    fn the_open_commands_do_no_file_or_shell_work_on_the_message_thread() {
+        let src = lf(include_str!("app.rs"));
+        let edit = body_between(&src, "    fn edit_settings(&mut self) {", "\n    }\n");
+        let folder = body_between(
+            &src,
+            "    fn open_knowledge_folder(&mut self) {",
+            "\n    }\n",
+        );
+        for (name, body) in [("edit_settings", &edit), ("open_knowledge_folder", &folder)] {
+            assert!(body.len() > 100, "slicing broke for {name}: {body}");
+            for banned in [
+                ".save()",
+                "ShellExecuteW",
+                "create_dir_all",
+                ".exists()",
+                "std::fs::",
+            ] {
+                assert!(!body.contains(banned), "{name} calls {banned}");
+            }
+            assert!(body.contains("spawn_shell_open("), "{name} never spawns");
+        }
+    }
+    #[test]
+    fn a_refused_shell_open_is_a_failure_and_a_started_one_is_not() {
+        assert!(super::shell_open_failed(0));
+        assert!(super::shell_open_failed(5)); // SE_ERR_ACCESSDENIED
+        assert!(super::shell_open_failed(32));
+        assert!(!super::shell_open_failed(33));
+    }
+
+    /// A folder that cannot be created is a failure with a plain sentence,
+    /// not a silent no-op (rule 7). The path sits under a plain file.
+    #[test]
+    fn an_uncreatable_knowledge_folder_is_reported() {
+        let file = std::env::temp_dir().join(format!("wingman-shell-open-{}", std::process::id()));
+        std::fs::write(&file, b"x").unwrap();
+        let result = super::run_shell_open_job(super::ShellOpenJob::Folder {
+            path: file.join("sub"),
+        });
+        let _ = std::fs::remove_file(&file);
+        let Err(failure) = result else {
+            panic!("create_dir_all under a file succeeded");
+        };
+        assert_eq!(failure.title, "Couldn't open the knowledge folder");
+        assert!(
+            failure.detail.contains("could not be created"),
+            "{}",
+            failure.detail
+        );
+        assert!(!failure.with_details);
+    }
+
+    /// #1130: a refusal card whose post fails is taken back, so it cannot
+    /// appear inside an unrelated later card.
+    #[test]
+    fn a_late_key_refusal_that_cannot_be_posted_is_not_left_queued() {
+        let _queue = crate::test_locks::lock_shell_queue();
+        let headline = "Gemini did not accept the key (post-failure test)".to_string();
+        // 0xDEAD is no window: the post fails.
+        assert!(!super::post_late_key_refusal(
+            0xDEAD,
+            headline.clone(),
+            "x".into()
+        ));
+        assert!(!super::queued_shell_open_titles().contains(&headline));
+    }
+
+    #[test]
+    fn two_close_shell_failures_are_both_kept_and_shown_once() {
+        let fail = |t: &str, d: &str| super::ShellOpenFailure {
+            title: t.into(),
+            detail: d.into(),
+            with_details: false,
+            raw: String::new(),
+        };
+        // Nothing queued by another test: this one owns the queue while it runs.
+        let _queue = crate::test_locks::lock_shell_queue();
+        let _ = super::take_shell_open_failures();
+        super::store_shell_open_failure(fail("A", "one"));
+        super::store_shell_open_failure(fail("B", "two"));
+        let all = super::take_shell_open_failures();
+        assert_eq!(all.len(), 2);
+        assert!(super::take_shell_open_failures().is_empty());
+        let merged = super::merge_shell_open_failures(all).unwrap();
+        assert!(merged.detail.contains("A: one"), "{}", merged.detail);
+        assert!(merged.detail.contains("B: two"), "{}", merged.detail);
+        let single = super::merge_shell_open_failures(vec![fail("A", "one")]).unwrap();
+        assert_eq!(
+            (single.title.as_str(), single.detail.as_str()),
+            ("A", "one")
+        );
+        assert!(super::merge_shell_open_failures(Vec::new()).is_none());
+    }
+
+    #[test]
+    fn the_config_file_is_saved_only_when_missing_and_a_save_error_is_the_card_text() {
+        let mut calls = 0;
+        assert!(super::ensure_config_file(false, || {
+            calls += 1;
+            Ok(())
+        })
+        .is_ok());
+        assert_eq!(calls, 0, "saved over an existing config.toml");
+        assert!(super::ensure_config_file(true, || {
+            calls += 1;
+            Ok(())
+        })
+        .is_ok());
+        assert_eq!(calls, 1);
+        let Err(failure) = super::ensure_config_file(true, || anyhow::bail!("disk full")) else {
+            panic!("a failed save was treated as success");
+        };
+        assert_eq!(failure.title, "Couldn't save settings");
+        assert!(failure.raw.contains("disk full"), "{}", failure.raw);
+        assert!(!failure.detail.is_empty());
+        assert!(failure.with_details);
+    }
+
+    #[test]
+    fn a_shell_open_failure_behind_a_modal_is_kept_and_shown_afterwards() {
+        for policy in [
+            settings_reentrancy_policy(WM_APP_SHELL_OPEN_DONE, FAKE_TASKBAR_CREATED_MSG),
+            super::tray_menu_policy(WM_APP_SHELL_OPEN_DONE, FAKE_TASKBAR_CREATED_MSG),
+            super::file_dialog_policy(WM_APP_SHELL_OPEN_DONE, FAKE_TASKBAR_CREATED_MSG),
+        ] {
+            assert_eq!(policy, SettingsReentrancy::Defer);
+        }
+        assert!(matches!(
+            super::take_deferred(
+                WM_APP_SHELL_OPEN_DONE,
+                windows::Win32::Foundation::WPARAM(0),
+                windows::Win32::Foundation::LPARAM(0)
+            ),
+            Some(super::DeferredMessage::ShellOpenDone)
+        ));
+        assert_eq!(
+            super::settings_foreground_policy(WM_APP_SHELL_OPEN_DONE),
+            super::ForegroundPolicy::Hold
+        );
+        let src = lf(include_str!("app.rs"));
+        let arm = body_between(&src, "        WM_APP_SHELL_OPEN_DONE => {", "\n        }\n");
+        assert!(arm.contains("app.on_shell_open_done()"), "{arm}");
+        let worker = body_between(
+            &src,
+            "    fn spawn_shell_open(&mut self, job: ShellOpenJob) {",
+            "\n    }\n",
+        );
+        assert!(worker.contains("WM_APP_SHELL_OPEN_DONE"), "{worker}");
+    }
 
     // -- #567: the tray's Ollama model cache --------------------------------
 
@@ -14423,6 +16532,7 @@ mod tests {
             "OPENAI_MODEL_BASE",
             "ANTHROPIC_MODEL_BASE",
             "OLLAMA_MODEL_BASE",
+            "GEMINI_MODEL_BASE",
             "ACTION_EXPORT_BASE",
         ];
         // Display-only items: added disabled (greyed), so no click can ever
@@ -14723,13 +16833,22 @@ mod tests {
             .nth(1)
             .and_then(|b| b.split("\n    }\n").next())
             .expect("restart_knowledge_if_needed exists");
-        let drop_scan = restart
-            .find("self.knowledge_scan = None")
-            .expect("a Reload stops the old start-up scan (#81)");
-        let new_start = restart.find("start_knowledge(&folder)").expect("restarts");
+        // #1201: the UI thread only asks. The stop-old-then-start-new order
+        // is the runner's (tested in knowledge::runner), and the start itself
+        // runs on its worker, never here.
         assert!(
-            drop_scan < new_start,
-            "the old scan stops before the new one starts"
+            restart.contains(".restart_if_needed("),
+            "a Reload must go through the runner (#1201):
+{restart}"
+        );
+        assert!(
+            !restart.contains("start_knowledge("),
+            "the UI thread must not start the watch itself (#1201):
+{restart}"
+        );
+        assert!(
+            app_src.contains(concat!("        restart_knowledge", ",\n    );")),
+            "the runner must be built with the restart function (#1201)"
         );
     }
 
@@ -15140,6 +17259,7 @@ mod tests {
             WM_APP_CARD_OPEN_SETTINGS,
             WM_APP_CARD_COPY_DETAILS,
             WM_APP_CARD_REPORT_PROBLEM,
+            WM_APP_CARD_ACTION,
             WM_APP_OPTIONS_CHOICE,
             // #809: a hook-posted overlay click or key is stale once the menu has
             // taken the mouse; delivering it afterwards would act on a screen that
@@ -15397,6 +17517,11 @@ mod tests {
             SettingsReentrancy::Ignore,
         ),
         (
+            "WM_APP_CARD_ACTION",
+            WM_APP_CARD_ACTION,
+            SettingsReentrancy::Ignore,
+        ),
+        (
             "WM_APP_SEND_PREVIEW",
             WM_APP_SEND_PREVIEW,
             SettingsReentrancy::Ignore,
@@ -15454,6 +17579,21 @@ mod tests {
         (
             "WM_APP_NEED_SCREEN",
             WM_APP_NEED_SCREEN,
+            SettingsReentrancy::Defer,
+        ),
+        (
+            "WM_APP_TOOLTIP_SPEND",
+            WM_APP_TOOLTIP_SPEND,
+            SettingsReentrancy::Defer,
+        ),
+        (
+            "WM_APP_SHELL_OPEN_DONE",
+            WM_APP_SHELL_OPEN_DONE,
+            SettingsReentrancy::Defer,
+        ),
+        (
+            "WM_APP_COPY_TEXT_RESULT",
+            WM_APP_COPY_TEXT_RESULT,
             SettingsReentrancy::Defer,
         ),
     ];
@@ -16696,7 +18836,9 @@ mod tests {
         let notice = body
             .find("show_remote_ollama_notice()")
             .expect("begin_action must call the notice");
-        let capture = body.find("capture::grab_raw_for").expect("capture call");
+        let capture = body
+            .find("capture::grab_full_size_for")
+            .expect("capture call");
         assert!(notice < capture, "the notice must come before the capture");
         assert!(src.contains("fn show_remote_ollama_notice(&mut self)"));
     }
@@ -16716,7 +18858,9 @@ mod tests {
         let notice = body
             .find("show_remote_ollama_notice()")
             .expect("the router must call the notice");
-        let capture = body.find("capture::grab_raw_for").expect("capture call");
+        let capture = body
+            .find("capture::grab_full_size_for")
+            .expect("capture call");
         // The worker that sends is started by a later fn, after the capture.
         assert!(notice < capture, "the notice must come before the capture");
     }
@@ -16784,7 +18928,11 @@ mod tests {
         // Every early return in edit_settings that follows a card arms it.
         let edit = body_of("edit_settings");
         let returns: Vec<usize> = edit.match_indices("return;").map(|(i, _)| i).collect();
-        assert!(returns.len() >= 2, "edit_settings candidates not found");
+        // #1203: the save and the open moved to a worker, so the one return
+        // left is the unreadable-%APPDATA% card. Count what was checked so
+        // the loop can never pass without looking at a card.
+        assert_eq!(returns.len(), 1, "edit_settings returns changed: {edit}");
+        let mut checked = 0;
         for at in returns {
             let before = &edit[at.saturating_sub(120)..at];
             if before.contains(".show_error") {
@@ -16792,7 +18940,21 @@ mod tests {
                     before.contains("set_watch(true)"),
                     "edit_settings returns after a card without arming click-away"
                 );
+                checked += 1;
             }
+        }
+        assert!(checked >= 1, "no edit_settings card was checked");
+        // #1203: the failure cards that moved to the shell-open worker path
+        // still arm click-away, and the card comes before the arming.
+        for name in ["on_shell_open_done", "spawn_shell_open"] {
+            let body = body_of(name);
+            let card = body
+                .find(".show_error")
+                .unwrap_or_else(|| panic!("{name} shows no card"));
+            let watch = body
+                .rfind("set_watch(true)")
+                .unwrap_or_else(|| panic!("{name} never arms click-away"));
+            assert!(card < watch, "{name} arms click-away before its card");
         }
     }
 
@@ -16840,7 +19002,7 @@ mod tests {
         for name in [
             "add_event_from_screen",
             "run_generic_action_with",
-            "review_this_email",
+            "review_text",
             "fill_form_from_screen",
         ] {
             let body = body_of(name);
@@ -16878,7 +19040,7 @@ mod tests {
             "on_taskbar_created",
             "copy_region",
             "commit_import",
-            "export_action",
+            "export_action_by_id",
         ];
         for name in names {
             let body = body_of(name);

@@ -183,6 +183,10 @@ pub(crate) struct Tokens {
     /// `ControlFillColorDefault`). High contrast has no tints: the window
     /// colour, with the border carrying the shape.
     pub(crate) control_fill: u32,
+    /// The edge of a control (text box, combo, checkbox, button): a graphic, so
+    /// it reaches 3:1 against the surface and the fill (#582). `border` is
+    /// decorative and does not. Settings draws it in dark only for now; light keeps `border` there until its own slice.
+    pub(crate) control_border: u32,
 }
 
 /// Neither pure black nor pure white, per the card spec.
@@ -192,10 +196,11 @@ pub(crate) const LIGHT: Tokens = Tokens {
     text: rgb(23, 23, 23),
     text_dim: rgb(90, 90, 90),
     text_faint: rgb(112, 112, 112),
-    link: rgb(112, 112, 112),
+    link: DEFAULT_ACCENT.dark1,
     mark_note: rgb(0, 95, 184),
     danger: rgb(0xC4, 0x2B, 0x1C),
     control_fill: rgb(255, 255, 255),
+    control_border: rgb(138, 138, 138),
 };
 
 pub(crate) const DARK: Tokens = Tokens {
@@ -204,10 +209,11 @@ pub(crate) const DARK: Tokens = Tokens {
     text: rgb(245, 245, 245),
     text_dim: rgb(190, 190, 190),
     text_faint: rgb(140, 140, 140),
-    link: rgb(140, 140, 140),
+    link: DEFAULT_ACCENT.light2,
     mark_note: rgb(96, 170, 255),
     danger: rgb(0xFF, 0x99, 0xA4),
     control_fill: rgb(45, 45, 45),
+    control_border: rgb(135, 135, 135),
 };
 
 /// The Windows system colours that matter in high contrast, read again on
@@ -261,6 +267,7 @@ impl Tokens {
                 danger: sys.window_text,
                 mark_note: sys.highlight,
                 control_fill: sys.window,
+                control_border: sys.window_text,
             },
         }
     }
@@ -382,6 +389,42 @@ pub(crate) fn accent_fill(theme: Theme, shades: AccentShades, surface: u32) -> u
     ensure_contrast(shade, surface, 3.0)
 }
 
+/// The colour of a link in `theme` on `surface`: the theme's shade of the
+/// user's accent (Accent Dark 1 on light, Accent Light 2 on dark, as Windows 11
+/// links), pushed apart from the surface until it holds 4.5:1 (WCAG AA for
+/// text). High contrast uses `hotlight` instead and never comes here.
+/// A grey or very pale accent can only give a grey link, which may sit on the
+/// hint colour; then the default Windows blue's shade is used instead.
+pub(crate) fn link_ink(theme: Theme, shades: AccentShades, surface: u32) -> u32 {
+    let pick = |s: AccentShades| {
+        let shade = match theme {
+            Theme::Dark => s.light2,
+            Theme::Light | Theme::HighContrast => s.dark1,
+        };
+        ensure_contrast(shade, surface, 4.5)
+    };
+    let hint = match theme {
+        Theme::Dark => DARK.text_faint,
+        Theme::Light | Theme::HighContrast => LIGHT.text_faint,
+    };
+    let ink = pick(shades);
+    if channel_distance(ink, hint) >= MIN_LINK_HINT_DISTANCE {
+        ink
+    } else {
+        pick(DEFAULT_ACCENT)
+    }
+}
+
+/// How far a link must be from the hint colour (sum of channel differences)
+/// to read as a different colour.
+const MIN_LINK_HINT_DISTANCE: u32 = 60;
+
+fn channel_distance(a: u32, b: u32) -> u32 {
+    (0..3)
+        .map(|i| ((a >> (8 * i)) & 0xFF).abs_diff((b >> (8 * i)) & 0xFF))
+        .sum()
+}
+
 /// The user's accent shades. Read from the registry rather than
 /// `UISettings`: that is WinRT and needs an apartment on this thread, and
 /// the UI thread owns the keyboard hook and must not change its COM mode.
@@ -499,6 +542,13 @@ pub(crate) const COMBO_TEXT_PAD_DP: i32 = SPACE_SM_DP;
 /// Thickness of the accent line under a focused text box, in dp (the
 /// Windows 11 text box underline).
 pub(crate) const FOCUS_LINE_DP: i32 = 2;
+/// Side of a checkbox's box, in dp. Smaller than the Windows 11 20 so the label
+/// starts where the stock one does and the rows keep their layout (#582).
+pub(crate) const CHECK_BOX_DP: i32 = 16;
+/// Thickness of a trackbar's channel, in dp (Windows 11 draws a 4 dp rail).
+pub(crate) const TRACK_CHANNEL_DP: i32 = 4;
+/// Gap between a checkbox's box and its label, in dp.
+pub(crate) const CHECK_TEXT_GAP_DP: i32 = 4;
 /// Height of a button, in dp (Windows 11 controls are 32 tall).
 pub(crate) const CONTROL_HEIGHT_DP: i32 = 32;
 /// Gap between stacked rows of a form, in dp.
@@ -599,6 +649,10 @@ pub(crate) const MENU_HINT_GAP_DP: i32 = SPACE_XL_DP;
 /// Narrowest and widest a menu is allowed to be, in dp.
 pub(crate) const MENU_MIN_WIDTH_DP: i32 = 200;
 pub(crate) const MENU_MAX_WIDTH_DP: i32 = 420;
+/// Gap between a dropped-open combo list's hover pill and the row's top and
+/// bottom, in dp. The rows are only as tall as a Settings control, so it is
+/// thinner than a menu's.
+pub(crate) const COMBO_ITEM_INSET_Y_DP: i32 = 1;
 /// Glyph size of the icon column, in px at 96 DPI.
 pub(crate) const MENU_ICON_PX: i32 = 16;
 /// How far the hover pill is moved from the surface toward the text colour,
@@ -694,8 +748,8 @@ mod tests {
         assert_eq!(LIGHT.danger, rgb(0xC4, 0x2B, 0x1C));
         assert_eq!(LIGHT.control_fill, rgb(255, 255, 255));
         assert_eq!(DARK.control_fill, rgb(45, 45, 45));
-        assert_eq!(LIGHT.link, LIGHT.text_faint);
-        assert_eq!(DARK.link, DARK.text_faint);
+        // #998: the link token is no longer pinned to text_faint; see
+        // `links_are_not_hint_text_and_stay_readable_for_any_accent`.
         assert_eq!(DARK.surface, rgb(32, 32, 32));
         assert_eq!(DARK.border, rgb(64, 64, 64));
         assert_eq!(DARK.text, rgb(245, 245, 245));
@@ -752,6 +806,56 @@ mod tests {
     }
 
     #[test]
+    fn links_are_not_hint_text_and_stay_readable_for_any_accent() {
+        // The token defaults differ from the hint colour (#998).
+        assert_ne!(LIGHT.link, LIGHT.text_faint);
+        assert_ne!(DARK.link, DARK.text_faint);
+        assert!(contrast_between(LIGHT.link, LIGHT.surface) >= AA_TEXT);
+        assert!(contrast_between(DARK.link, DARK.surface) >= AA_TEXT);
+        let accents = [
+            rgb(0x00, 0x78, 0xD4),
+            rgb(0xFF, 0xB9, 0x00),
+            rgb(0xE7, 0x48, 0x56),
+            rgb(0x3A, 0x3A, 0x3A),
+            rgb(0x00, 0x00, 0x00),
+            rgb(0xFF, 0xFF, 0xFF),
+            rgb(0xFF, 0xF1, 0x00),
+            // Greys that land on or next to the hint greys.
+            rgb(0x70, 0x70, 0x70),
+            rgb(0x76, 0x76, 0x76),
+            rgb(0x8C, 0x8C, 0x8C),
+            rgb(0x88, 0x88, 0x88),
+        ];
+        let mut checked = 0;
+        for (theme, t) in [(Theme::Light, LIGHT), (Theme::Dark, DARK)] {
+            for a in accents {
+                let shades = AccentShades {
+                    light2: a,
+                    dark1: a,
+                };
+                let ink = link_ink(theme, shades, t.surface);
+                let ratio = contrast_between(ink, t.surface);
+                assert!(ratio >= AA_TEXT, "{theme:?} {a:#08x}: {ratio:.2}:1");
+                assert!(
+                    channel_distance(ink, t.text_faint) >= MIN_LINK_HINT_DISTANCE,
+                    "{theme:?} {a:#08x}: link {ink:#08x} is too close to the hint colour"
+                );
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 22);
+        // The default blue is used unchanged where it already reads.
+        assert_eq!(
+            link_ink(Theme::Light, DEFAULT_ACCENT, LIGHT.surface),
+            LIGHT.link
+        );
+        assert_eq!(
+            link_ink(Theme::Dark, DEFAULT_ACCENT, DARK.surface),
+            DARK.link
+        );
+    }
+
+    #[test]
     fn the_default_blue_is_used_unchanged_when_it_already_stands_out() {
         assert_eq!(
             accent_fill(Theme::Light, DEFAULT_ACCENT, LIGHT.surface),
@@ -805,6 +909,28 @@ mod tests {
         assert_ne!(DARK.control_fill, DARK.surface);
         let hc = Tokens::for_theme(Theme::HighContrast, &HC_WHITE);
         assert_eq!(hc.control_fill, HC_WHITE.window);
+    }
+
+    /// #582: a control's edge is a graphic that has to be seen, so it reaches
+    /// 3:1 against the surface and the text box fill it joins (WCAG 1.4.11).
+    /// The decorative `border` does not.
+    #[test]
+    fn the_control_border_reaches_three_to_one_where_it_is_drawn() {
+        for sys in [HC_BLACK, HC_WHITE] {
+            let hc = Tokens::for_theme(Theme::HighContrast, &sys);
+            assert_eq!(hc.control_border, sys.window_text);
+            assert!(contrast_between(hc.control_border, hc.surface) >= AA_LARGE);
+        }
+        for (name, t) in [("dark", DARK), ("light", LIGHT)] {
+            let on_surface = contrast_between(t.control_border, t.surface);
+            let on_fill = contrast_between(t.control_border, t.control_fill);
+            assert!(
+                on_surface >= AA_LARGE,
+                "{name} on surface {on_surface:.2}:1"
+            );
+            assert!(on_fill >= AA_LARGE, "{name} on fill {on_fill:.2}:1");
+        }
+        assert!(contrast_between(DARK.border, DARK.surface) < AA_LARGE);
     }
 
     #[test]
