@@ -145,10 +145,10 @@ For a pipeline whose second step is optional (text then image) the text reads
 `PendingStage` gets one variant:
 
 ```rust
-Step { index: u8, total: u8, label: &'static str, cost: Option<String> }
+Step { index: u8, total: Option<u8>, label: &'static str, cost: Option<String> }
 ```
 
-Text (no em dashes): `Step 2 of 3: Checking the answer. About $0.004 so far.` The cost part
+Text (no em dashes), for a fixed-length pipeline only: `Step 2 of 3: Checking the answer. About $0.004 so far.` When a step is optional there is no total (`total` is `None`) and the text is the stage label alone, for example `Looking at the picture. About $0.004 so far.`, as open question 1 says. The cost part
 uses `usage::format_cost`, and is left out when nothing was billed (local model) or
 any request was unpriced, the same rule `run_cost()` already has ("never
 `Some(0.0)`"). Pure text function, unit-tested like `pending_status_text`.

@@ -17,7 +17,7 @@ with a number.
 ## What changes for the user
 
 - Cloud presses on text-heavy screens get cheaper, often faster.
-- A Settings toggle, **Save tokens: read text first**, on by default for cloud providers, off for local (a local model is free; the image is safer for quality and the OCR cost buys nothing).
+- A Settings toggle, **Save tokens: read text first**, off until the measurement numbers land (open question 3), then on by default for cloud providers and off for local (a local model is free; the image is safer for quality and the OCR cost buys nothing).
 - Nothing else is visible. The card is the same card. If the model asks for the picture, the pending text moves from `Reading the screen` to `Looking at the picture`, and that is all.
 
 ## Per-action `input`
@@ -129,7 +129,7 @@ Differences to handle:
 
 ## Settings
 
-Under Models (or Privacy and data; decided in the settings-pages work): a checkbox **Save tokens: read text first**, with the help line `Wingman reads the text on your screen and sends that instead of a picture when the screen is mostly text. It sends the picture if the text is not enough.` Config: `[models] text_first = true` (name checked against the live config structure during implementation). Default true when the first ready provider is a cloud provider, false otherwise, resolved once at load and written into `config.example.toml` through the existing drift test. Instant apply, like the other settings (`2026-10-16-settings-pages-and-instant-apply-design.md`).
+Under Models (or Privacy and data; decided in the settings-pages work): a checkbox **Save tokens: read text first**, with the help line `Wingman reads the text on your screen and sends that instead of a picture when the screen is mostly text. It sends the picture if the text is not enough.` Config: `[models] text_first = true` (name checked against the live config structure during implementation). Default false until the measurement PR (step 7) lands; after that, true when the first ready provider is a cloud provider, false otherwise, resolved once at load and written into `config.example.toml` through the existing drift test. Instant apply, like the other settings (`2026-10-16-settings-pages-and-instant-apply-design.md`).
 
 ## Pending status
 
@@ -180,7 +180,7 @@ The observable that differs if text-first is wired to nothing: the egress log ro
 ## Open questions, with advice
 
 1. **Which provider does `text_first_schema` fail on, and is the wrapper acceptable?** Advice: build option A, test each provider live once with a tiny fixture before wiring the default. A provider that rejects the nested schema keeps `auto` as `image`.
-2. **Default of the toggle for a user with a cloud key and a local fallback.** Advice: on, keyed to the first ready provider, as the issue says. Re-resolved when the user changes the provider order.
+2. **Default of the toggle for a user with a cloud key and a local fallback.** Advice: once the numbers land, on, keyed to the first ready provider, as the issue says. Re-resolved when the user changes the provider order.
 3. **Is a 25% text-area floor right?** Advice: ship the offline measurement (step 2 above) first and set thresholds from it before any default turns on. Until then the toggle ships off. This is the one place the issue's "on by default" and this spec disagree: it turns on in the same PR that carries the numbers, not before.
 4. **A false text is silent.** Advice: add a cheap counter in the egress log, `needs_image` count per week, and surface it in diagnostics. If it is never above 0 while users report wrong answers on charts, the gate is too loose. A user-visible "Look again with the picture" button is tempting and is not added: it is a second press, which is a conversation by another name.
 5. **What does "saved N%" on the usage page compare against?** Advice: only show it from presses where both calls ran, or skip the line entirely in v1. A made-up counterfactual number is exactly what rule 10 forbids.
