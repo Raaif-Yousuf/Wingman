@@ -1145,6 +1145,9 @@ struct App {
     /// Academic mode. Not persisted, like Pause: a restart turns it off.
     /// `academic::set_current` mirrors every change for lock-free readers.
     academic: AcademicState,
+    /// The course Advanced academic is rating against, shown in the tray's
+    /// "until" line. Empty for Basic and for no course. Cleared with the mode.
+    academic_course: String,
     /// Issue #112: the `(slot, chord)` last warned about by
     /// `hotkey_conflicts::decide`, so capturing the SAME conflicting chord
     /// twice in a row applies it instead of warning forever. `None` after a
@@ -1486,6 +1489,7 @@ pub fn run() -> Result<()> {
         last: None,
         pause: PauseState::Running,
         academic: AcademicState::Off,
+        academic_course: String::new(),
         pending_conflict: None,
         pending_preview: None,
         pending_preview_generation: 0,
@@ -3527,6 +3531,12 @@ impl App {
     fn dispatch_palette_action(&mut self, action_id: &str, line: &str, trigger: Trigger) {
         // A run posted before Settings opened, or while a save is applied.
         if self.refuse_for_settings() {
+            return;
+        }
+        // The Advanced academic course prompt: its answer is handled even when
+        // the mode is already on (it restarts the three hours).
+        if action_id == palette_model::ACADEMIC_COURSE_ACTION_ID {
+            self.academic_course_chosen(line);
             return;
         }
         // Academic mode: every palette run, detector and action is refused.
@@ -7662,9 +7672,13 @@ impl App {
     /// one expiry timer, mirror the state, clear whatever else is on screen
     /// and show the tray's "until" line and tooltip. A run already in flight
     /// finishes as it was.
-    fn turn_academic_on(&mut self, level: AcademicLevel) {
+    fn turn_academic_on(&mut self, level: AcademicLevel, course: &str) {
         let now = SystemTime::now();
         self.academic = AcademicState::turn_on(level, now);
+        self.academic_course = match level {
+            AcademicLevel::Advanced => academic::course_label(course),
+            AcademicLevel::Basic => String::new(),
+        };
         academic::set_current(self.academic);
         self.arm_academic_timer(now);
         if self.palette.as_ref().is_some_and(|p| p.is_visible()) {
@@ -7696,6 +7710,44 @@ impl App {
         self.card.show_answer(headline, &detail, 4, None);
     }
 
+    /// "Advanced academic" from the tray: ask which class this is for before
+    /// anything turns on. Reuses the palette's typed line (#92's surface) with a
+    /// one-row catalogue, the last answer prefilled. Enter reaches
+    /// [`App::academic_course_chosen`] through `WM_APP_PALETTE_RUN`; Esc just
+    /// hides the palette, so nothing turns on and no card shows.
+    fn ask_academic_course(&mut self) {
+        let last = self.config.academic.course.clone();
+        let Some(palette) = self.palette.as_mut() else {
+            self.card.show_error(
+                "Advanced academic unavailable",
+                "Its window could not be created at startup. Restart Wingman to try again.",
+            );
+            return;
+        };
+        palette.show_prefilled(
+            palette_model::academic_course_catalogue(),
+            true,
+            palette_model::ACADEMIC_COURSE_PROMPT.to_string(),
+            &last,
+        );
+    }
+
+    /// Enter on the course prompt: keep the line (capped and made safe to
+    /// quote) in `academic.course`, then turn Advanced on with it. An empty
+    /// line turns it on with the global rubric.
+    fn academic_course_chosen(&mut self, line: &str) {
+        let course = academic::course_label(line);
+        if course != self.config.academic.course {
+            let before = self.config.clone();
+            self.config.academic.course = course.clone();
+            let mut outcome = crate::config_writer::Outcome::quiet("Course");
+            outcome.fail_headline = "Course: not saved".to_string();
+            outcome.fail_note = "It will work until you quit.".to_string();
+            self.persist_diff(&before, outcome);
+        }
+        self.turn_academic_on(AcademicLevel::Advanced, &course);
+    }
+
     /// "Turn off academic mode" from the tray menu.
     fn turn_academic_off(&mut self) {
         self.clear_academic();
@@ -7705,6 +7757,7 @@ impl App {
     /// Back to Off: state, mirror, timer, tray line and tooltip.
     fn clear_academic(&mut self) {
         self.academic = AcademicState::Off;
+        self.academic_course = String::new();
         academic::set_current(self.academic);
         unsafe {
             let _ = KillTimer(Some(self.hwnd()), ACADEMIC_TIMER_ID);
@@ -7714,10 +7767,12 @@ impl App {
 
     /// The tray menu's "On until" line and the tooltip follow the state.
     fn sync_academic_tray(&mut self) {
+        let now = SystemTime::now();
+        let level = self.academic.level(now).unwrap_or(AcademicLevel::Basic);
         let line = self
             .academic
-            .until(SystemTime::now())
-            .map(|t| academic::until_line(local_hour_min(t)));
+            .until(now)
+            .map(|t| academic::until_line_for(level, &self.academic_course, local_hour_min(t)));
         self.tray.set_academic(line);
         self.update_tooltip();
     }
@@ -8372,6 +8427,7 @@ fn academic_worker(
                     .min(crate::config::MAX_ACADEMIC_ROUNDS),
                 |p| providers.models_for(p),
                 png,
+                &settings.course,
                 &mut call,
             )
         }
@@ -8380,10 +8436,11 @@ fn academic_worker(
         AcademicOutcome::Failed { reason } => Err(anyhow::anyhow!(reason)),
         other => {
             let (headline, detail) = academic::card_text(&other);
+            // Advanced only: the rating of the round whose answer is shown.
             Ok(Answer {
                 headline,
                 detail,
-                difficulty: None,
+                difficulty: academic::outcome_difficulty(&other),
             })
         }
     }
@@ -11109,10 +11166,9 @@ fn handle_tray_message(hwnd: HWND, ptr: *mut App, lparam: LPARAM) -> LRESULT {
                 None,
             );
         }
-        MenuChoice::Command(cmd::ACADEMIC_BASIC) => app.turn_academic_on(AcademicLevel::Basic),
-        MenuChoice::Command(cmd::ACADEMIC_ADVANCED) => {
-            app.turn_academic_on(AcademicLevel::Advanced)
-        }
+        MenuChoice::Command(cmd::ACADEMIC_BASIC) => app.turn_academic_on(AcademicLevel::Basic, ""),
+        // Asks "What class is this for?" first; Esc turns nothing on.
+        MenuChoice::Command(cmd::ACADEMIC_ADVANCED) => app.ask_academic_course(),
         MenuChoice::Command(cmd::ACADEMIC_OFF) => app.turn_academic_off(),
         MenuChoice::OpenAiModel(i) => app.pick_model(ActiveProvider::OpenAi, i),
         MenuChoice::AnthropicModel(i) => app.pick_model(ActiveProvider::Anthropic, i),
@@ -17771,6 +17827,67 @@ mod tests {
         assert!(worker.contains("Chain::new(vec![provider])"));
         assert!(worker.contains("complete_parsed_with_fallback_attributed"));
         assert!(worker.contains("run_basic") && worker.contains("run_advanced"));
+    }
+
+    /// Course difficulty (Advanced academic), both ends: the tray item asks for
+    /// the course through the palette's typed line instead of turning the mode
+    /// on, the answer is handled before the academic refusal (the mode may
+    /// already be on), Esc runs nothing, the course is stored and the worker's
+    /// card carries the rating.
+    #[test]
+    fn advanced_academic_asks_the_course_and_the_rating_reaches_the_card() {
+        let src = lf(include_str!("app.rs"));
+        let arm = body_between(
+            &src,
+            "        MenuChoice::Command(cmd::ACADEMIC_ADVANCED) =>",
+            "\n",
+        );
+        assert!(arm.contains("app.ask_academic_course()"), "{arm}");
+        assert!(!arm.contains("turn_academic_on"), "{arm}");
+        let basic = body_between(
+            &src,
+            "        MenuChoice::Command(cmd::ACADEMIC_BASIC) =>",
+            "\n",
+        );
+        assert!(
+            basic.contains("turn_academic_on(AcademicLevel::Basic, \"\")"),
+            "{basic}"
+        );
+
+        let ask = body_between(&src, "    fn ask_academic_course(", "\n    }\n");
+        assert!(ask.contains("academic_course_catalogue()"), "{ask}");
+        assert!(ask.contains("show_prefilled("), "{ask}");
+        assert!(ask.contains("self.config.academic.course"), "{ask}");
+        assert!(
+            !ask.contains("turn_academic_on"),
+            "asking must not turn anything on (Esc turns nothing on): {ask}"
+        );
+
+        let dispatch = body_between(&src, "    fn dispatch_palette_action(", "\n    }\n");
+        let course = dispatch
+            .find("ACADEMIC_COURSE_ACTION_ID")
+            .expect("the course answer is never routed");
+        let refuse = dispatch.find("self.refuse_for_academic()").expect("moved");
+        let settings = dispatch.find("self.refuse_for_settings()").expect("moved");
+        assert!(settings < course && course < refuse, "{dispatch}");
+
+        let chosen = body_between(&src, "    fn academic_course_chosen(", "\n    }\n");
+        assert!(chosen.contains("academic::course_label("), "{chosen}");
+        assert!(chosen.contains("self.persist_diff("), "{chosen}");
+        assert!(
+            chosen.contains("self.turn_academic_on(AcademicLevel::Advanced, &course)"),
+            "{chosen}"
+        );
+
+        let sync = body_between(&src, "    fn sync_academic_tray(", "\n    }\n");
+        assert!(sync.contains("academic::until_line_for("), "{sync}");
+
+        let worker = body_between(&src, "fn academic_worker(", "\n}\n");
+        assert!(
+            worker.contains("academic::outcome_difficulty(&other)"),
+            "{worker}"
+        );
+        assert!(worker.contains("&settings.course"), "{worker}");
     }
 
     /// Academic mode: only an answer card is dismissed by the key; every
