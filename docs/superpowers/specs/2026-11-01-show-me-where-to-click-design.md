@@ -122,6 +122,8 @@ OCR failing is an error card and nothing is sent (fail closed, as redaction
 already requires). It is not a "card only" outcome: with no OCR there is no
 text for the model and none to anchor to.
 
+The pre-draw screen-change watch from #1177's spec must also cover this model branch. A billed model call leaves a far longer gap between capture and draw than OCR alone, so the screen is far more likely to have moved by the time the ring would be drawn. If the watch says the screen changed, no ring is drawn and the card says so, the same as the OCR-only path.
+
 ### What text the model sees
 
 THEORY (unverified): the model quotes a control correctly more often from OCR
