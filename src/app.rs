@@ -7883,7 +7883,7 @@ impl App {
             .unwrap_or(AcademicLevel::Basic);
         let providers = self.config.providers.clone();
         let mode = self.config.mode;
-        let settings = self.config.academic.clone();
+        let settings = academic::run_settings(&self.config.academic, &self.academic_course);
         let target = self.hwnd_isize();
         let run = self.run_generation;
         let redact = self.config.capture.redact;
@@ -17888,6 +17888,10 @@ mod tests {
             "{worker}"
         );
         assert!(worker.contains("&settings.course"), "{worker}");
+        let start = lf(include_str!("app.rs"));
+        assert!(
+            start.contains("academic::run_settings(&self.config.academic, &self.academic_course)")
+        );
     }
 
     /// Academic mode: only an answer card is dismissed by the key; every

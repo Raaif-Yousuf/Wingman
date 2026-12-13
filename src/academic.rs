@@ -646,6 +646,19 @@ fn reason_of(e: &anyhow::Error) -> String {
     format!("{e:#}")
 }
 
+/// The settings one run uses: the live config, but with the course chosen when
+/// the mode was turned on (the one the tray line shows), so a config reload
+/// mid-session cannot make the worker rate against a different course.
+pub fn run_settings(
+    cfg: &crate::config::AcademicConfig,
+    session_course: &str,
+) -> crate::config::AcademicConfig {
+    crate::config::AcademicConfig {
+        course: session_course.to_string(),
+        ..cfg.clone()
+    }
+}
+
 /// Academic level: one call to `primary`.
 pub fn run_basic(
     primary: &Side,
@@ -653,8 +666,12 @@ pub fn run_basic(
     mut call: impl FnMut(&Side, &Request) -> anyhow::Result<Completion>,
 ) -> AcademicOutcome {
     match ask_answer(primary, image_png, None, &mut call) {
-        Ok(answer) => AcademicOutcome::Answered {
-            answer,
+        Ok(mut answer) => AcademicOutcome::Answered {
+            // Basic never rates: drop one the model returned anyway.
+            answer: {
+                answer.difficulty = None;
+                answer
+            },
             by: primary.clone(),
         },
         Err(e) => AcademicOutcome::Failed {
@@ -903,6 +920,28 @@ mod tests {
         assert!(!first.is_on(at(3 * 3600 + 5)));
         assert!(again.is_on(at(3 * 3600 + 5)));
         assert_eq!(again.level(at(3 * 3600 + 5)), Some(AcademicLevel::Advanced));
+    }
+
+    #[test]
+    fn re_picking_advanced_while_on_restarts_the_deadline() {
+        let first = AcademicState::turn_on(AcademicLevel::Advanced, at(0));
+        let again = AcademicState::turn_on(AcademicLevel::Advanced, at(3600));
+        assert_eq!(again.until(at(3600)), Some(at(3600 + 3 * 3600)));
+        assert!(!first.is_on(at(3 * 3600 + 5)));
+        assert!(again.is_on(at(3 * 3600 + 5)));
+    }
+
+    #[test]
+    fn run_settings_use_the_course_chosen_at_turn_on_not_the_live_config() {
+        let cfg = crate::config::AcademicConfig {
+            course: "replaced by a reload".into(),
+            ..Default::default()
+        };
+        let s = run_settings(&cfg, "organic chemistry II");
+        assert_eq!(s.course, "organic chemistry II");
+        assert_eq!(s.checker, cfg.checker);
+        assert_eq!(s.max_escalations, cfg.max_escalations);
+        assert_eq!(run_settings(&cfg, "").course, "");
     }
 
     #[test]
@@ -1702,6 +1741,15 @@ mod tests {
         });
         assert!(matches!(out, AcademicOutcome::Answered { .. }));
         assert!(seen.borrow()[0]["properties"].get("difficulty").is_none());
+        assert_eq!(outcome_difficulty(&out), None);
+    }
+
+    #[test]
+    fn basic_drops_a_difficulty_the_model_returns_anyway() {
+        let out = run_basic(&primary(), b"png", |_, _| {
+            Ok(completion(&rated_answer_json("4", "9")))
+        });
+        assert!(matches!(out, AcademicOutcome::Answered { .. }));
         assert_eq!(outcome_difficulty(&out), None);
     }
 
