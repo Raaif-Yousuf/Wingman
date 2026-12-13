@@ -2347,8 +2347,7 @@ impl App {
     /// if the user cannot see one, so the key never seems dead.
     fn show_busy_card(&mut self) {
         if busy_press_card(self.card.state()) == BusyPress::ShowStillWorking {
-            self.card
-                .show_pending(crate::ui::card::PendingStage::StillWorking);
+            self.show_pending_card(crate::ui::card::PendingStage::StillWorking);
         }
     }
 
@@ -2774,9 +2773,6 @@ impl App {
 
         self.note_run_started();
         self.set_busy(true);
-        // Disarmed for the whole in-flight window: a click while the spinner
-        // is up must not touch the card.
-        self.set_watch(false);
         // Issue #354 follow-up review findings 1 and 2: every model-backed
         // flow goes through this shared method, so the pending card starts
         // directly at `AskingModel` here -- once, for all three callers --
@@ -2793,7 +2789,7 @@ impl App {
         } else {
             crate::ui::card::PendingStage::ReadingForm
         };
-        self.card.show_pending(stage);
+        self.show_pending_card(stage);
 
         Some((raw, foreground_hwnd_isize, extra_value))
     }
@@ -3486,6 +3482,14 @@ impl App {
 
     /// Every path that hides the card goes through here, so the double-press
     /// wait never outlives the card it was waiting on (#393).
+    /// The pending card for a request in flight, with click-away armed: a
+    /// click elsewhere hides it like it hides the answer card. The request
+    /// keeps running and its answer card still appears when it arrives.
+    fn show_pending_card(&mut self, stage: crate::ui::card::PendingStage) {
+        self.card.show_pending(stage);
+        self.set_watch(true);
+    }
+
     fn hide_card(&mut self) {
         // #1138: the marks belong to the card; they go with it.
         self.drop_overlay();
@@ -3654,11 +3658,9 @@ impl App {
 
         self.note_run_started();
         self.set_busy(true);
-        self.set_watch(false);
         // No model in this flow (see the doc comment above): `Working` is
         // the honest generic placeholder, not `AskingModel`.
-        self.card
-            .show_pending(crate::ui::card::PendingStage::Working);
+        self.show_pending_card(crate::ui::card::PendingStage::Working);
 
         self.spawn_screen_worker(raw, work);
     }
@@ -3742,9 +3744,7 @@ impl App {
 
         self.note_run_started();
         self.set_busy(true);
-        self.set_watch(false);
-        self.card
-            .show_pending(crate::ui::card::PendingStage::ReadingSelection);
+        self.show_pending_card(crate::ui::card::PendingStage::ReadingSelection);
 
         let target = self.hwnd_isize();
         let run = self.run_generation;
@@ -3824,8 +3824,7 @@ impl App {
                     self.set_busy(false);
                     return;
                 };
-                self.card
-                    .show_pending(crate::ui::card::PendingStage::Working);
+                self.show_pending_card(crate::ui::card::PendingStage::Working);
                 self.spawn_screen_worker(raw, step.work);
             }
         }
@@ -4754,8 +4753,7 @@ impl App {
                 // The preview card is gone; show the spinner again while
                 // the request this Send released is in flight.
                 let model_name = self.first_provider_model_label().unwrap_or_default();
-                self.card
-                    .show_pending(crate::ui::card::PendingStage::AskingModel { model_name });
+                self.show_pending_card(crate::ui::card::PendingStage::AskingModel { model_name });
             }
             Some(PendingPreview::Calendar) => self.run_confirmed_calendar_add(confirmed),
             Some(PendingPreview::ImportAction(prepared)) => self.commit_import(&prepared),
@@ -5436,8 +5434,7 @@ impl App {
         }
         self.exec_in_flight = true;
         self.set_busy(true);
-        self.card
-            .show_pending(crate::ui::card::PendingStage::Working);
+        self.show_pending_card(crate::ui::card::PendingStage::Working);
         let target = self.hwnd_isize();
         std::thread::spawn(move || {
             let result: std::result::Result<ExecDone, String> = catch_worker(|| Ok(work()));
@@ -6456,12 +6453,10 @@ impl App {
 
         self.note_run_started();
         self.set_busy(true);
-        self.set_watch(false);
         // Issue #354 follow-up review, finding 3: this reads the current
         // text selection, not a screenshot -- `ReadingSelection` says so
         // truthfully instead of reusing a screenshot-flavored line.
-        self.card
-            .show_pending(crate::ui::card::PendingStage::ReadingSelection);
+        self.show_pending_card(crate::ui::card::PendingStage::ReadingSelection);
 
         let target = self.hwnd_isize();
         let run = self.run_generation;
@@ -19603,6 +19598,50 @@ mod tests {
             );
         }
     }
+    /// A request in flight shows the pending card, and a click elsewhere hides
+    /// it like it hides the answer card (the request keeps running). So the
+    /// click-away hook must be armed while the pending card is up: the helper
+    /// arms it, and the request-starting flows use the helper and do not
+    /// disarm right before it.
+    #[test]
+    fn request_flows_show_the_pending_card_with_click_away_armed() {
+        let src = include_str!("app.rs").replace('\r', "");
+        let production = src
+            .split("#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("split yields a first part");
+        assert!(production.contains("fn wnd_proc("), "production cut short");
+        let body_of = |name: &str| {
+            let start = production
+                .find(&format!("    fn {name}("))
+                .unwrap_or_else(|| panic!("{name} not found"));
+            let rest = &production[start + 1..];
+            &rest[..rest.find("\n    fn ").unwrap_or(rest.len())]
+        };
+        let helper = body_of("show_pending_card");
+        assert!(helper.contains("self.card.show_pending("), "{helper}");
+        assert!(helper.contains("set_watch(true)"), "{helper}");
+        // Direct `card.show_pending(` calls left: first-run probe, reload,
+        // the two copy-text gathers and the machine-facts gather, whose
+        // result handlers key off the pending card staying up.
+        let flat = production;
+        let direct = flat.matches(".show_pending(").count();
+        // One of them is the helper's own call.
+        assert_eq!(direct, 6, "a request flow bypasses show_pending_card");
+        // No flow disarms click-away just before putting its pending card up.
+        let mut checked = 0;
+        for (at, _) in flat.match_indices("self.set_watch(false);") {
+            let after = &flat[at..(at + 400).min(flat.len())];
+            let next_fn = after.find("\n    fn ").unwrap_or(after.len());
+            assert!(
+                !after[..next_fn].contains("show_pending"),
+                "disarmed right before a pending card: {after}"
+            );
+            checked += 1;
+        }
+        assert!(checked > 5, "set_watch(false) sites were not scanned");
+    }
+
     /// #893: a setup card is persistent, so showing one must also arm the
     /// click-away hook. That happens in `show_setup_card`, the only place
     /// outside startup (the watcher is not installed yet there) that calls
