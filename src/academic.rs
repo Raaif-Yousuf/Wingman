@@ -12,10 +12,6 @@
 //! The mode lives on `App` and in this module's atomic. A restart turns it
 //! off, on purpose: a forgotten mode must never survive a reboot.
 
-// The engine lands before its caller: `app.rs` wires it in the next change.
-// Remove this allow when it does.
-#![allow(dead_code)]
-
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -69,9 +65,23 @@ impl AcademicState {
         }
     }
 
+    /// True when the mode was on and its deadline has now passed: the one
+    /// case where the app must clear the state and say the mode ended.
+    pub fn has_expired(&self, now: SystemTime) -> bool {
+        matches!(self, AcademicState::On { .. }) && !self.is_on(now)
+    }
+
     pub fn level(&self, now: SystemTime) -> Option<AcademicLevel> {
         match self {
             AcademicState::On { level, .. } if self.is_on(now) => Some(*level),
+            _ => None,
+        }
+    }
+
+    /// The deadline while on.
+    pub fn until(&self, now: SystemTime) -> Option<SystemTime> {
+        match self {
+            AcademicState::On { until, .. } if self.is_on(now) => Some(*until),
             _ => None,
         }
     }
@@ -118,6 +128,74 @@ pub fn set_current(state: AcademicState) {
             .unwrap_or(0),
     };
     ACADEMIC_DEADLINE.store(raw, Ordering::Relaxed);
+}
+
+// ---------------------------------------------------------------------------
+// Gating
+// ---------------------------------------------------------------------------
+
+/// Where a trigger comes from, for [`dispatch`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Entry {
+    /// The Wingman key (a single press, a double press or the options path).
+    Key,
+    /// Everything else that starts work: the palette, an action run, a
+    /// detector, the region picker, a tray action.
+    Other,
+}
+
+/// What an entry point does while academic mode may be on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dispatch {
+    /// Academic mode is off, or Pause is deciding: the normal path runs.
+    Normal,
+    /// The key answers the questions on screen.
+    Academic,
+    /// Shown as a short card, nothing runs.
+    Refuse,
+}
+
+/// Pure decision for every entry point. Pause wins: while paused a non-key
+/// entry keeps its own "Paused" handling, and the key still reaches the
+/// academic path, whose gates show the Paused card.
+pub fn dispatch(entry: Entry, on: bool, paused: bool) -> Dispatch {
+    match (on, entry) {
+        (false, _) => Dispatch::Normal,
+        (true, Entry::Key) => Dispatch::Academic,
+        (true, Entry::Other) if paused => Dispatch::Normal,
+        (true, Entry::Other) => Dispatch::Refuse,
+    }
+}
+
+/// The short card for a refused entry. No em dash (rule 11).
+pub const REFUSED_HEADLINE: &str = "Academic mode is on.";
+pub const REFUSED_DETAIL: &str = "Turn it off in the tray menu to use anything else.";
+
+/// `3:42 PM` from a 24-hour local hour and minute.
+pub fn clock_text(hour: u8, minute: u8) -> String {
+    let h12 = match hour % 12 {
+        0 => 12,
+        h => h,
+    };
+    let suffix = if hour % 24 >= 12 { "PM" } else { "AM" };
+    format!("{h12}:{minute:02} {suffix}")
+}
+
+/// The tray tooltip while on. `hour_min` is the deadline in local time; with
+/// none (the conversion failed) the tooltip drops the time.
+pub fn tooltip_text(hour_min: Option<(u8, u8)>) -> String {
+    match hour_min {
+        Some((h, m)) => format!("Wingman: academic mode until {}", clock_text(h, m)),
+        None => "Wingman: academic mode".to_string(),
+    }
+}
+
+/// The disabled line in the tray submenu while on.
+pub fn until_line(hour_min: Option<(u8, u8)>) -> String {
+    match hour_min {
+        Some((h, m)) => format!("On until {}", clock_text(h, m)),
+        None => "On".to_string(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -719,6 +797,55 @@ mod tests {
         });
         assert!(!is_academic_now());
         set_current(AcademicState::Off);
+    }
+
+    #[test]
+    fn has_expired_only_for_a_mode_that_was_on() {
+        assert!(!AcademicState::Off.has_expired(at(0)));
+        let s = AcademicState::turn_on(AcademicLevel::Basic, at(0));
+        assert!(!s.has_expired(at(3 * 3600 - 1)));
+        assert!(s.has_expired(at(3 * 3600)));
+    }
+
+    // -- gating -------------------------------------------------------------
+
+    #[test]
+    fn the_key_is_academic_while_on_and_everything_else_is_refused() {
+        assert_eq!(dispatch(Entry::Key, true, false), Dispatch::Academic);
+        assert_eq!(dispatch(Entry::Other, true, false), Dispatch::Refuse);
+        // Off: nothing changes.
+        assert_eq!(dispatch(Entry::Key, false, false), Dispatch::Normal);
+        assert_eq!(dispatch(Entry::Other, false, false), Dispatch::Normal);
+        assert_eq!(dispatch(Entry::Other, false, true), Dispatch::Normal);
+    }
+
+    #[test]
+    fn pause_wins_over_academic_mode() {
+        // Paused: the other entries keep their own Paused handling.
+        assert_eq!(dispatch(Entry::Other, true, true), Dispatch::Normal);
+        // The key reaches the academic path, whose gates show the Paused card.
+        assert_eq!(dispatch(Entry::Key, true, true), Dispatch::Academic);
+    }
+
+    #[test]
+    fn clock_text_is_twelve_hour() {
+        assert_eq!(clock_text(15, 42), "3:42 PM");
+        assert_eq!(clock_text(0, 5), "12:05 AM");
+        assert_eq!(clock_text(12, 0), "12:00 PM");
+        assert_eq!(clock_text(9, 30), "9:30 AM");
+    }
+
+    #[test]
+    fn tooltip_and_menu_text_name_the_time_and_have_no_em_dash() {
+        assert_eq!(
+            tooltip_text(Some((15, 42))),
+            "Wingman: academic mode until 3:42 PM"
+        );
+        assert_eq!(tooltip_text(None), "Wingman: academic mode");
+        assert_eq!(until_line(Some((15, 42))), "On until 3:42 PM");
+        for t in [REFUSED_HEADLINE, REFUSED_DETAIL, ENDED_CARD_TEXT] {
+            assert!(!t.contains('\u{2014}'), "{t}");
+        }
     }
 
     // -- tiers --------------------------------------------------------------
