@@ -3309,10 +3309,7 @@ impl App {
             pause::is_paused_now(),
         ) == academic::Dispatch::Academic
         {
-            // A double press does the same as a single one: the second tap
-            // lands in the quiet window, never on the busy card.
-            self.academic_key_press(trigger);
-            self.key_quiet_until = self.key_window().map(|w| Instant::now() + w);
+            self.academic_press(trigger);
             return;
         }
         if KEY_WINDOW_STALE.with(|c| c.replace(false)) {
@@ -7676,6 +7673,13 @@ impl App {
             }
         }
         self.close_options_card();
+        // Anything armed before the switch must not run inside it: an overlay
+        // whose marks can be clicked into an action, and a confirm preview
+        // (a send preview belongs to a run in flight and stays).
+        self.drop_overlay();
+        if !matches!(self.pending_preview, Some(PendingPreview::Send(_))) {
+            self.pending_preview = None;
+        }
         self.sync_academic_tray();
         let until = self.academic.until(now).and_then(local_hour_min);
         let detail = match until {
@@ -7792,6 +7796,22 @@ impl App {
             None,
         );
         true
+    }
+
+    /// One press of the key while academic mode is on, whichever route
+    /// delivered it (the hook or a duplicate launch). An answer card showing is
+    /// dismissed, as everywhere else; otherwise it starts the one round. A
+    /// double press does the same as a single one: the second tap lands in the
+    /// quiet window, never on the busy card.
+    fn academic_press(&mut self, trigger: Trigger) {
+        let window = self.key_window();
+        let phase = self.current_key_phase(Instant::now(), window);
+        if academic_key_dismisses(phase) {
+            self.close_options_card();
+        } else {
+            self.academic_key_press(trigger);
+        }
+        self.key_quiet_until = window.map(|w| Instant::now() + w);
     }
 
     /// The Wingman key while academic mode is on (a single press, a double
@@ -8235,6 +8255,12 @@ fn worker(
         || non_vision_inputs(raw, foreground_hwnd),
         |c| parse_answer(&c.text),
     ))
+}
+
+/// Academic mode, key press: an answer card showing is dismissed, never
+/// answered with another billed round.
+fn academic_key_dismisses(phase: keypress::Phase) -> bool {
+    matches!(phase, keypress::Phase::Answer)
 }
 
 /// Academic mode: the tray commands that still work while it is on: its own
@@ -11560,10 +11586,27 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                 // #308: a duplicate launch shows the static card, the
                 // model-free options only. No router call, so it cannot cost
                 // money; the limiter stays as it was.
-                if !would_run {
-                    app.show_options_card(Trigger::Activation, false);
+                // Academic mode: the key is the trigger, whichever route
+                // delivers it. The limiter is consulted once, here, and
+                // `academic_press` never consults it again.
+                let academic_key = academic::dispatch(
+                    academic::Entry::Key,
+                    academic::is_academic_now(),
+                    pause::is_paused_now(),
+                ) == academic::Dispatch::Academic;
+                if academic_key && app.end_academic_if_expired() {
+                    // The card says it ended.
+                } else if !would_run {
+                    if academic_key {
+                        app.academic_press(Trigger::Activation);
+                    } else {
+                        app.show_options_card(Trigger::Activation, false);
+                    }
                 } else {
                     match crate::activation::check_activation_now() {
+                        crate::activation::Verdict::Allowed if academic_key => {
+                            app.academic_press(Trigger::Activation)
+                        }
                         crate::activation::Verdict::Allowed => {
                             app.show_options_card(Trigger::Activation, false)
                         }
@@ -17666,7 +17709,28 @@ mod tests {
         let dispatch = key.find("academic::dispatch(").expect("no key dispatch");
         let step = key.find("key_press_step(").expect("moved");
         assert!(expired < dispatch && dispatch < step, "{key}");
-        assert!(key.contains("self.academic_key_press(trigger)"));
+        assert!(key.contains("self.academic_press(trigger)"));
+        // The press dismisses an answer card first, then runs the round.
+        let press = body_between(&src, "    fn academic_press(", "\n    }\n");
+        assert!(
+            press.find("academic_key_dismisses(phase)").unwrap()
+                < press.find("self.academic_key_press(trigger)").unwrap(),
+            "{press}"
+        );
+        // A duplicate launch is the key too: one limiter check, then the
+        // academic press, never the refusing options card.
+        let activate = body_between(
+            &src,
+            "        WM_APP_ACTIVATE => {",
+            "\n            LRESULT(0)",
+        );
+        assert!(activate.contains("academic::Entry::Key"), "{activate}");
+        assert!(activate.contains("app.academic_press(Trigger::Activation)"));
+        assert_eq!(activate.matches("check_activation_now()").count(), 1);
+        assert!(
+            activate.find("check_activation_now()").unwrap()
+                < activate.find("Allowed if academic_key").unwrap()
+        );
         for head in [
             "    fn toggle_palette(",
             "    fn dispatch_palette_action(",
@@ -17679,6 +17743,8 @@ mod tests {
         assert!(on.contains("academic::set_current(self.academic)"));
         assert!(on.contains("self.arm_academic_timer(now)"));
         assert!(on.contains("self.sync_academic_tray()"));
+        assert!(on.contains("self.drop_overlay()"), "{on}");
+        assert!(on.contains("self.pending_preview = None"), "{on}");
         let clear = body_between(&src, "    fn clear_academic(", "\n    }\n");
         assert!(clear.contains("KillTimer(Some(self.hwnd()), ACADEMIC_TIMER_ID)"));
         assert!(clear.contains("academic::set_current(self.academic)"));
@@ -17686,14 +17752,36 @@ mod tests {
         assert!(timer.find("KillTimer").unwrap() < timer.find("reevaluate_academic").unwrap());
         // The message loop reaches the handler, and a modal window kills the
         // timer instead of letting it repeat.
-        assert!(src.contains("app.on_academic_timer(hwnd)"));
-        assert!(src.contains("msg == WM_TIMER && wparam.0 == ACADEMIC_TIMER_ID"));
+        let arm = body_between(&src, "        WM_TIMER => {", "\n        }\n");
+        assert!(arm.contains("wparam.0 == ACADEMIC_TIMER_ID"), "{arm}");
+        assert!(arm.contains("app.on_academic_timer(hwnd)"), "{arm}");
+        let modal = body_between(
+            &src,
+            "        if msg == WM_TIMER && wparam.0 == ACADEMIC_TIMER_ID {",
+            "\n        }\n",
+        );
+        assert!(
+            modal.contains("KillTimer(Some(hwnd), ACADEMIC_TIMER_ID)"),
+            "{modal}"
+        );
+        assert!(modal.contains("PAUSE_REEVALUATE_PENDING"), "{modal}");
         // The worker runs through a one-provider chain per call, so the
         // Offline guard, the send preview and the usage count all apply.
         let worker = body_between(&src, "fn academic_worker(", "\n}\n");
         assert!(worker.contains("Chain::new(vec![provider])"));
         assert!(worker.contains("complete_parsed_with_fallback_attributed"));
         assert!(worker.contains("run_basic") && worker.contains("run_advanced"));
+    }
+
+    /// Academic mode: only an answer card is dismissed by the key; every
+    /// other phase runs the round.
+    #[test]
+    fn academic_key_dismisses_only_an_answer_card() {
+        use super::academic_key_dismisses;
+        use crate::keypress::Phase;
+        assert!(academic_key_dismisses(Phase::Answer));
+        assert!(!academic_key_dismisses(Phase::Other));
+        assert!(!academic_key_dismisses(Phase::Looking { early: false }));
     }
 
     /// Every `SetTimer` id used on the main window must be distinct: two

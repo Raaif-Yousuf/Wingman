@@ -502,6 +502,9 @@ pub enum AcademicOutcome {
         by: Side,
         reason: String,
     },
+    /// Advanced, the user cancelled at the egress preview of the checker's
+    /// call. Not a failure: the answer stands, unchecked.
+    NotChecked { answer: Answer, by: Side },
     /// Nothing could be answered.
     Failed { reason: String },
 }
@@ -591,6 +594,12 @@ pub fn run_advanced(
         let check = match ask_check(&chk, image_png, &answer, &mut call) {
             Ok(c) => c,
             Err(e) => {
+                if e.downcast_ref::<crate::provider::SendCancelled>().is_some() {
+                    return AcademicOutcome::NotChecked {
+                        answer,
+                        by: primary,
+                    };
+                }
                 return AcademicOutcome::CheckFailed {
                     answer,
                     by: primary,
@@ -688,6 +697,13 @@ pub fn card_text(outcome: &AcademicOutcome) -> (String, String) {
                 answer.headline,
                 checker.friendly(),
                 check.correct_answer
+            ),
+        ),
+        AcademicOutcome::NotChecked { answer, .. } => (
+            answer.headline.clone(),
+            format!(
+                "{}\nNot checked: you did not send it to the second provider.",
+                with_verdict(answer)
             ),
         ),
         AcademicOutcome::CheckFailed { answer, reason, .. } => (
@@ -1288,6 +1304,38 @@ mod tests {
     }
 
     #[test]
+    fn a_cancel_at_the_checker_preview_is_not_a_failed_check() {
+        let (out, _) = run(1, Some(second()), |_, chk| {
+            if chk {
+                Err(anyhow::Error::new(crate::provider::SendCancelled))
+            } else {
+                Ok(answer_json("4"))
+            }
+        });
+        assert!(
+            matches!(&out, AcademicOutcome::NotChecked { answer, .. } if answer.headline == "4"),
+            "{out:?}"
+        );
+        let (headline, detail) = card_text(&out);
+        assert_eq!(headline, "4");
+        assert!(detail.contains("Not checked: you did not send it to the second provider."));
+        assert!(!detail.contains("failed"), "{detail}");
+    }
+
+    #[test]
+    fn a_checker_error_that_is_not_a_cancel_stays_a_failed_check() {
+        let (out, _) = run(1, Some(second()), |_, chk| {
+            if chk {
+                anyhow::bail!("HTTP 500")
+            } else {
+                Ok(answer_json("4"))
+            }
+        });
+        let (_, detail) = card_text(&out);
+        assert!(detail.contains("The check failed: "), "{detail}");
+    }
+
+    #[test]
     fn a_primary_error_in_round_zero_is_a_failure() {
         let (out, log) = run(1, Some(second()), |_, _| anyhow::bail!("no key"));
         assert_eq!(log.len(), 1);
@@ -1404,9 +1452,13 @@ mod tests {
                 checker: second(),
             },
             AcademicOutcome::CheckFailed {
-                answer: a,
+                answer: a.clone(),
                 by: primary(),
                 reason: em.into(),
+            },
+            AcademicOutcome::NotChecked {
+                answer: a.clone(),
+                by: primary(),
             },
             AcademicOutcome::Failed { reason: em.into() },
         ];
