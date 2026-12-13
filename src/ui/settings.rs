@@ -17,25 +17,33 @@
 //! foreground or closes (`WM_APP_SETTINGS_LEFT`), and the writer's answer
 //! returns to it (`WM_APP_CONFIG_WRITTEN`).
 //!
-//! Save no longer returns a `Config`. It sends only the fields the user changed
-//! (`config_writer::diff` of the config the window opened with against the
-//! form) to the `settings-writer` thread, which patches them onto the file as it
-//! is on disk now, so a hand edit made meanwhile survives, and then closes the
-//! window. This module never touches the disk or the network on the UI thread.
+//! **Changes apply at once** (#875): there is no Save and no Cancel. A checkbox
+//! or a list applies when it changes, a text or number box when Enter is pressed
+//! or the box is left, the text size slider when it is released. Each change is
+//! one field (`settings_commit::Field`): `commit_field` works out what that field
+//! changed (`settings_commit::plan`), hands it to the `settings-writer` thread
+//! through the owner window, and the thread patches that key onto the file as it
+//! is on disk now, so a hand edit made meanwhile survives. The writer's answer
+//! comes back (`note_write_result`): the status line says "Saved: Card corner"
+//! with an Undo button, or why it was not saved, and the control goes back to the
+//! value that is on disk. A window left with a row still failed puts up one card
+//! (`WM_APP_SETTINGS_LEFT`'s `wparam` is the count). Coming back to the window
+//! reads the file again, on a worker thread, and shows a hand edit in every row
+//! that is not being typed in. This module never touches the disk or the network
+//! on the UI thread.
 //!
 //! The window has a left navigation rail and five pages (#872): General,
 //! Models, Privacy, Actions and Advanced. Every control is created once, tagged
 //! with its page, and the rail shows one page's controls and hides the rest, so
 //! a hidden page is out of the Tab order and the accessibility tree. Ctrl+1 to
 //! Ctrl+5, Ctrl+PageUp and Ctrl+PageDown change the page from anywhere, F6
-//! moves between the rail and the page. Save and Cancel are still pinned under
-//! the pages and still send every touched field at once.
+//! moves between the rail and the page. The status line and Undo are pinned under
+//! the pages.
 //!
-//! The General page's Mode row and Pause and Resume buttons act at once, not on
-//! Save (#873): they post `WM_APP_SETTINGS_COMMAND` to the owner, which runs the
+//! The General page's Mode row and Pause and Resume buttons act at once (#873): they post `WM_APP_SETTINGS_COMMAND` to the owner, which runs the
 //! tray's own `set_mode`, `pause_for` and `resume`. The app calls [`sync_live`]
 //! after any change, so the controls follow the tray and the pause key too. The
-//! pause shortcut is staged and saved like the other two.
+//! pause shortcut is applied like the other two.
 //!
 //! Notes for the integrating app:
 //! - If a settings window is already open, `open` brings it to the front and
@@ -47,16 +55,19 @@
 //!   a newly focused control into view, and takes a captured shortcut
 //!   (`WM_APP_LEARNED`, posted to the main window) while a Change is pending.
 //!   It is one atomic load when no window is open.
-//! - **Theme**: this window is always drawn with the stock (light) system
-//!   control appearance, regardless of the OS light/dark setting. Unlike
-//!   `card.rs` (which paints its own surface and can safely follow
-//!   `AppsUseLightTheme`), a real dark mode for *native* controls (edit,
-//!   combo, button, trackbar) needs per-control owner-draw or
-//!   `SetWindowTheme("DarkMode_Explorer", ..)` plus `WM_CTLCOLOR*` brushes,
-//!   and even then list/combo popups and the trackbar thumb stay
-//!   light-on-light or otherwise inconsistent. Per the design note that a
-//!   correct light window beats a broken half-dark one, this module does
-//!   not attempt it.
+//! - **Theme** (#582): a real window is still drawn with the stock (light)
+//!   system control appearance, whatever the OS light/dark setting is. Dark is
+//!   being built slice by slice (spec `2026-10-16-settings-dark-and-high-
+//!   contrast-design.md`) and stays off for users, behind
+//!   `settings_theme::SETTINGS_DARK_ENABLED`, until every control follows it:
+//!   a correct light window beats a half-dark one. So far the title bar, the
+//!   window face, the labels, the text boxes, the rail, the footer divider,
+//!   the push buttons and the checkboxes (`settings_buttons`, drawn from
+//!   `NM_CUSTOMDRAW`), the combo boxes (`settings_combo`) and the trackbar
+//!   (`settings_trackbar`, also `NM_CUSTOMDRAW`) follow the theme; the
+//!   scrollbar is still stock. `edit_style` resolves the theme once per change
+//!   and everything else reads it. The UI gallery forces a theme
+//!   (`--ui-gallery --theme`), which bypasses the gate.
 //!
 //! Fields intentionally not exposed here:
 //! - `providers.openai.models` / `providers.anthropic.models` (the list
@@ -69,8 +80,7 @@
 //!   and the captured chord comes back as `WM_APP_LEARNED`, posted to the main
 //!   window. [`pre_dispatch`] takes that message off the queue itself
 //!   (`take_learned`) while a Change is pending, so the app never sees it as a
-//!   rebind. The new chord is only staged in the window and saved with
-//!   everything else on Save.
+//!   rebind. The new chord is applied at once, like every other field.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -122,6 +132,7 @@ use crate::hotkey::{
 use crate::provider::ollama_admin::{self, GpuStatus, ListenerKind, OllamaHealth};
 use crate::provider::ollama_gpu_fix;
 use crate::provider::DEFAULT_PROMPT;
+use crate::ui::settings_commit::{self as commit, Field};
 use crate::ui::settings_models::{self, Slot};
 
 // ---------------------------------------------------------------------------
@@ -161,30 +172,19 @@ fn open_impl(instance: HINSTANCE, owner: HWND, config: &Config, class: &str, liv
     inner.owner = owner;
     inner.owns_itself = true;
     let owner_raw = owner.0 as isize;
-    // What the FILE held when the window opened, defaults for keys it does not
-    // spell out. The running config is not that (a tray change not yet written,
-    // a default never written), and comparing with it refuses a save that
-    // touched nothing by hand. Tests do not read the real file (rule 9).
-    let file_baseline = if live {
-        crate::config::Config::path()
-            .ok()
-            .and_then(|p| crate::config_writer::file_baseline(&p))
-    } else {
-        None
-    };
-    inner.save_sink = Some(Box::new(move |original: &Config, edited: &Config| {
-        let changes = crate::config_writer::diff(original, edited).map_err(|e| format!("{e:#}"))?;
-        // A list changed here replaces the whole list in the file, so it is
-        // written only if the file's list is still the one this window opened
-        // with; a hand edit of a sibling entry is not silently dropped.
-        let changes = crate::config_writer::guard_whole_values(
-            changes,
-            file_baseline.as_ref().unwrap_or(original),
-        )
-        .map_err(|e| format!("{e:#}"))?;
+    // What the FILE held when the window opened is read on a worker once the
+    // window exists (#1105, `start_open_read`): the running config is not that
+    // (a tray change not yet written, a default never written), and comparing
+    // with it refuses a save that touched nothing by hand. Tests do not read
+    // the real file (rule 9).
+    if live {
+        inner.file_path = crate::config::Config::path().ok();
+    }
+    inner.save_sink = Some(Box::new(move |label, changes, original, edited| {
         crate::app::post_settings_save(
             owner_raw,
             crate::app::SettingsSave {
+                label: label.to_string(),
                 changes,
                 original: original.clone(),
                 edited: edited.clone(),
@@ -194,7 +194,7 @@ fn open_impl(instance: HINSTANCE, owner: HWND, config: &Config, class: &str, liv
     let raw = Box::into_raw(inner);
 
     let class_name = wide_z(class);
-    let title = wide_z("Wingman settings");
+    let title = wide_z(SETTINGS_TITLE);
     // See `FREED_BY_WINDOW`: forget a stale answer before creating.
     FREED_BY_WINDOW.with(|c| c.set(0));
 
@@ -277,8 +277,28 @@ fn open_impl(instance: HINSTANCE, owner: HWND, config: &Config, class: &str, liv
     inner_ref.dpi = dpi;
     let built = build_ui_recorded(hwnd, instance, dpi, inner_ref.font, config, client_h_dp);
     inner_ref.adopt(built);
+    // #582: the dark buttons and checkboxes need common controls v6, which the
+    // exe's manifest asks for (#807). A debug run of the real window says so
+    // when it is missing; a release build just keeps the stock paint.
+    #[cfg(debug_assertions)]
+    if let Some(box_) = get_dlg_item(hwnd, ID_AUTOSTART) {
+        debug_assert!(
+            crate::ui::settings_theme::button_is_common_controls_v6(box_),
+            "Settings buttons are not common controls v6: is assets/app.manifest embedded?"
+        );
+    }
     sync_card_display_enabled(hwnd);
     if live {
+        // #1105: the file's baseline and the Run key are read off the UI thread;
+        // the Start with Windows box is unchecked until its worker answers.
+        start_open_read(inner_ref);
+        // The box cannot be clicked until the Run key has been read.
+        if let Some(box_) = get_dlg_item(hwnd, ID_AUTOSTART) {
+            unsafe {
+                let _ = EnableWindow(box_, false);
+            }
+        }
+        start_autostart(inner_ref, AutostartJob::Read);
         // #527, #568: the Ollama status and button arrive later, off the UI
         // thread; the group says "Checking Ollama..." until then.
         spawn_ollama_status_probe(
@@ -288,6 +308,7 @@ fn open_impl(instance: HINSTANCE, owner: HWND, config: &Config, class: &str, liv
             inner_ref.ollama_status.clone(),
             inner_ref.alive.clone(),
         );
+        start_checking_animation(inner_ref, crate::ui::card::client_area_animation_enabled());
         // #183: the model list arrives later, off the UI thread.
         spawn_ollama_models_fetch(
             hwnd,
@@ -430,16 +451,31 @@ thread_local! {
 static OPEN_HWND: AtomicIsize = AtomicIsize::new(0);
 
 /// The command Enter triggers when `ctrl_id` has focus (#342): a focused
-/// push button other than Save is pressed (Enter on Cancel cancels, on the
-/// prompt toggle toggles); anywhere else Enter saves.
+/// push button is pressed (Enter on Undo undoes, on the prompt toggle toggles);
+/// anywhere else Enter applies the box it is in (#875).
 fn enter_command(ctrl_id: i32) -> i32 {
     match ctrl_id {
-        ID_CANCEL | ID_PROMPT_TOGGLE | ID_RESET_PROMPT | ID_OLLAMA_LINK | ID_CHANGE_PRIMARY
-        | ID_CHANGE_SECONDARY | ID_CHANGE_PAUSE | ID_PAUSE_BUTTON | ID_RESUME_BUTTON
-        | ID_PULL_BUTTON | ID_OPEN_CONFIG => ctrl_id,
+        ID_UNDO
+        | ID_PROMPT_TOGGLE
+        | ID_RESET_PROMPT
+        | ID_OLLAMA_LINK
+        | ID_CHANGE_PRIMARY
+        | ID_CHANGE_SECONDARY
+        | ID_CHANGE_PAUSE
+        | ID_PAUSE_BUTTON
+        | ID_RESUME_BUTTON
+        | ID_PULL_BUTTON
+        | ID_OPEN_CONFIG
+        | ID_OPEN_ACTIONS
+        | ID_IMPORT_ACTION
+        | ID_EXPORT_ACTION
+        | ID_ADD_PROVIDER
+        | ID_OPENAI_SHOW_KEY
+        | ID_ANTHROPIC_SHOW_KEY
+        | ID_GEMINI_SHOW_KEY => ctrl_id,
         // #635: Enter in the Pull model box starts the pull.
         ID_PULL_NAME => ID_PULL_BUTTON,
-        _ => ID_SAVE,
+        _ => ID_APPLY_FOCUSED,
     }
 }
 
@@ -467,11 +503,13 @@ unsafe fn handle_key(hwnd: HWND, msg: &MSG, prompt_edit: HWND) -> bool {
         // #345: while a Change is pending, Esc cancels that, not the whole
         // window. (The hook normally swallows this Esc and reports it as a
         // captured key instead; see `judge_learned`.)
+        // #875: otherwise Esc puts back the text being typed, or closes the
+        // window when there is none (`escape_pressed`).
         if !cancel_learning_if_active(hwnd) {
             let _ = PostMessageW(
                 Some(hwnd),
                 WM_COMMAND,
-                WPARAM(ID_CANCEL as usize),
+                WPARAM(ID_ESCAPE as usize),
                 LPARAM(0),
             );
         }
@@ -574,8 +612,10 @@ unsafe fn prompt_edit_of(hwnd: HWND) -> HWND {
 }
 
 /// Tells the owner window that Settings lost the foreground or closed, so what
-/// waited for it can be shown. A window with no owner (the tests') says nothing.
-fn tell_owner_left(owner: HWND) {
+/// waited for it can be shown. `unsaved` is how many rows were still failed when
+/// the window closed (0 when it only lost the foreground): the owner puts up one
+/// card for them. A window with no owner (the tests') says nothing.
+fn tell_owner_left(owner: HWND, unsaved: usize) {
     if owner.0.is_null() {
         return;
     }
@@ -583,7 +623,7 @@ fn tell_owner_left(owner: HWND) {
         let _ = PostMessageW(
             Some(owner),
             crate::app::WM_APP_SETTINGS_LEFT,
-            WPARAM(0),
+            WPARAM(unsaved),
             LPARAM(0),
         );
     }
@@ -694,6 +734,9 @@ struct SettingsInner {
     ollama_fix: bool,
     /// #527: the Ollama status probe's result, filled by its worker.
     ollama_status: OllamaStatusSlot,
+    /// #828: the dot frame of the "Checking Ollama" cue; `Some` only while the
+    /// check runs and the cue's timer is set.
+    checking_frame: Option<usize>,
     /// #183: the pulled-model list the background fetch reports into.
     ollama_tags: OllamaTags,
     /// #380: the cloud providers' live model lists, filled the same way.
@@ -730,26 +773,131 @@ struct SettingsInner {
     /// `WM_NCDESTROY` and owns the `OPEN_HWND` guard. The tests' windows are
     /// reclaimed by the test and leave both alone.
     owns_itself: bool,
-    /// Where Save sends the edit: in production the writer thread (see `open`).
-    /// `None` in the tests' windows, which only record `result`.
+    /// Where a commit sends its change: in production the owner window, which
+    /// hands it to the writer thread (see `open`). `None` in the tests' windows.
     save_sink: Option<SaveSink>,
+    /// #875: the file as this window last saw it (defaults for keys it does not
+    /// spell out). A whole value (the provider order) is checked against it, so a
+    /// hand edit of the same list is never written over. `original` is what the
+    /// window believes is applied; this is what it believes the file holds.
+    baseline: Config,
+    /// #875: the writes in flight, the rows that failed and what Undo does.
+    tracker: commit::Tracker,
+    /// Whether the Undo button shows (the latest change was saved).
+    undo_shown: bool,
+    /// Set once the window is closing: nothing is committed from then on.
+    closing: bool,
+    /// The window is not the active one (`WM_ACTIVATE` inactive): a key box that
+    /// loses the focus for that reason is not applied.
+    deactivated: bool,
+    /// The key box that lost the focus while the window was deactivated and has
+    /// not been applied: applied on close if nothing applied it sooner.
+    deferred_key: Option<Field>,
+    /// #876: the typed keys waiting on their vendor, and what to say when the
+    /// write of a checked key is answered.
+    key_checks: commit::KeyChecks,
+    key_notes: commit::KeyNotes,
+    /// #876: how a typed key is asked of its vendor. The real request, except
+    /// in the tests, which put a fake behind it.
+    key_seams: KeySeams,
+    /// #875: the file's path and the modified time the window last read, so
+    /// coming back to the window reads it again only when it moved. `None` in the
+    /// tests' windows (rule 9: they never read the real file).
+    file_path: Option<std::path::PathBuf>,
+    file_mtime: Option<std::time::SystemTime>,
+    /// A re-read of the file is running on its worker.
+    refreshing: bool,
+    /// The worker's answer, taken by `WM_SETTINGS_REFRESH`.
+    refresh_slot: RefreshSlot,
+    /// #1105: the open-time read of the file runs on a worker; its answer is
+    /// taken by `WM_SETTINGS_OPENED`.
+    open_slot: OpenSlot,
+    /// A commit or Undo has moved `baseline` since the window opened.
+    wrote: bool,
+    /// #1105: the Start with Windows worker. One job at a time; a click that
+    /// comes while one runs sets `autostart_again`.
+    autostart_busy: bool,
+    autostart_again: bool,
+    autostart_slot: AutostartSlot,
+    autostart_seams: AutostartSeams,
+    /// #1152: the Actions page's worker (the file check, the list to export),
+    /// one at a time, and the actions its Export menu offers.
+    actions_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    actions_slot: ActionsSlot,
+    export_choices: Vec<(String, String)>,
     /// #345: the hotkeys as edited in this window. Starts as the original's
-    /// and only reaches the returned config on Save.
+    /// and is applied at once when a chord is learned.
     hotkeys: Hotkeys,
     /// #345: the slot a pending Change is waiting on a key for.
     learning: Option<usize>,
     /// #345: the `(slot, chord)` last warned about, so pressing the same
     /// conflicting chord again confirms it (same flow as the tray's).
     pending_conflict: Option<(usize, Chord)>,
-    /// The config the last Save produced; `None` until then and on
-    /// Cancel/close.
-    result: Option<Config>,
 }
 
-/// Takes the config the window opened with and the one Save built, and hands
-/// the difference to whatever persists it. An `Err` is a plain sentence and
-/// keeps the window open.
-type SaveSink = Box<dyn Fn(&Config, &Config) -> Result<(), String>>;
+/// Takes one commit: what the field is called, the keys to patch onto the file,
+/// the config before it and the config with it (from which a changed API key is
+/// worked out). An `Err` is a plain sentence for the row.
+type SaveSink = Box<
+    dyn Fn(&str, Vec<crate::config_writer::FieldChange>, &Config, &Config) -> Result<(), String>,
+>;
+
+/// What a typed key's check reads from outside the window, so the tests can put
+/// a fake vendor and a chosen mode behind them (rule 9: no real network, no
+/// process-wide mode shared between parallel tests).
+#[derive(Clone, Copy)]
+struct KeySeams {
+    /// Asks a vendor about a key. Runs on a worker thread.
+    check: fn(crate::provider::model_list::Vendor, &str) -> crate::provider::model_list::KeyCheck,
+    /// The mode now.
+    mode: fn() -> crate::mode::Mode,
+    /// The full model list, for a check whose first page was not all of it.
+    fetch_all: fn(crate::provider::model_list::Vendor, &str) -> anyhow::Result<Vec<String>>,
+    /// Starts the check's worker thread (#1140: a test makes it fail).
+    spawn: fn(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+    /// #1130: tells the app a key saved on close was refused, as a card. Args:
+    /// the owner window, the headline, the detail. True when it was posted.
+    late_card: fn(isize, String, String) -> bool,
+}
+
+/// The real worker thread of a key check.
+fn spawn_key_check_thread(job: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("settings-key-check".into())
+        .spawn(job)
+        .map(|_| ())
+}
+
+impl KeySeams {
+    #[cfg(not(test))]
+    const REAL: KeySeams = KeySeams {
+        check: crate::provider::model_list::check_key,
+        mode: crate::mode::current,
+        fetch_all: crate::provider::model_list::fetch,
+        spawn: spawn_key_check_thread,
+        late_card: crate::app::post_late_key_refusal,
+    };
+
+    /// In a test build a window never reaches a vendor, whichever test made it:
+    /// the check finds nothing out, in Auto mode.
+    #[cfg(test)]
+    const REAL: KeySeams = KeySeams {
+        check: |_, _| crate::provider::model_list::KeyCheck::Unchecked,
+        mode: || crate::mode::Mode::Auto,
+        fetch_all: |_, _| Err(anyhow::anyhow!("no network in tests")),
+        spawn: spawn_key_check_thread,
+        late_card: crate::app::post_late_key_refusal,
+    };
+}
+
+/// What the re-read of the file found: its modified time and what it parsed to.
+struct Refreshed {
+    mtime: Option<std::time::SystemTime>,
+    /// `None` when the file had not moved, or could not be read as settings.
+    config: Option<Config>,
+}
+
+type RefreshSlot = std::sync::Arc<std::sync::Mutex<Option<Refreshed>>>;
 
 // Counts the `SettingsInner` values dropped on this thread, so a test can tell
 // a double free from a single one. Per thread on purpose: many other tests
@@ -792,6 +940,7 @@ impl SettingsInner {
             ollama_link_shown: false,
             ollama_fix: false,
             ollama_status: Default::default(),
+            checking_frame: None,
             ollama_tags: Default::default(),
             cloud_models: Default::default(),
             cloud_sync: Default::default(),
@@ -805,10 +954,31 @@ impl SettingsInner {
             owner: HWND(std::ptr::null_mut()),
             owns_itself: false,
             save_sink: None,
+            baseline: original.clone(),
+            tracker: Default::default(),
+            undo_shown: false,
+            closing: false,
+            deactivated: false,
+            deferred_key: None,
+            key_checks: Default::default(),
+            key_notes: Default::default(),
+            key_seams: KeySeams::REAL,
+            file_path: None,
+            file_mtime: None,
+            refreshing: false,
+            refresh_slot: Default::default(),
+            open_slot: Default::default(),
+            wrote: false,
+            autostart_busy: false,
+            autostart_again: false,
+            autostart_slot: Default::default(),
+            autostart_seams: AutostartSeams::REAL,
+            actions_busy: Default::default(),
+            actions_slot: Default::default(),
+            export_choices: Vec::new(),
             learning: None,
             pending_conflict: None,
             original,
-            result: None,
         }
     }
 
@@ -847,10 +1017,32 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         run_pause_menu(hwnd);
         return LRESULT(0);
     }
+    if msg == WM_EXPORT_MENU {
+        run_export_menu(hwnd);
+        return LRESULT(0);
+    }
+    // #582: the footer buttons (Undo, Reset) draw from the tokens in dark.
+    if msg == windows::Win32::UI::WindowsAndMessaging::WM_NOTIFY {
+        if let Some(answer) = answer_button_draw(hwnd, lparam) {
+            return answer;
+        }
+    }
     let inner = &mut *ptr;
 
     match msg {
         WM_CLOSE => {
+            // #875: nothing waits for a Save, so the box being typed in is
+            // applied first. A destroyed window does not reliably send
+            // `EN_KILLFOCUS`.
+            commit_focused(inner);
+            // A key box that lost the focus to a deactivation (alt-tab) was held
+            // back; closing is the last chance. A key that fits is applied, one
+            // that does not becomes a failed row, which the close card counts.
+            if let Some(field) = inner.deferred_key.take() {
+                commit_field(inner, field);
+            }
+            save_checking_keys_unchecked(inner);
+            inner.closing = true;
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
@@ -862,6 +1054,36 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_HSCROLL => {
             update_text_scale_label(hwnd);
+            // #875: the label follows the drag; the size is applied on release.
+            if (wparam.0 & 0xFFFF) as u32 == TB_ENDTRACK {
+                commit_field(inner, Field::TextScale);
+            }
+            LRESULT(0)
+        }
+        // #875: the app's answer for a write (sent, not posted: it is answered
+        // at once with whether the row took it).
+        WM_SETTINGS_WRITE_RESULT => {
+            let answer = &*(lparam.0 as *const WriteAnswer);
+            LRESULT(on_write_result(inner, answer) as isize)
+        }
+        // #875: the worker re-read the file after the window was activated.
+        WM_SETTINGS_REFRESH => {
+            take_refresh(inner);
+            LRESULT(0)
+        }
+        // #1105: the Start with Windows worker answered.
+        WM_SETTINGS_AUTOSTART => {
+            take_autostart(inner);
+            LRESULT(0)
+        }
+        // #1152: the Actions page's worker answered.
+        WM_SETTINGS_ACTIONS => {
+            take_actions(inner);
+            LRESULT(0)
+        }
+        // #1105: the worker read the file the window opened on.
+        WM_SETTINGS_OPENED => {
+            take_open_read(inner);
             LRESULT(0)
         }
         // #872: the rail draws itself through us.
@@ -883,12 +1105,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
         }
         // The rail's background is the window's, not the list box's white.
-        WM_CTLCOLORLISTBOX => LRESULT(
-            windows::Win32::Graphics::Gdi::GetSysColorBrush(
-                windows::Win32::Graphics::Gdi::COLOR_3DFACE,
-            )
-            .0 as isize,
-        ),
+        WM_CTLCOLORLISTBOX => LRESULT(face_brush_now().0 as isize),
+        // #582: the title bar follows the theme from the first frame.
+        windows::Win32::UI::WindowsAndMessaging::WM_CREATE => {
+            apply_title_bar(hwnd);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        // #582: the window's own face and the labels on it (the status line),
+        // where Settings paints them (dark). Otherwise the class brush and the
+        // default colours, as before.
+        windows::Win32::UI::WindowsAndMessaging::WM_ERASEBKGND if edit_style().paints_face => {
+            erase_with_face(hwnd, wparam)
+        }
+        windows::Win32::UI::WindowsAndMessaging::WM_CTLCOLORSTATIC if edit_style().paints_face => {
+            answer_label_colors(windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut c_void))
+        }
         WM_SETTINGS_PAGE => {
             handle_page_request(inner, wparam.0, lparam.0);
             LRESULT(0)
@@ -898,6 +1129,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_OLLAMA_STATUS => {
+            stop_checking_animation(inner);
             let section = inner.ollama_status.lock().ok().and_then(|g| g.clone());
             if let Some(section) = section {
                 apply_ollama_section(inner, &section);
@@ -918,6 +1150,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     .take()
                     .map(|name| resolve_pulled_name(&models, &name));
                 apply_ollama_models(hwnd, &models, prefer.as_deref());
+                // #875: a model just pulled is picked in the box, so it is
+                // applied like any pick (no Save to carry it).
+                if prefer.is_some() {
+                    commit_field(inner, Field::OllamaModel);
+                }
             }
             LRESULT(0)
         }
@@ -946,6 +1183,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             LRESULT(0)
         }
+        // #876: a vendor answered for a typed key.
+        WM_KEY_CHECKED => {
+            if let Some((generation, verdict)) = commit::decode_verdict(lparam.0) {
+                on_key_checked(inner, wparam.0, generation, verdict);
+            }
+            LRESULT(0)
+        }
         // The gallery's simulated DPI stays whatever monitor this is.
         #[cfg(any(test, debug_assertions))]
         WM_DPICHANGED if forced_dpi().is_some() => LRESULT(0),
@@ -958,17 +1202,32 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             // in another app would otherwise be captured as the new shortcut.
             stop_learning(inner);
             set_hotkey_status(inner.hwnd, "Cancelled. The shortcut is unchanged.");
-            tell_owner_left(inner.owner);
+            inner.deactivated = true;
+            tell_owner_left(inner.owner, 0);
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         // #871: losing the foreground releases whatever waited for it (a
-        // finished request's card, a press of the Wingman key).
+        // finished request's card, a press of the Wingman key). Set before the
+        // default handling takes the focus away, so a key box losing it for this
+        // reason is not applied.
         WM_ACTIVATE if (wparam.0 & 0xFFFF) == 0 => {
-            tell_owner_left(inner.owner);
+            inner.deactivated = true;
+            tell_owner_left(inner.owner, 0);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        // #875: coming back to the window, read the file again (on a worker)
+        // so a hand edit made meanwhile shows in the rows nobody is typing in.
+        WM_ACTIVATE => {
+            inner.deactivated = false;
+            start_refresh(inner);
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_TIMER if wparam.0 == LEARN_TIMER_ID => {
             learn_timed_out(inner);
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == CHECK_TIMER_ID => {
+            tick_checking_animation(inner);
             LRESULT(0)
         }
         // #934: the text box colours (and the accent in them) are read once
@@ -977,22 +1236,41 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         | windows::Win32::UI::WindowsAndMessaging::WM_SYSCOLORCHANGE
         | windows::Win32::UI::WindowsAndMessaging::WM_THEMECHANGED
         | WM_DWMCOLORIZATIONCOLORCHANGED_MSG => {
+            // #582: the erase repaints the painted face, so it is only asked
+            // for when the face was painted before or is now (light does not
+            // flicker more than it did).
+            let was_painted = edit_style().paints_face;
             invalidate_edit_style();
             invalidate_rail_style();
+            // The one owner of the theme resolves it again here; the title
+            // bar follows.
+            apply_title_bar(hwnd);
+            if let Ok(body) = GetDlgItem(Some(hwnd), ID_BODY) {
+                apply_body_scrollbar_theme(body);
+            }
+            let erase = if was_painted || edit_style().paints_face {
+                windows::Win32::Graphics::Gdi::RDW_ERASE
+            } else {
+                Default::default()
+            };
             let _ = RedrawWindow(
                 Some(hwnd),
                 None,
                 None,
                 windows::Win32::Graphics::Gdi::RDW_FRAME
                     | RDW_INVALIDATE
+                    | erase
                     | windows::Win32::Graphics::Gdi::RDW_ALLCHILDREN,
             );
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_DESTROY => {
+            clear_accessible_names(hwnd);
             invalidate_edit_style();
             invalidate_rail_style();
+            inner.closing = true;
             inner.alive.store(false, Ordering::SeqCst);
+            stop_checking_animation(inner);
             if inner.owns_itself {
                 OPEN_HWND.store(0, Ordering::SeqCst);
             }
@@ -1017,7 +1295,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 // queued for the main window, which would take it as a rebind.
                 // Free it unused.
                 drain_learned_messages();
-                tell_owner_left(inner.owner);
+                // #876: a key still being checked that the close did not save
+                // (a plain destroy, or its answer was already on the way) is
+                // not written, and that is told like any other row left unsaved.
+                for vendor in inner.key_checks.take_pending() {
+                    if let Some(field) = key_field_of(vendor) {
+                        inner.tracker.fail(field, commit::KEY_UNFINISHED);
+                    }
+                }
+                // A row still failed is told once, as a card (rule 7): inline
+                // is all a window being typed in can show.
+                tell_owner_left(inner.owner, inner.tracker.failed_count());
             }
             LRESULT(0)
         }
@@ -1039,81 +1327,39 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 }
 
 fn handle_command(inner: &mut SettingsInner, id: i32, notify: u32) {
-    // #585: a key typed but not saved yet still fetches its model list once
-    // the user leaves the field.
+    // #585: a key typed but not applied yet still fetches its model list once
+    // the user leaves the field. Leaving it applies it too (#875).
     if let Some(index) = typed_key_vendor(id, notify) {
-        fetch_for_typed_key(inner, index);
+        // A box the window lost because it was deactivated (alt-tab) keeps its
+        // text: a half-typed key must not be stored. Enter and moving to another
+        // control of Settings apply it.
+        // No early model-list fetch here: the deferred commit's key check brings
+        // the list, so the key is not sent twice.
+        if inner.deactivated {
+            inner.deferred_key = commit_trigger(id, notify);
+            return;
+        }
+        if let Some(field) = commit_trigger(id, notify) {
+            commit_field(inner, field);
+        }
+        // A key sent to its vendor to be checked brings the model list with the
+        // answer: no second request.
+        if !inner.key_checks.is_pending(index) {
+            fetch_for_typed_key(inner, index);
+        }
         return;
     }
+    // #1143: a combo whose list opens is no longer under the pointer.
+    if notify == windows::Win32::UI::WindowsAndMessaging::CBN_DROPDOWN {
+        if let Some(combo) = get_dlg_item(inner.hwnd, id) {
+            end_combo_hover(combo);
+        }
+    }
     match id {
-        ID_SAVE => {
-            // #566: Save would close the window and silently stop the pull.
-            if inner.pull_cancel.is_some() {
-                if let Some(msg) = get_dlg_item(inner.hwnd, ID_VALIDATION_MESSAGE) {
-                    set_text(msg, "A pull is running. Stop it first.");
-                }
-                return;
-            }
-            let raw = read_raw_form(inner);
-            // #344: an invalid numeric field must not be silently kept at
-            // its old value -- reject the Save, keep the window open, focus
-            // the bad field and say what is wrong inline (rule 7: never a
-            // dialog box). `config.toml` is never touched in this branch.
-            if let Some(invalid) = find_invalid_numeric_field(&raw) {
-                if let Some(msg) = get_dlg_item(inner.hwnd, ID_VALIDATION_MESSAGE) {
-                    set_text(msg, invalid.message());
-                }
-                focus_and_select_field(inner, invalid.control_id());
-                return;
-            }
-            if let Some(msg) = get_dlg_item(inner.hwnd, ID_VALIDATION_MESSAGE) {
-                // Back to the standing hint (#778), not blank.
-                set_text(msg, &env_key_hint(&env_hint_vars()));
-            }
-
-            // Autostart is registry state rather than a Config field, so it is
-            // applied here instead of riding along in the returned Config.
-            // Only written when it actually changed, to avoid rewriting the
-            // Run key on every Save.
-            let want = checkbox_checked(inner.hwnd, ID_AUTOSTART);
-            if want != crate::autostart::is_enabled() {
-                // Rule 7: a failed registry write must not end in "Settings
-                // saved". Say so here, show the real state, keep the window.
-                if crate::autostart::set_enabled(want).is_err() {
-                    if let Some(msg) = get_dlg_item(inner.hwnd, ID_VALIDATION_MESSAGE) {
-                        set_text(msg, autostart_failure_message());
-                    }
-                    if let Some(box_) = get_dlg_item(inner.hwnd, ID_AUTOSTART) {
-                        set_checkbox(box_, crate::autostart::is_enabled());
-                    }
-                    return;
-                }
-            }
-            let edited = finalize_config(inner, &raw);
-            // Only the fields that differ from what this window opened with go
-            // on, patched onto the file as it is now (#871), so a hand edit
-            // made while the window was open (#851's concern) is never undone.
-            if let Some(sink) = &inner.save_sink {
-                if let Err(reason) = sink(&inner.original, &edited) {
-                    // Rule 7: say so inline and keep the window, never a
-                    // dialog or a silent no-op.
-                    if let Some(msg) = get_dlg_item(inner.hwnd, ID_VALIDATION_MESSAGE) {
-                        set_text(msg, &format!("Could not save: {reason}"));
-                    }
-                    return;
-                }
-            }
-            inner.result = Some(edited);
-            unsafe {
-                let _ = DestroyWindow(inner.hwnd);
-            }
-        }
-        ID_CANCEL => {
-            inner.result = None;
-            unsafe {
-                let _ = DestroyWindow(inner.hwnd);
-            }
-        }
+        ID_UNDO if notify == BN_CLICKED => undo_last(inner),
+        // Enter in a box (#875): apply it.
+        ID_APPLY_FOCUSED => commit_focused(inner),
+        ID_ESCAPE => escape_pressed(inner),
         // #872: the rail picked a page (a click, an arrow key, Home or End).
         ID_RAIL if notify == LBN_SELCHANGE => {
             let picked = unsafe { SendMessageW(inner.rail, LB_GETCURSEL, None, None).0 };
@@ -1133,6 +1379,18 @@ fn handle_command(inner: &mut SettingsInner, id: i32, notify: u32) {
             }
         }
         ID_OPEN_CONFIG if notify == BN_CLICKED => open_config_file(inner),
+        ID_OPEN_ACTIONS if notify == BN_CLICKED => start_actions_job(inner, ActionsJob::Open),
+        ID_IMPORT_ACTION if notify == BN_CLICKED => {
+            send_command(inner, crate::app::SettingsCommand::ImportAction)
+        }
+        ID_EXPORT_ACTION if notify == BN_CLICKED => {
+            // Like the Pause button: a pending Change would eat the menu's keys.
+            if inner.learning.is_some() {
+                stop_learning(inner);
+                set_hotkey_status(inner.hwnd, "Cancelled. The shortcut is unchanged.");
+            }
+            start_actions_job(inner, ActionsJob::Export)
+        }
         ID_PULL_BUTTON if notify == BN_CLICKED => on_pull_button(inner),
         ID_RESET_PROMPT => {
             set_text(inner.prompt_edit, &prompt_to_edit(DEFAULT_PROMPT));
@@ -1184,6 +1442,13 @@ fn handle_command(inner: &mut SettingsInner, id: i32, notify: u32) {
         }
         _ => {}
     }
+    // #875: a change in a control is applied at once, after whatever the control
+    // does for the window itself (the arms above).
+    if let Some(field) = commit_trigger(id, notify) {
+        commit_field(inner, field);
+    } else if id == ID_RESET_PROMPT && notify == BN_CLICKED {
+        commit_field(inner, Field::Prompt);
+    }
 }
 
 fn toggle_password(hwnd: HWND, checkbox_id: i32, edit_id: i32) {
@@ -1199,31 +1464,12 @@ fn toggle_password(hwnd: HWND, checkbox_id: i32, edit_id: i32) {
     }
 }
 
-/// #344: sets keyboard focus on the named control and selects its whole
-/// contents, so the user can just start typing over the bad value. For any
-/// plain `WC_EDIT` control (e.g. `ID_CARD_SECONDS`). `ID_MAX_EDGE` became a
-/// `CBS_DROPDOWNLIST` combo in #341 (no free-typed text, so it can no longer
-/// actually reach this function with an invalid value from the real UI, only
-/// from a direct unit-test call) -- `EM_SETSEL` on a `CBS_DROPDOWNLIST`
-/// combo with no editable text portion is simply a no-op, so no special case
-/// is needed here any more.
-fn focus_and_select_field(inner: &mut SettingsInner, id: i32) {
-    let Some(ctrl) = get_dlg_item(inner.hwnd, id) else {
-        return;
-    };
-    unsafe {
-        // A control on a hidden page cannot take focus: show its page first.
-        if let Some(page) = inner
-            .children
-            .iter()
-            .find(|c| c.hwnd == ctrl)
-            .and_then(|c| c.page)
-        {
-            show_page(inner, page);
-        }
-        let _ = SetFocus(Some(ctrl));
-        SendMessageW(ctrl, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1isize)));
-    }
+/// The Settings window's title (#828).
+const SETTINGS_TITLE: &str = "Wingman Settings";
+
+/// #828: the text scale as a percent ("125%"), the way Windows words it.
+fn text_scale_label(scale: f32) -> String {
+    format!("{}%", (clamp_text_scale(scale) * 100.0).round() as i32)
 }
 
 fn update_text_scale_label(hwnd: HWND) {
@@ -1235,7 +1481,1321 @@ fn update_text_scale_label(hwnd: HWND) {
     };
     let pos = unsafe { SendMessageW(track, TBM_GETPOS, None, None).0 as i32 };
     let scale = clamp_text_scale(pos as f32 / 100.0);
-    set_text(label, &format!("{scale:.2}x"));
+    set_text(label, &text_scale_label(scale));
+}
+
+// ---------------------------------------------------------------------------
+// Instant apply (#875)
+// ---------------------------------------------------------------------------
+// A change in the window is one field. `commit_field` reads the form, asks
+// `settings_commit::plan` what that field changed, and sends it through the sink
+// (the owner window, then the writer thread). Nothing here reads or writes the
+// file: the answer comes back through `note_write_result`.
+
+/// What a control edits, or `None` for one that is not a setting (a label, a
+/// button, the rail). The three shortcuts are changed by their Change buttons,
+/// which start a capture rather than apply anything, so they are not here.
+fn field_of_control(id: i32) -> Option<Field> {
+    Some(match id {
+        ID_ACTIVE_PROVIDER => Field::ActiveProvider,
+        ID_OPENAI_KEY => Field::OpenAiKey,
+        ID_OPENAI_MODEL => Field::OpenAiModel,
+        ID_OPENAI_EFFORT => Field::OpenAiEffort,
+        ID_ANTHROPIC_KEY => Field::AnthropicKey,
+        ID_ANTHROPIC_MODEL => Field::AnthropicModel,
+        ID_ANTHROPIC_EFFORT => Field::AnthropicEffort,
+        ID_GEMINI_KEY => Field::GeminiKey,
+        ID_GEMINI_MODEL => Field::GeminiModel,
+        ID_GEMINI_EFFORT => Field::GeminiEffort,
+        ID_OLLAMA_MODEL => Field::OllamaModel,
+        ID_KEY_MODE => Field::KeyMode,
+        ID_DOUBLE_PRESS => Field::DoublePressMs,
+        ID_CLICK_AWAY => Field::ClickAway,
+        ID_AUTOSTART => Field::Autostart,
+        ID_CARD_SECONDS => Field::CardSeconds,
+        ID_TEXT_SCALE_TRACK => Field::TextScale,
+        ID_CARD_CORNER => Field::CardCorner,
+        ID_CARD_MONITOR => Field::CardMonitor,
+        ID_MAX_EDGE => Field::MaxEdge,
+        ID_MONITOR => Field::Monitor,
+        ID_REDACT => Field::Redact,
+        ID_REQUIRE_TICK_FOR => Field::RequireTickFor,
+        ID_PROMPT_EDIT => Field::Prompt,
+        _ => return None,
+    })
+}
+
+/// The control that shows `field`. For a shortcut that is its Change button.
+fn control_of_field(field: Field) -> i32 {
+    match field {
+        Field::ActiveProvider => ID_ACTIVE_PROVIDER,
+        Field::OpenAiKey => ID_OPENAI_KEY,
+        Field::OpenAiModel => ID_OPENAI_MODEL,
+        Field::OpenAiEffort => ID_OPENAI_EFFORT,
+        Field::AnthropicKey => ID_ANTHROPIC_KEY,
+        Field::AnthropicModel => ID_ANTHROPIC_MODEL,
+        Field::AnthropicEffort => ID_ANTHROPIC_EFFORT,
+        Field::GeminiKey => ID_GEMINI_KEY,
+        Field::GeminiModel => ID_GEMINI_MODEL,
+        Field::GeminiEffort => ID_GEMINI_EFFORT,
+        Field::OllamaModel => ID_OLLAMA_MODEL,
+        Field::PrimaryKey => ID_CHANGE_PRIMARY,
+        Field::SecondaryKey => ID_CHANGE_SECONDARY,
+        Field::PauseKey => ID_CHANGE_PAUSE,
+        Field::KeyMode => ID_KEY_MODE,
+        Field::DoublePressMs => ID_DOUBLE_PRESS,
+        Field::ClickAway => ID_CLICK_AWAY,
+        Field::Autostart => ID_AUTOSTART,
+        Field::CardSeconds => ID_CARD_SECONDS,
+        Field::TextScale => ID_TEXT_SCALE_TRACK,
+        Field::CardCorner => ID_CARD_CORNER,
+        Field::CardMonitor => ID_CARD_MONITOR,
+        Field::MaxEdge => ID_MAX_EDGE,
+        Field::Monitor => ID_MONITOR,
+        Field::Redact => ID_REDACT,
+        Field::RequireTickFor => ID_REQUIRE_TICK_FOR,
+        Field::Prompt => ID_PROMPT_EDIT,
+    }
+}
+
+/// When a field is applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Trigger {
+    /// A list pick (`CBN_SELCHANGE`).
+    Select,
+    /// A checkbox click (`BN_CLICKED`).
+    Click,
+    /// A box left (`EN_KILLFOCUS`) or Enter in it.
+    Leave,
+    /// The slider let go (`TB_ENDTRACK`).
+    Release,
+    /// A learned chord (`handle_learned`).
+    Capture,
+}
+
+fn trigger_of(field: Field) -> Trigger {
+    match field {
+        _ if field.is_text_box() => Trigger::Leave,
+        Field::Autostart | Field::Redact | Field::ClickAway => Trigger::Click,
+        Field::TextScale => Trigger::Release,
+        Field::PrimaryKey | Field::SecondaryKey | Field::PauseKey => Trigger::Capture,
+        _ => Trigger::Select,
+    }
+}
+
+/// The field a control's notification applies, if it is the kind that applies it.
+/// Never a keystroke: a box applies when it is left or Enter is pressed, so a
+/// half-typed number is never written.
+fn commit_trigger(id: i32, notify: u32) -> Option<Field> {
+    let field = field_of_control(id)?;
+    let fires = match trigger_of(field) {
+        Trigger::Select => notify == CBN_SELCHANGE,
+        Trigger::Click => notify == BN_CLICKED,
+        Trigger::Leave => notify == EN_KILLFOCUS,
+        Trigger::Release | Trigger::Capture => false,
+    };
+    fires.then_some(field)
+}
+
+/// Applies the box that has the keyboard focus, if it is a setting: Enter, and
+/// closing the window.
+fn commit_focused(inner: &mut SettingsInner) {
+    let focus = unsafe { GetFocus() };
+    if focus.0.is_null() {
+        return;
+    }
+    let id = unsafe { GetDlgCtrlID(focus) };
+    if let Some(field) = field_of_control(id) {
+        commit_field(inner, field);
+    }
+}
+
+/// The text a field is validated on, from the form.
+fn raw_text(raw: &RawForm, field: Field) -> &str {
+    match field {
+        Field::CardSeconds => &raw.card_seconds_text,
+        Field::DoublePressMs => &raw.double_press_text,
+        _ => "",
+    }
+}
+
+/// Why a typed API key is not stored, or `None`: it has the wrong shape for its
+/// vendor (#678). Only a key that differs from the applied one is checked, so the
+/// mask, the unreadable-key placeholder and a cleared box are left alone. What
+/// the vendor says about a well-shaped key is `start_key_check`'s.
+fn key_refusal(applied: &Config, field: Field, raw: &RawForm) -> Option<&'static str> {
+    let (index, text, applied_key, why) = match field {
+        Field::OpenAiKey => (
+            0,
+            &raw.openai_key,
+            &applied.providers.openai.api_key,
+            "That does not look like an OpenAI key. It starts with sk-.",
+        ),
+        Field::AnthropicKey => (
+            1,
+            &raw.anthropic_key,
+            &applied.providers.anthropic.api_key,
+            "That does not look like an Anthropic key. It starts with sk-ant-.",
+        ),
+        Field::GeminiKey => (
+            2,
+            &raw.gemini_key,
+            &applied.providers.gemini.api_key,
+            "That does not look like a Gemini key. It starts with AIza.",
+        ),
+        _ => return None,
+    };
+    let key = resolve_key_field(applied_key, text);
+    if key == *applied_key || key.trim().is_empty() || key_fits_vendor(index, &key) {
+        return None;
+    }
+    Some(why)
+}
+
+/// Puts the status line's text up, and shows or hides Undo with it.
+fn set_status(inner: &mut SettingsInner, text: &str, undo: bool) {
+    say(inner.hwnd, ID_VALIDATION_MESSAGE, text);
+    set_undo_shown(inner, undo);
+}
+
+/// Sets the words of a status line (the footer's, or the shortcut line) and
+/// raises a live region change on it, so a screen reader announces "Saved:
+/// Card corner" and every error without the focus moving (#781, #877). A
+/// static is a plain, enabled control, which is what the event needs.
+fn say(hwnd: HWND, id: i32, text: &str) {
+    use windows::Win32::UI::Accessibility::NotifyWinEvent;
+    use windows::Win32::UI::WindowsAndMessaging::EVENT_OBJECT_LIVEREGIONCHANGED;
+    const OBJID_CLIENT: i32 = -4;
+    let Some(line) = get_dlg_item(hwnd, id) else {
+        return;
+    };
+    set_text(line, text);
+    unsafe { NotifyWinEvent(EVENT_OBJECT_LIVEREGIONCHANGED, line, OBJID_CLIENT, 0) };
+}
+
+fn set_undo_shown(inner: &mut SettingsInner, shown: bool) {
+    if inner.undo_shown == shown {
+        return;
+    }
+    inner.undo_shown = shown;
+    let Some(button) = get_dlg_item(inner.hwnd, ID_UNDO) else {
+        return;
+    };
+    unsafe {
+        // A button that goes away with the keyboard focus on it would strand the
+        // focus: the rail is always there.
+        if !shown && GetFocus() == button && !inner.rail.0.is_null() {
+            let _ = SetFocus(Some(inner.rail));
+        }
+        let _ = ShowWindow(button, if shown { SW_SHOW } else { SW_HIDE });
+    }
+}
+
+/// Applies one field: what it changed goes to the writer, the window's picture
+/// of what is applied moves on at once, and the answer decides the status line.
+fn commit_field(inner: &mut SettingsInner, field: Field) {
+    if inner.closing {
+        return;
+    }
+    if field == Field::Autostart {
+        commit_autostart(inner);
+        return;
+    }
+    if inner.deferred_key == Some(field) {
+        inner.deferred_key = None;
+    }
+    let raw = read_raw_form(inner);
+    let refused = commit::invalid(field, raw_text(&raw, field))
+        .or_else(|| key_refusal(&inner.original, field, &raw));
+    if let Some(why) = refused {
+        // Not written, and the text stays for fixing. The row is failed, so the
+        // next commit's status line does not hide it and closing counts it. The
+        // focus is left alone: moving it from here would send another box its
+        // `EN_KILLFOCUS` in the middle of this one.
+        inner.tracker.fail(field, why);
+        set_status(inner, &commit::invalid_line(field.label(), why), false);
+        return;
+    }
+    let mut note = None;
+    // Pause is deliberately not consulted: this is a read-only GET of something
+    // the user typed, like the model-list fetch Settings already makes.
+    if let Some(index) = field.key_vendor() {
+        if let Some(key) = typed_key_to_check(&inner.original, index, &raw) {
+            match commit::key_step((inner.key_seams.mode)()) {
+                commit::KeyStep::Check => {
+                    start_key_check(inner, field, index, key);
+                    return;
+                }
+                commit::KeyStep::SaveWithNote(text) => note = Some(text),
+            }
+        }
+    }
+    apply_field(inner, field, &raw, note);
+}
+
+/// The key typed in vendor `index`'s box when it is a new, non-empty one: the
+/// only kind that is asked of its vendor. The mask, the unreadable-key
+/// placeholder and a cleared box are not.
+fn typed_key_to_check(applied: &Config, index: usize, raw: &RawForm) -> Option<String> {
+    let (applied_key, typed) = match index {
+        0 => (&applied.providers.openai.api_key, &raw.openai_key),
+        1 => (&applied.providers.anthropic.api_key, &raw.anthropic_key),
+        _ => (&applied.providers.gemini.api_key, &raw.gemini_key),
+    };
+    let key = resolve_key_field(applied_key, typed);
+    let key = key.trim();
+    (!key.is_empty() && key != applied_key.trim() && key != crate::config::UNREADABLE_KEY_MARKER)
+        .then(|| key.to_string())
+}
+
+/// The key box of vendor `index`.
+fn key_field_of(index: usize) -> Option<Field> {
+    match index {
+        0 => Some(Field::OpenAiKey),
+        1 => Some(Field::AnthropicKey),
+        2 => Some(Field::GeminiKey),
+        _ => None,
+    }
+}
+
+/// Asks the vendor about a typed key on a worker thread (the UI thread hosts the
+/// keyboard hook and never waits on the network). The row says so; the answer
+/// comes back as `WM_KEY_CHECKED`, and only then is the key written. Nothing
+/// runs once the answer is in.
+fn start_key_check(inner: &mut SettingsInner, field: Field, index: usize, key: String) {
+    let Some(generation) = inner.key_checks.begin(index, &key) else {
+        // This very key is already out for checking.
+        return;
+    };
+    // A fresh attempt: an earlier refusal of this row no longer stands.
+    inner.tracker.clear_failed(field);
+    set_status(inner, commit::CHECKING_LINE, false);
+    let vendor = CLOUD_VENDORS[index];
+    let check = inner.key_seams.check;
+    let fetch_all = inner.key_seams.fetch_all;
+    // The list that comes with the answer replaces a slower list fetch's.
+    let mine = inner.cloud_sync.generation[index].fetch_add(1, Ordering::SeqCst) + 1;
+    let slots = inner.cloud_models.clone();
+    let sync = inner.cloud_sync.clone();
+    let alive = inner.alive.clone();
+    let hwnd_raw = inner.hwnd.0 as isize;
+    let owner_raw = inner.owner.0 as isize;
+    let late_card = inner.key_seams.late_card;
+    // This check's claim: the close and this worker settle its answer once.
+    let claim = inner
+        .key_checks
+        .claim_of(index)
+        .unwrap_or_else(commit::new_claim);
+    let job = move || {
+        use crate::provider::model_list::KeyCheck;
+        let mut full_list_owed = false;
+        let verdict = match check(vendor, &key) {
+            KeyCheck::Accepted(ids, complete) => {
+                // A first page that is not the whole list is not stored: the
+                // dropdown would keep it, and the key would count as fetched.
+                full_list_owed = !complete;
+                if complete && store_fetched_list(&slots, &sync, index, mine, &key, ids) {
+                    post_while_open(&alive, || unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(hwnd_raw as *mut c_void)),
+                            WM_CLOUD_MODELS,
+                            WPARAM(index),
+                            LPARAM(0),
+                        );
+                    });
+                }
+                commit::KeyVerdict::Accepted
+            }
+            KeyCheck::Rejected => commit::KeyVerdict::Rejected,
+            KeyCheck::Unchecked => {
+                // No key text and no error text: the report is pasted into
+                // public issues. The egress log has the failure.
+                crate::diagnostics::note_warning(&format!(
+                    "Key check for {} could not finish: saving the key unchecked",
+                    vendor.tag()
+                ));
+                commit::KeyVerdict::Unchecked
+            }
+        };
+        // #1130: the answer is the window's unless the close already saved
+        // this very key unchecked; then a refusal is told in a card by the app.
+        if commit::worker_claims(&claim) {
+            post_while_open(&alive, || unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd_raw as *mut c_void)),
+                    WM_KEY_CHECKED,
+                    WPARAM(index),
+                    LPARAM(commit::encode_verdict(generation, verdict)),
+                );
+            });
+        }
+        if commit::late_refusal(verdict, commit::closed_saved(&claim)) {
+            let (headline, detail) = commit::late_refusal_card(index);
+            let _ = late_card(owner_raw, headline, detail);
+        }
+        // The verdict is out; now the rest of a list that goes on, which the
+        // check did not wait for (#1140).
+        if full_list_owed {
+            if let Ok(ids) = fetch_all(vendor, &key) {
+                if store_fetched_list(&slots, &sync, index, mine, &key, ids) {
+                    post_while_open(&alive, || unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(hwnd_raw as *mut c_void)),
+                            WM_CLOUD_MODELS,
+                            WPARAM(index),
+                            LPARAM(0),
+                        );
+                    });
+                }
+            }
+        }
+    };
+    if (inner.key_seams.spawn)(Box::new(job)).is_err() {
+        // No worker, so no answer would ever come and the row would say
+        // "Checking key..." for good (#1140). Settle it as a check that could
+        // not finish: the key is saved with the "not checked" note.
+        crate::diagnostics::note_warning(&format!(
+            "Key check for {} could not start: saving the key unchecked",
+            vendor.tag()
+        ));
+        on_key_checked(inner, index, generation, commit::KeyVerdict::Unchecked);
+    }
+}
+
+/// A vendor answered for a typed key. A refusal keeps the text for fixing and
+/// fails the row; anything else writes the key through the same path an
+/// unchecked field takes, with the status line saying how far the check got. An
+/// answer for a key replaced or edited since is ignored.
+fn on_key_checked(
+    inner: &mut SettingsInner,
+    index: usize,
+    generation: u64,
+    verdict: commit::KeyVerdict,
+) {
+    let Some(field) = key_field_of(index) else {
+        return;
+    };
+    if inner.closing {
+        return;
+    }
+    let raw = read_raw_form(inner);
+    let typed = match index {
+        0 => resolve_key_field(&inner.original.providers.openai.api_key, &raw.openai_key),
+        1 => resolve_key_field(
+            &inner.original.providers.anthropic.api_key,
+            &raw.anthropic_key,
+        ),
+        _ => resolve_key_field(&inner.original.providers.gemini.api_key, &raw.gemini_key),
+    };
+    if !inner.key_checks.finish(index, generation, &typed) {
+        // Replaced or retyped: the newer key has its own check, or none yet and
+        // commits when it is left. Only the "Checking" line is taken down.
+        if !inner.key_checks.is_pending(index) && status_is(inner.hwnd, commit::CHECKING_LINE) {
+            set_status(inner, "", false);
+        }
+        return;
+    }
+    if commit::verdict_blocks(verdict) {
+        let why = commit::rejected_reason(index);
+        inner.tracker.fail(field, &why);
+        set_status(inner, &commit::invalid_line(field.label(), &why), false);
+        return;
+    }
+    apply_field(inner, field, &raw, commit::verdict_note(verdict));
+}
+
+/// #1130: closing while a typed key is still out for checking saves that key
+/// unchecked, as a check that could not finish does (only a refusal blocks a
+/// key), so it is not lost. The check's claim decides who tells the user what
+/// the vendor says: the worker (a refusal after this is a card, `late_refusal`)
+/// or the window (the answer was already posted).
+fn save_checking_keys_unchecked(inner: &mut SettingsInner) {
+    for (index, key, claim) in inner.key_checks.snapshot() {
+        let Some(field) = key_field_of(index) else {
+            continue;
+        };
+        // The worker answered already: its message is on the way to a closing
+        // window, so the key is left to the destroy, which counts it as unsaved.
+        if !commit::close_claims(&claim) {
+            continue;
+        }
+        inner.key_checks.forget(index);
+        // From here the worker sees the window is gone.
+        inner.alive.store(false, Ordering::SeqCst);
+        let mut raw = read_raw_form(inner);
+        match index {
+            0 => raw.openai_key = key,
+            1 => raw.anthropic_key = key,
+            _ => raw.gemini_key = key,
+        }
+        apply_field(
+            inner,
+            field,
+            &raw,
+            commit::verdict_note(commit::KeyVerdict::Unchecked),
+        );
+    }
+}
+
+/// Whether the status line shows exactly `text`.
+fn status_is(hwnd: HWND, text: &str) -> bool {
+    get_dlg_item(hwnd, ID_VALIDATION_MESSAGE).is_some_and(|line| get_text(line) == text)
+}
+
+/// Writes what `field` changed: the part of a commit after the field is known to
+/// be valid and, for a key, checked. `note` is what the status line says once the
+/// write is saved, in place of "Saved: <field>".
+fn apply_field(inner: &mut SettingsInner, field: Field, raw: &RawForm, note: Option<&'static str>) {
+    let edited = finalize_config(inner, raw);
+    let plan = match commit::plan(field, &inner.baseline, &inner.original, &edited) {
+        Ok(Some(plan)) => plan,
+        Ok(None) => {
+            // Nothing changed: the value in the box is the applied one, so a
+            // row that was failed for a bad entry is fine again. A box shows the
+            // applied text again, so stray spaces or a blank do not linger.
+            inner.tracker.clear_failed(field);
+            if field.is_text_box() {
+                let applied = inner.original.clone();
+                show_field(inner, field, &applied);
+            }
+            return;
+        }
+        Err(why) => {
+            fail_row(inner, field, &why);
+            return;
+        }
+    };
+    let sent = match &inner.save_sink {
+        Some(sink) => sink(
+            field.label(),
+            plan.changes.clone(),
+            &inner.original,
+            &plan.original,
+        ),
+        None => Ok(()),
+    };
+    if let Err(reason) = sent {
+        fail_row(inner, field, &reason);
+        return;
+    }
+    inner.wrote = true;
+    inner.tracker.begin(commit::InFlight {
+        field,
+        undoing: false,
+        before_original: std::mem::replace(&mut inner.original, plan.original),
+        before_baseline: std::mem::replace(&mut inner.baseline, plan.baseline),
+    });
+    inner.tracker.clear_failed(field);
+    if field.key_vendor().is_some() {
+        inner.key_notes.push(field, note);
+    }
+    // Undo covers the latest change, and never a key.
+    inner.tracker.undo = (!plan.key_changed).then(|| commit::UndoSlot {
+        field,
+        what: commit::UndoWhat::Config {
+            restore: plan.undo.clone(),
+        },
+    });
+    set_undo_shown(inner, false);
+    // The box shows what is applied: a key as its mask, a number as it parsed.
+    if field.key_vendor().is_some() || field.is_text_box() {
+        let applied = inner.original.clone();
+        show_field(inner, field, &applied);
+    }
+    if field == Field::ActiveProvider {
+        unsafe { sync_models_flow(inner) };
+    }
+}
+
+/// Why a Start with Windows change failed (#777): the registry would not take it.
+const AUTOSTART_FAILED: &str = "Windows did not allow the change.";
+
+/// What a Start with Windows worker is asked to do (#1105).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AutostartJob {
+    /// Only read the Run key (the window just opened, or a row is shown again).
+    Read,
+    /// The user clicked the box: make the key say this.
+    Set(bool),
+    /// Undo: put the key back to this.
+    Undo(bool),
+}
+
+/// What the worker found. `now` is the key as it stands after the job, which is
+/// what the checkbox shows whatever happened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AutostartAnswer {
+    was: bool,
+    now: bool,
+    failed: bool,
+    changed: bool,
+}
+
+struct AutostartDone {
+    job: AutostartJob,
+    answer: AutostartAnswer,
+}
+
+/// The Run key behind two function pointers, so the tests put a fake there
+/// (rule 9: no test touches the real key).
+#[derive(Clone, Copy)]
+struct AutostartSeams {
+    is_enabled: fn() -> bool,
+    set_enabled: fn(bool) -> anyhow::Result<()>,
+}
+
+impl AutostartSeams {
+    #[cfg(not(test))]
+    const REAL: AutostartSeams = AutostartSeams {
+        is_enabled: crate::autostart::is_enabled,
+        set_enabled: crate::autostart::set_enabled,
+    };
+
+    /// In a test build no window reaches the real Run key.
+    #[cfg(test)]
+    const REAL: AutostartSeams = AutostartSeams {
+        is_enabled: || false,
+        set_enabled: |_| Ok(()),
+    };
+}
+
+type AutostartSlot = std::sync::Arc<std::sync::Mutex<Option<AutostartDone>>>;
+
+/// The worker's whole job. A write that changes nothing is skipped. The answer
+/// carries the key as it stands afterwards, read back, so a refused or half
+/// applied write never leaves the box showing something untrue.
+fn run_autostart(job: AutostartJob, seams: AutostartSeams) -> AutostartAnswer {
+    let was = (seams.is_enabled)();
+    let want = match job {
+        AutostartJob::Read => None,
+        AutostartJob::Set(want) | AutostartJob::Undo(want) => Some(want),
+    };
+    let Some(want) = want.filter(|w| *w != was) else {
+        return AutostartAnswer {
+            was,
+            now: was,
+            failed: false,
+            changed: false,
+        };
+    };
+    let wrote = (seams.set_enabled)(want);
+    let now = (seams.is_enabled)();
+    let failed = wrote.is_err() || now != want;
+    AutostartAnswer {
+        was,
+        now,
+        failed,
+        changed: !failed,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AutostartVerdict {
+    /// Nothing to say: a read, or a click that changed nothing.
+    Quiet,
+    Saved {
+        was: bool,
+    },
+    Undone,
+    Failed,
+}
+
+fn autostart_verdict(job: AutostartJob, answer: &AutostartAnswer) -> AutostartVerdict {
+    match job {
+        AutostartJob::Read => AutostartVerdict::Quiet,
+        _ if answer.failed => AutostartVerdict::Failed,
+        AutostartJob::Set(_) if answer.changed => AutostartVerdict::Saved { was: answer.was },
+        AutostartJob::Undo(_) if answer.changed => AutostartVerdict::Undone,
+        _ => AutostartVerdict::Quiet,
+    }
+}
+
+/// Whether a job that arrives while another runs is remembered. Only a click
+/// is: it reads the box when its turn comes. A read is dropped (the running
+/// job's answer is as fresh), and it must never be run as a click, which
+/// would commit a placeholder box.
+fn queued_when_busy(job: AutostartJob) -> bool {
+    matches!(job, AutostartJob::Set(_))
+}
+
+/// Runs a Start with Windows job on a short worker and posts the answer back
+/// (#1105): the window's thread never touches the registry. One job runs at a
+/// time; a click that comes meanwhile is looked at when the answer lands.
+fn start_autostart(inner: &mut SettingsInner, job: AutostartJob) {
+    if inner.closing {
+        return;
+    }
+    if inner.autostart_busy {
+        if queued_when_busy(job) {
+            inner.autostart_again = true;
+        }
+        return;
+    }
+    inner.autostart_busy = true;
+    let slot = inner.autostart_slot.clone();
+    let alive = inner.alive.clone();
+    let hwnd = inner.hwnd.0 as isize;
+    let seams = inner.autostart_seams;
+    let spawned = std::thread::Builder::new()
+        .name("settings-autostart".into())
+        .spawn(move || {
+            let answer = run_autostart(job, seams);
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(AutostartDone { job, answer });
+            }
+            post_while_open(&alive, || unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd as *mut c_void)),
+                    WM_SETTINGS_AUTOSTART,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            });
+        });
+    if spawned.is_err() {
+        inner.autostart_busy = false;
+        if job == AutostartJob::Read {
+            // No answer will come: do not leave the box dead.
+            if let Some(box_) = get_dlg_item(inner.hwnd, ID_AUTOSTART) {
+                if !crate::portable::is_portable() {
+                    unsafe {
+                        let _ = EnableWindow(box_, true);
+                    }
+                }
+            }
+        } else {
+            // Rule 7: not started is a failed row, not a silent no-op.
+            inner.tracker.fail(Field::Autostart, AUTOSTART_FAILED);
+            set_status(
+                inner,
+                &commit::failed_line(Field::Autostart.label(), AUTOSTART_FAILED),
+                false,
+            );
+        }
+    }
+}
+
+/// Start with Windows is the registry's, not the file's: the click is handed to
+/// a worker, and the box shows what the key really says once it answers.
+fn commit_autostart(inner: &mut SettingsInner) {
+    let want = checkbox_checked(inner.hwnd, ID_AUTOSTART);
+    start_autostart(inner, AutostartJob::Set(want));
+}
+
+/// The worker's answer: the box follows the key, and the status line says what
+/// happened.
+fn take_autostart(inner: &mut SettingsInner) {
+    inner.autostart_busy = false;
+    let Some(done) = inner.autostart_slot.lock().ok().and_then(|mut g| g.take()) else {
+        return;
+    };
+    if inner.closing {
+        return;
+    }
+    // The first answer makes the box real: it was disabled until the Run key
+    // was read (portable mode keeps it disabled for good).
+    if !crate::portable::is_portable() {
+        if let Some(box_) = get_dlg_item(inner.hwnd, ID_AUTOSTART) {
+            unsafe {
+                let _ = EnableWindow(box_, true);
+            }
+        }
+    }
+    // Clicked again while the job ran (this is the retry after a failed or
+    // finished job): the box holds the newer wish, so it is not overwritten
+    // with this answer, and that wish is sent now as a fresh job.
+    if std::mem::take(&mut inner.autostart_again) {
+        commit_autostart(inner);
+    } else if let Some(box_) = get_dlg_item(inner.hwnd, ID_AUTOSTART) {
+        set_checkbox(box_, done.answer.now);
+    }
+    let label = Field::Autostart.label();
+    match autostart_verdict(done.job, &done.answer) {
+        AutostartVerdict::Quiet => {}
+        AutostartVerdict::Failed => {
+            inner.tracker.fail(Field::Autostart, AUTOSTART_FAILED);
+            set_status(inner, &commit::failed_line(label, AUTOSTART_FAILED), false);
+        }
+        AutostartVerdict::Saved { was } => {
+            inner.tracker.clear_failed(Field::Autostart);
+            inner.tracker.undo = Some(commit::UndoSlot {
+                field: Field::Autostart,
+                what: commit::UndoWhat::Autostart { was },
+            });
+            set_status(inner, &commit::saved_line(label), true);
+        }
+        AutostartVerdict::Undone => {
+            set_status(inner, &commit::undone_line(label), false);
+        }
+    }
+}
+
+/// What reading the file at open found (#1105).
+struct Opened {
+    baseline: Option<Config>,
+    mtime: Option<std::time::SystemTime>,
+}
+
+type OpenSlot = std::sync::Arc<std::sync::Mutex<Option<Opened>>>;
+
+/// Whether what the open-time read found may still replace the baseline: only
+/// while it is the truth. A write already moved the baseline, a re-read already
+/// took the file, or the window is going away.
+fn open_read_applies(
+    wrote: bool,
+    writes_in_flight: usize,
+    file_already_read: bool,
+    closing: bool,
+) -> bool {
+    !wrote && writes_in_flight == 0 && !file_already_read && !closing
+}
+
+/// Reads the file's baseline and modified time on a worker (#1105); the answer
+/// is `WM_SETTINGS_OPENED`. When it cannot be used the window keeps the running
+/// config as its baseline and the next activation re-reads the file.
+fn start_open_read(inner: &mut SettingsInner) {
+    let Some(path) = inner.file_path.clone() else {
+        return;
+    };
+    let slot = inner.open_slot.clone();
+    let alive = inner.alive.clone();
+    let hwnd = inner.hwnd.0 as isize;
+    let _ = std::thread::Builder::new()
+        .name("settings-open-read".into())
+        .spawn(move || {
+            let opened = Opened {
+                baseline: crate::config_writer::file_baseline(&path),
+                mtime: crate::config::file_mtime(&path),
+            };
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(opened);
+            }
+            post_while_open(&alive, || unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd as *mut c_void)),
+                    WM_SETTINGS_OPENED,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            });
+        });
+}
+
+fn take_open_read(inner: &mut SettingsInner) {
+    let Some(found) = inner.open_slot.lock().ok().and_then(|mut g| g.take()) else {
+        return;
+    };
+    if !open_read_applies(
+        inner.wrote,
+        inner.tracker.writes_in_flight(),
+        inner.file_mtime.is_some(),
+        inner.closing,
+    ) {
+        return;
+    }
+    if let Some(file) = found.baseline {
+        inner.baseline = file;
+    }
+    inner.file_mtime = found.mtime;
+}
+
+/// A field that could not be applied: the control goes back to what is applied,
+/// the row is failed, and the status line says why.
+fn fail_row(inner: &mut SettingsInner, field: Field, reason: &str) {
+    inner.tracker.fail(field, reason);
+    if inner
+        .tracker
+        .undo
+        .as_ref()
+        .is_some_and(|u| u.field == field)
+    {
+        inner.tracker.undo = None;
+    }
+    let applied = inner.original.clone();
+    show_field(inner, field, &applied);
+    set_status(inner, &commit::failed_line(field.label(), reason), false);
+}
+
+/// The app's answer for a write. Only a write this window sent counts; one from
+/// an earlier window is left for the app to say.
+struct WriteAnswer<'a> {
+    label: &'a str,
+    result: &'a Result<(), String>,
+}
+
+/// Tells the open window how a write it sent went. Returns whether a row took
+/// it: `false` when no window is open or the write was not this window's, so the
+/// app shows its own card instead (rule 7). UI thread only.
+pub fn note_write_result(label: &str, result: &Result<(), String>) -> bool {
+    let open = OPEN_HWND.load(Ordering::SeqCst);
+    if open == 0 {
+        return false;
+    }
+    let answer = WriteAnswer { label, result };
+    unsafe {
+        SendMessageW(
+            HWND(open as *mut c_void),
+            WM_SETTINGS_WRITE_RESULT,
+            None,
+            Some(LPARAM(&answer as *const WriteAnswer as isize)),
+        )
+        .0 != 0
+    }
+}
+
+fn on_write_result(inner: &mut SettingsInner, answer: &WriteAnswer) -> bool {
+    let Some(field) = Field::from_label(answer.label) else {
+        return false;
+    };
+    let Some(entry) = inner.tracker.finish(field) else {
+        return false;
+    };
+    // The note belongs to this write, saved or not.
+    let note = inner.key_notes.take(field);
+    match answer.result {
+        Ok(()) => {
+            inner.tracker.clear_failed(field);
+            if entry.undoing {
+                set_status(inner, &commit::undone_line(field.label()), false);
+            } else {
+                // Undo is offered only while this is still the latest change.
+                let latest = inner
+                    .tracker
+                    .undo
+                    .as_ref()
+                    .is_some_and(|u| u.field == field)
+                    && inner.tracker.writes_in_flight() == 0;
+                let line = note.map_or_else(|| commit::saved_line(field.label()), str::to_string);
+                set_status(inner, &line, latest);
+            }
+        }
+        Err(reason) => {
+            // The file still holds the old value: so does the window again,
+            // unless a newer write of the field is waiting. Then the window
+            // keeps the newer value, which may still save.
+            if !inner.tracker.settle_failed(&entry) {
+                if let Ok(back) = commit::copy_field(field, &entry.before_original, &inner.original)
+                {
+                    inner.original = back;
+                }
+                if let Ok(back) = commit::copy_field(field, &entry.before_baseline, &inner.baseline)
+                {
+                    inner.baseline = back;
+                }
+            }
+            let shown = commit::failure_reason(entry.undoing, reason);
+            fail_row(inner, field, &shown);
+        }
+    }
+    true
+}
+
+/// Undo: the latest change goes back through the same writer, and the control
+/// shows the old value at once.
+fn undo_last(inner: &mut SettingsInner) {
+    // A Start with Windows job is still running: its answer comes first, and
+    // Undo stays on offer until then.
+    if inner.autostart_busy
+        && inner
+            .tracker
+            .undo
+            .as_ref()
+            .is_some_and(|u| u.field == Field::Autostart)
+    {
+        return;
+    }
+    let Some(slot) = inner.tracker.undo.take() else {
+        set_undo_shown(inner, false);
+        return;
+    };
+    set_undo_shown(inner, false);
+    let field = slot.field;
+    match slot.what {
+        commit::UndoWhat::Autostart { was } => {
+            start_autostart(inner, AutostartJob::Undo(was));
+        }
+        commit::UndoWhat::Config { restore } => {
+            let restored = crate::config_writer::reapply(&inner.original, &restore)
+                .map_err(|e| format!("{e:#}"));
+            let baseline = crate::config_writer::reapply(&inner.baseline, &restore)
+                .map_err(|e| format!("{e:#}"));
+            let (Ok(restored), Ok(baseline)) = (restored, baseline) else {
+                fail_row(inner, field, "The old value could not be put back.");
+                return;
+            };
+            let sent = match &inner.save_sink {
+                Some(sink) => sink(field.label(), restore, &inner.original, &restored),
+                None => Ok(()),
+            };
+            if let Err(reason) = sent {
+                fail_row(inner, field, &reason);
+                return;
+            }
+            inner.wrote = true;
+            inner.tracker.begin(commit::InFlight {
+                field,
+                undoing: true,
+                before_original: std::mem::replace(&mut inner.original, restored),
+                before_baseline: std::mem::replace(&mut inner.baseline, baseline),
+            });
+            let shown = inner.original.clone();
+            show_field(inner, field, &shown);
+        }
+    }
+}
+
+/// Whether a text box holds something other than what is applied (so Esc has
+/// something to put back).
+fn text_pending(field: Field, text: &str, applied: &Config) -> bool {
+    match field {
+        Field::CardSeconds => text.trim() != applied.ui.card_seconds.to_string(),
+        Field::DoublePressMs => text.trim() != applied.hotkeys.double_press_ms.to_string(),
+        Field::Prompt => prompt_from_edit(text) != prompt_from_edit(&applied.ui.prompt),
+        Field::OpenAiKey => text != key_field_display(&applied.providers.openai.api_key),
+        Field::AnthropicKey => text != key_field_display(&applied.providers.anthropic.api_key),
+        Field::GeminiKey => text != key_field_display(&applied.providers.gemini.api_key),
+        _ => false,
+    }
+}
+
+/// Esc: with text typed in a box and not applied, puts the applied text back and
+/// stays; otherwise closes the window.
+fn escape_pressed(inner: &mut SettingsInner) {
+    escape_with(inner, unsafe { GetFocus() });
+}
+
+/// [`escape_pressed`] with the window that has the focus given.
+fn escape_with(inner: &mut SettingsInner, focus: HWND) {
+    let id = if focus.0.is_null() {
+        0
+    } else {
+        unsafe { GetDlgCtrlID(focus) }
+    };
+    if let Some(field) = field_of_control(id).filter(|f| f.is_text_box()) {
+        if text_pending(field, &get_text(focus), &inner.original) {
+            let applied = inner.original.clone();
+            show_field(inner, field, &applied);
+            // The bad or half-typed text is gone, so a row failed for it is fine.
+            if inner.tracker.failed(field).is_some() {
+                inner.tracker.clear_failed(field);
+                set_status(inner, "", false);
+            }
+            if inner.deferred_key == Some(field) {
+                inner.deferred_key = None;
+            }
+            return;
+        }
+    }
+    unsafe {
+        let _ = PostMessageW(Some(inner.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+}
+
+const CB_FINDSTRINGEXACT: u32 = 0x0158;
+const CB_GETCOUNT: u32 = 0x0146;
+const CB_GETLBTEXT: u32 = 0x0148;
+const CB_GETLBTEXTLEN: u32 = 0x0149;
+const CB_INSERTSTRING: u32 = 0x014A;
+
+/// Selects the item that is exactly `text`, adding it first when the list does
+/// not have it (a value written by hand that is not one of the presets).
+fn combo_show(hwnd: HWND, id: i32, text: &str) {
+    let Some(combo) = get_dlg_item(hwnd, id) else {
+        return;
+    };
+    let w = wide_z(text);
+    unsafe {
+        let at = SendMessageW(
+            combo,
+            CB_FINDSTRINGEXACT,
+            Some(WPARAM(usize::MAX)),
+            Some(LPARAM(w.as_ptr() as isize)),
+        )
+        .0;
+        if at >= 0 {
+            SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(at as usize)), None);
+        } else {
+            combo_add(combo, text);
+            let count = SendMessageW(combo, CB_GETCOUNT, None, None).0;
+            SendMessageW(
+                combo,
+                CB_SETCURSEL,
+                Some(WPARAM((count - 1).max(0) as usize)),
+                None,
+            );
+        }
+    }
+}
+
+/// Selects the Ollama model `model` in its box, whose items may carry a
+/// "(vision)" badge; adds it at the top, unbadged, when it is not pulled.
+fn combo_show_model(hwnd: HWND, id: i32, model: &str) {
+    let Some(combo) = get_dlg_item(hwnd, id) else {
+        return;
+    };
+    unsafe {
+        let count = SendMessageW(combo, CB_GETCOUNT, None, None).0.max(0) as usize;
+        for i in 0..count {
+            let len = SendMessageW(combo, CB_GETLBTEXTLEN, Some(WPARAM(i)), None).0;
+            if len < 0 {
+                continue;
+            }
+            let mut buf = vec![0u16; len as usize + 1];
+            SendMessageW(
+                combo,
+                CB_GETLBTEXT,
+                Some(WPARAM(i)),
+                Some(LPARAM(buf.as_mut_ptr() as isize)),
+            );
+            let item = String::from_utf16_lossy(&buf[..len as usize]);
+            if strip_vision_badge(&item) == model {
+                SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(i)), None);
+                return;
+            }
+        }
+        let w = wide_z(model);
+        SendMessageW(
+            combo,
+            CB_INSERTSTRING,
+            Some(WPARAM(0)),
+            Some(LPARAM(w.as_ptr() as isize)),
+        );
+        SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(0)), None);
+    }
+}
+
+/// Shows `field` as `cfg` has it: the way a failed write puts a control back, a
+/// hand edit reaches a row, and Undo shows the old value. No notification is
+/// sent by any of these calls, so nothing echoes back as a new change.
+fn show_field(inner: &mut SettingsInner, field: Field, cfg: &Config) {
+    let hwnd = inner.hwnd;
+    let p = &cfg.providers;
+    match field {
+        Field::ActiveProvider => {
+            if let Some(combo) = get_dlg_item(hwnd, ID_ACTIVE_PROVIDER) {
+                combo_select_index(combo, combo_index_for_order(&p.order));
+            }
+            unsafe { sync_models_flow(inner) };
+        }
+        Field::OpenAiKey => set_key_box(hwnd, ID_OPENAI_KEY, &p.openai.api_key),
+        Field::AnthropicKey => set_key_box(hwnd, ID_ANTHROPIC_KEY, &p.anthropic.api_key),
+        Field::GeminiKey => set_key_box(hwnd, ID_GEMINI_KEY, &p.gemini.api_key),
+        Field::OpenAiModel => combo_show(hwnd, ID_OPENAI_MODEL, &p.openai.model),
+        Field::AnthropicModel => combo_show(hwnd, ID_ANTHROPIC_MODEL, &p.anthropic.model),
+        Field::GeminiModel => {
+            combo_show(hwnd, ID_GEMINI_MODEL, &p.gemini.model);
+            sync_gemini_thinking_enabled(hwnd);
+        }
+        Field::OpenAiEffort => {
+            combo_show(hwnd, ID_OPENAI_EFFORT, &effort_display(&p.openai.effort))
+        }
+        Field::AnthropicEffort => combo_show(
+            hwnd,
+            ID_ANTHROPIC_EFFORT,
+            &effort_display(&p.anthropic.effort),
+        ),
+        Field::GeminiEffort => {
+            combo_show(hwnd, ID_GEMINI_EFFORT, &effort_display(&p.gemini.effort))
+        }
+        Field::OllamaModel => combo_show_model(hwnd, ID_OLLAMA_MODEL, &p.ollama.model),
+        Field::PrimaryKey => {
+            inner.hotkeys.primary = cfg.hotkeys.primary;
+            set_hotkey_labels(hwnd, &inner.hotkeys);
+        }
+        Field::SecondaryKey => {
+            inner.hotkeys.secondary = cfg.hotkeys.secondary;
+            set_hotkey_labels(hwnd, &inner.hotkeys);
+        }
+        Field::PauseKey => {
+            inner.hotkeys.pause = cfg.hotkeys.pause;
+            set_hotkey_labels(hwnd, &inner.hotkeys);
+        }
+        Field::KeyMode => combo_show(
+            hwnd,
+            ID_KEY_MODE,
+            key_mode_label(cfg.hotkeys.key_mode_value()),
+        ),
+        Field::DoublePressMs => {
+            if let Some(edit) = get_dlg_item(hwnd, ID_DOUBLE_PRESS) {
+                set_text(edit, &cfg.hotkeys.double_press_ms.to_string());
+            }
+        }
+        Field::ClickAway => {
+            if let Some(box_) = get_dlg_item(hwnd, ID_CLICK_AWAY) {
+                set_checkbox(box_, cfg.options.click_away_dismiss);
+            }
+        }
+        Field::Autostart => start_autostart(inner, AutostartJob::Read),
+        Field::CardSeconds => {
+            if let Some(edit) = get_dlg_item(hwnd, ID_CARD_SECONDS) {
+                set_text(edit, &cfg.ui.card_seconds.to_string());
+            }
+        }
+        Field::TextScale => {
+            if let Some(track) = get_dlg_item(hwnd, ID_TEXT_SCALE_TRACK) {
+                let pos = (clamp_text_scale(cfg.ui.text_scale) * 100.0).round() as isize;
+                unsafe {
+                    SendMessageW(track, TBM_SETPOS, Some(WPARAM(1)), Some(LPARAM(pos)));
+                }
+            }
+            update_text_scale_label(hwnd);
+        }
+        Field::CardCorner => {
+            combo_show(hwnd, ID_CARD_CORNER, card_corner_label(cfg.ui.card_corner));
+            sync_card_display_enabled(hwnd);
+        }
+        Field::CardMonitor => combo_show(
+            hwnd,
+            ID_CARD_MONITOR,
+            &card_monitor_display(&cfg.ui.card_monitor, crate::ui::card::monitor_count()),
+        ),
+        Field::MaxEdge => combo_show(hwnd, ID_MAX_EDGE, &max_edge_display(cfg.capture.max_edge)),
+        Field::Monitor => combo_show(hwnd, ID_MONITOR, &monitor_display(&cfg.capture.monitor)),
+        Field::Redact => {
+            if let Some(box_) = get_dlg_item(hwnd, ID_REDACT) {
+                set_checkbox(box_, cfg.capture.redact);
+            }
+        }
+        Field::RequireTickFor => combo_show(
+            hwnd,
+            ID_REQUIRE_TICK_FOR,
+            require_tick_for_label(cfg.forms.require_tick_for),
+        ),
+        Field::Prompt => {
+            if let Some(edit) = get_dlg_item(hwnd, ID_PROMPT_EDIT) {
+                set_text(edit, &prompt_to_edit(&cfg.ui.prompt));
+            }
+        }
+    }
+}
+
+fn set_key_box(hwnd: HWND, id: i32, key: &str) {
+    if let Some(edit) = get_dlg_item(hwnd, id) {
+        set_text(edit, &key_field_display(key));
+    }
+}
+
+/// The card for `count` settings still failed when Settings closed (#875).
+pub fn unsaved_card(count: usize) -> (String, String) {
+    commit::unsaved_card(count)
+}
+
+/// Coming back to the window (#875): read the file again if it moved since the
+/// window last read it. The stat and the parse run on a worker; the answer is
+/// `WM_SETTINGS_REFRESH`. Nothing runs while the window is idle.
+fn start_refresh(inner: &mut SettingsInner) {
+    let Some(path) = inner.file_path.clone() else {
+        return;
+    };
+    if inner.refreshing || inner.closing {
+        return;
+    }
+    inner.refreshing = true;
+    let seen = inner.file_mtime;
+    let slot = inner.refresh_slot.clone();
+    let alive = inner.alive.clone();
+    let hwnd = inner.hwnd.0 as isize;
+    let spawned = std::thread::Builder::new()
+        .name("settings-refresh".into())
+        .spawn(move || {
+            let now = crate::config::file_mtime(&path);
+            let config = if now == seen {
+                None
+            } else {
+                read_file_config(&path)
+            };
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(Refreshed { mtime: now, config });
+            }
+            post_while_open(&alive, || unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd as *mut c_void)),
+                    WM_SETTINGS_REFRESH,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            });
+        });
+    if spawned.is_err() {
+        inner.refreshing = false;
+    }
+}
+
+/// The file as Wingman would load it, defaults for keys it does not spell out;
+/// `None` when it is missing or does not parse, so a half-edited file never
+/// turns the rows into defaults.
+fn read_file_config(path: &std::path::Path) -> Option<Config> {
+    let text = std::fs::read_to_string(path).ok()?;
+    toml::from_str::<Config>(&text).ok()?;
+    Some(crate::config_writer::baseline_from_text(&text))
+}
+
+fn take_refresh(inner: &mut SettingsInner) {
+    inner.refreshing = false;
+    let Some(found) = inner.refresh_slot.lock().ok().and_then(|mut g| g.take()) else {
+        return;
+    };
+    let Some(fresh) = found.config else {
+        return;
+    };
+    // A write in flight is about to change the file: what was read is already
+    // out of date, and the next activation reads again (the time is not taken).
+    if inner.tracker.writes_in_flight() > 0 || inner.closing {
+        return;
+    }
+    inner.file_mtime = found.mtime;
+    adopt_file(inner, &fresh);
+}
+
+/// Shows a hand edit: every row whose value in `fresh` differs from what the
+/// window has applied takes the file's value, unless it is being typed in. Keys
+/// are never refreshed (they are not in the file), and nothing is written.
+fn adopt_file(inner: &mut SettingsInner, fresh: &Config) {
+    inner.baseline = fresh.clone();
+    let focus = unsafe { GetFocus() };
+    let focused = if focus.0.is_null() {
+        0
+    } else {
+        unsafe { GetDlgCtrlID(focus) }
+    };
+    for field in Field::ALL {
+        if field.key_vendor().is_some() || field == Field::Autostart {
+            continue;
+        }
+        let capture = trigger_of(field) == Trigger::Capture;
+        if capture && inner.learning.is_some() {
+            continue;
+        }
+        let id = control_of_field(field);
+        if focused == id && !capture {
+            continue;
+        }
+        if field.is_text_box() {
+            let typed = get_dlg_item(inner.hwnd, id)
+                .map(get_text)
+                .unwrap_or_default();
+            if text_pending(field, &typed, &inner.original) {
+                continue;
+            }
+        }
+        if !commit::differs(field, &inner.original, fresh) {
+            continue;
+        }
+        let Ok(next) = commit::copy_field(field, fresh, &inner.original) else {
+            continue;
+        };
+        inner.original = next.clone();
+        show_field(inner, field, &next);
+        if inner
+            .tracker
+            .undo
+            .as_ref()
+            .is_some_and(|u| u.field == field)
+        {
+            inner.tracker.undo = None;
+            set_undo_shown(inner, false);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1258,16 +2818,14 @@ const ID_TEXT_SCALE_TRACK: i32 = 113;
 const ID_TEXT_SCALE_LABEL: i32 = 114;
 const ID_PROMPT_EDIT: i32 = 115;
 const ID_RESET_PROMPT: i32 = 116;
-const ID_SAVE: i32 = 117;
 const ID_AUTOSTART: i32 = 118;
-const ID_CANCEL: i32 = 119;
 /// Read-only status line combining #15's health check and #14's GPU/CPU
 /// indicator (see [`ollama_status_line`]). Not a form field -- never read
 /// back in `read_form`/`build_config`.
 const ID_OLLAMA_STATUS: i32 = 120;
-/// #344: the inline "that field is wrong" message shown above Save/Cancel
-/// after a Save attempt with an invalid numeric field. Not a form field --
-/// never read back in `read_form`/`build_config`.
+/// #344, #875: the status line in the footer: "Saved: Card corner", what is wrong
+/// with a row, or why a change was not saved. Not a form field -- never read
+/// back in `read_form`/`build_config`.
 const ID_VALIDATION_MESSAGE: i32 = 121;
 /// #403: the fill-form tick-requirement combo (`config.forms.require_tick_for`).
 const ID_REQUIRE_TICK_FOR: i32 = 122;
@@ -1329,6 +2887,194 @@ const ID_PAUSE_LABEL: i32 = 154;
 const ID_CHANGE_PAUSE: i32 = 155;
 /// #874: "Add another provider", which shows the vendors that are hidden.
 const ID_ADD_PROVIDER: i32 = 156;
+/// #875: the Undo button in the footer, hidden until a change was saved.
+const ID_UNDO: i32 = 157;
+/// #875: two commands the window sends itself, not controls: apply the box that
+/// has the focus (Enter) and the Esc key.
+const ID_APPLY_FOCUSED: i32 = 158;
+const ID_ESCAPE: i32 = 159;
+/// A trackbar's "the user let go" notification code.
+/// #877: the line of words under a row's title. Every description shares the
+/// id, which no code reads back: it only says "paint me as a helper line".
+const ID_ROW_DESC: i32 = 160;
+/// #877: the hairline above a row. Shared the same way.
+const ID_ROW_SEPARATOR: i32 = 161;
+/// #1152: the Actions page's buttons. Each asks the app for what the tray's
+/// item does (Open actions file has no tray item).
+const ID_OPEN_ACTIONS: i32 = 162;
+const ID_IMPORT_ACTION: i32 = 163;
+const ID_EXPORT_ACTION: i32 = 164;
+/// #393: the Wingman key's behaviour on a card (`hotkeys.key_mode`), its double
+/// press time (`hotkeys.double_press_ms`) and `options.click_away_dismiss`, in
+/// the key group on General. They apply at once like every other row.
+const ID_KEY_MODE: i32 = 165;
+const ID_DOUBLE_PRESS: i32 = 166;
+const ID_CLICK_AWAY: i32 = 167;
+const TB_ENDTRACK: u32 = 8;
+
+/// One cloud vendor's three rows on the Models page (#877): the ids of its
+/// controls and the titles, each carrying the vendor so a screen reader hears
+/// "OpenAI model" and not a third "Model" (#781). The `&` letters are unique on
+/// the page (a test checks).
+struct CloudRows {
+    slot: Slot,
+    key_title: &'static str,
+    model_title: &'static str,
+    effort_title: &'static str,
+    key_id: i32,
+    show_id: i32,
+    model_id: i32,
+    effort_id: i32,
+    /// The thinking row's title id, when something reads it back.
+    effort_title_id: i32,
+}
+
+const CLOUD_ROWS: [CloudRows; 3] = [
+    CloudRows {
+        slot: Slot::OpenAi,
+        key_title: "&OpenAI API key",
+        model_title: "OpenAI &model",
+        effort_title: "OpenAI &thinking time",
+        key_id: ID_OPENAI_KEY,
+        show_id: ID_OPENAI_SHOW_KEY,
+        model_id: ID_OPENAI_MODEL,
+        effort_id: ID_OPENAI_EFFORT,
+        effort_title_id: 0,
+    },
+    CloudRows {
+        slot: Slot::Anthropic,
+        key_title: "Anth&ropic API key",
+        model_title: "Anthropic mo&del",
+        effort_title: "Anthropic thin&king time",
+        key_id: ID_ANTHROPIC_KEY,
+        show_id: ID_ANTHROPIC_SHOW_KEY,
+        model_id: ID_ANTHROPIC_MODEL,
+        effort_id: ID_ANTHROPIC_EFFORT,
+        effort_title_id: 0,
+    },
+    CloudRows {
+        slot: Slot::Gemini,
+        key_title: "&Gemini API key",
+        model_title: "Gemini mode&l",
+        effort_title: "Gemini th&inking time",
+        key_id: ID_GEMINI_KEY,
+        show_id: ID_GEMINI_SHOW_KEY,
+        model_id: ID_GEMINI_MODEL,
+        effort_id: ID_GEMINI_EFFORT,
+        effort_title_id: ID_GEMINI_EFFORT_LABEL,
+    },
+];
+
+/// Buttons whose text alone repeats on a page get a longer accessible name, so
+/// a screen reader says which one it is (#781, #877). Their text stays short,
+/// as it sits in a narrow column. Everything else is named by its own text or,
+/// for a box, by the title before it.
+const ACCESSIBLE_NAMES: [(i32, &str); 9] = [
+    (ID_OPEN_ACTIONS, "Open your actions file"),
+    (ID_IMPORT_ACTION, "Import an action from a file"),
+    (ID_EXPORT_ACTION, "Export one of your actions to a file"),
+    (ID_OPENAI_SHOW_KEY, "Show OpenAI key"),
+    (ID_ANTHROPIC_SHOW_KEY, "Show Anthropic key"),
+    (ID_GEMINI_SHOW_KEY, "Show Gemini key"),
+    (ID_CHANGE_PRIMARY, "Change Copilot key"),
+    (ID_CHANGE_SECONDARY, "Change shortcut for any keyboard"),
+    (ID_CHANGE_PAUSE, "Change pause shortcut"),
+];
+
+/// Gives the buttons of [`ACCESSIBLE_NAMES`] their names, through the system's
+/// accessibility annotation service, which keeps the button's text and role.
+/// Best effort: with no service the buttons keep their short text, and the
+/// window works the same. Runs once as the window is built, never on a paint.
+fn annotate_accessible_names(hwnd: HWND) {
+    use windows::Win32::UI::Accessibility::PROPID_ACC_NAME;
+    with_prop_service(|service| unsafe {
+        for (id, name) in ACCESSIBLE_NAMES {
+            if let Some(button) = get_dlg_item(hwnd, id) {
+                let name = wide_z(name);
+                let _ = service.SetHwndPropStr(
+                    button,
+                    ACC_OBJID_CLIENT,
+                    0,
+                    PROPID_ACC_NAME,
+                    PCWSTR(name.as_ptr()),
+                );
+            }
+        }
+        // A screen reader announces a live region change only for a control
+        // whose UIA LiveSetting is set, so the status lines say Polite.
+        let polite = windows::Win32::System::Variant::VARIANT::from(
+            windows::Win32::UI::Accessibility::Polite.0,
+        );
+        for id in LIVE_STATUS_IDS {
+            if let Some(line) = get_dlg_item(hwnd, id) {
+                let _ = service.SetHwndProp(
+                    line,
+                    ACC_OBJID_CLIENT,
+                    0,
+                    windows::Win32::UI::Accessibility::LiveSetting_Property_GUID,
+                    &polite,
+                );
+            }
+        }
+    });
+}
+
+/// The status lines that announce what they say: the footer's and the
+/// shortcut line's.
+const LIVE_STATUS_IDS: [i32; 2] = [ID_VALIDATION_MESSAGE, ID_HOTKEY_STATUS];
+
+/// Takes the names of [`annotate_accessible_names`] back as the window goes:
+/// the service keeps them by window handle, and Windows recycles handles, so a
+/// later control must not inherit "Show OpenAI key".
+fn clear_accessible_names(hwnd: HWND) {
+    use windows::Win32::UI::Accessibility::PROPID_ACC_NAME;
+    with_prop_service(|service| unsafe {
+        for (id, _) in ACCESSIBLE_NAMES {
+            if let Some(button) = get_dlg_item(hwnd, id) {
+                let _ = service.ClearHwndProps(button, ACC_OBJID_CLIENT, 0, &[PROPID_ACC_NAME]);
+            }
+        }
+        for id in LIVE_STATUS_IDS {
+            if let Some(line) = get_dlg_item(hwnd, id) {
+                let _ = service.ClearHwndProps(
+                    line,
+                    ACC_OBJID_CLIENT,
+                    0,
+                    &[windows::Win32::UI::Accessibility::LiveSetting_Property_GUID],
+                );
+            }
+        }
+    });
+}
+
+const ACC_OBJID_CLIENT: u32 = 0xFFFF_FFFC;
+
+/// Runs `f` with the accessibility annotation service, when there is one.
+fn with_prop_service(f: impl FnOnce(&windows::Win32::UI::Accessibility::IAccPropServices)) {
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::Accessibility::{CAccPropServices, IAccPropServices};
+    unsafe {
+        // Balanced below when it took: a thread that already has COM keeps it.
+        let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        if let Ok(service) =
+            CoCreateInstance::<_, IAccPropServices>(&CAccPropServices, None, CLSCTX_INPROC_SERVER)
+        {
+            f(&service);
+        }
+        if init.is_ok() {
+            CoUninitialize();
+        }
+    }
+}
+
+/// The Mode row's words: where a screenshot can go in each mode.
+const MODE_DESC: &str = "Cloud and Auto may send screenshots to a cloud model. Local and Offline keep everything on this PC.";
+/// The Advanced page's heading.
+const PROMPT_TITLE: &str = "Check my work prompt";
+const PROMPT_NOTE: &str = "The instructions the model gets with every check.";
 
 /// #872: the five pages of the window, in rail order. Each existing control
 /// lives on exactly one (see [`PAGE_CONTROLS`]); the rail shows one page at a
@@ -1412,7 +3158,7 @@ const RAIL_NAME: &str = "Settings pages";
 
 /// The Actions page's note, in plain words. Import and export still live in
 /// the tray's Help group.
-const ACTIONS_NOTE: &str = "Actions are what Wingman does once you confirm: reply to an email, fill in a form, add a calendar event. Importing and exporting your own actions is in the tray menu, under Help.";
+const ACTIONS_NOTE: &str = "Actions are what Wingman does once you confirm: reply to an email, fill in a form, add a calendar event. You can write your own, and share them as files.";
 
 /// Every control id on each page, for the test that nothing is lost or listed
 /// twice. The window builds its pages with the same grouping (`Ctx::page`),
@@ -1433,6 +3179,9 @@ const PAGE_CONTROLS: [(Page, &[i32]); 5] = [
             ID_PAUSE_LABEL,
             ID_CHANGE_PAUSE,
             ID_HOTKEY_STATUS,
+            ID_KEY_MODE,
+            ID_DOUBLE_PRESS,
+            ID_CLICK_AWAY,
             ID_AUTOSTART,
             ID_CARD_SECONDS,
             ID_TEXT_SCALE_TRACK,
@@ -1481,7 +3230,15 @@ const PAGE_CONTROLS: [(Page, &[i32]); 5] = [
             ID_REQUIRE_TICK_FOR,
         ],
     ),
-    (Page::Actions, &[ID_ACTIONS_NOTE]),
+    (
+        Page::Actions,
+        &[
+            ID_ACTIONS_NOTE,
+            ID_OPEN_ACTIONS,
+            ID_IMPORT_ACTION,
+            ID_EXPORT_ACTION,
+        ],
+    ),
     (
         Page::Advanced,
         &[ID_PROMPT_TOGGLE, ID_PROMPT_EDIT, ID_RESET_PROMPT],
@@ -1489,9 +3246,19 @@ const PAGE_CONTROLS: [(Page, &[i32]); 5] = [
 ];
 
 /// The ids that belong to no page: the rail, the scrolling body that holds the
-/// pages, and the footer.
+/// pages, the footer, and the two commands the window sends itself (no control).
 #[cfg(test)]
-const CHROME_IDS: &[i32] = &[ID_RAIL, ID_BODY, ID_SAVE, ID_CANCEL, ID_VALIDATION_MESSAGE];
+const CHROME_IDS: &[i32] = &[
+    ID_RAIL,
+    ID_BODY,
+    ID_UNDO,
+    ID_VALIDATION_MESSAGE,
+    ID_APPLY_FOCUSED,
+    ID_ESCAPE,
+    // Repeated on every page, so not one page's control (#877).
+    ID_ROW_DESC,
+    ID_ROW_SEPARATOR,
+];
 
 /// #509: what capture.redact covers, in plain words. Three things: the
 /// screenshot (card numbers, keys, emails and password fields painted over),
@@ -1508,7 +3275,7 @@ const LEARN_TIMER_MS: u32 = 10_500;
 /// Every control id declared above, paired with its constant name for a
 /// legible test failure. Two controls sharing an id means `GetDlgItem`
 /// resolves to whichever was created last and a `WM_COMMAND` from one fires
-/// the other's handler (issue #144: `ID_AUTOSTART` and `ID_CANCEL` both being
+/// the other's handler (issue #144: `ID_AUTOSTART` and a Cancel button both being
 /// `118` made the autostart checkbox close the dialog instead of toggling).
 /// Add new `ID_*` constants here too -- `control_ids_are_pairwise_unique`
 /// below iterates this array, so an omitted id is invisible to the test.
@@ -1530,9 +3297,7 @@ const ALL_CONTROL_IDS: &[(&str, i32)] = &[
     ("ID_TEXT_SCALE_LABEL", ID_TEXT_SCALE_LABEL),
     ("ID_PROMPT_EDIT", ID_PROMPT_EDIT),
     ("ID_RESET_PROMPT", ID_RESET_PROMPT),
-    ("ID_SAVE", ID_SAVE),
     ("ID_AUTOSTART", ID_AUTOSTART),
-    ("ID_CANCEL", ID_CANCEL),
     ("ID_OLLAMA_STATUS", ID_OLLAMA_STATUS),
     ("ID_VALIDATION_MESSAGE", ID_VALIDATION_MESSAGE),
     ("ID_REQUIRE_TICK_FOR", ID_REQUIRE_TICK_FOR),
@@ -1563,6 +3328,9 @@ const ALL_CONTROL_IDS: &[(&str, i32)] = &[
     ("ID_REDACT_HINT", ID_REDACT_HINT),
     ("ID_RAIL", ID_RAIL),
     ("ID_ACTIONS_NOTE", ID_ACTIONS_NOTE),
+    ("ID_OPEN_ACTIONS", ID_OPEN_ACTIONS),
+    ("ID_IMPORT_ACTION", ID_IMPORT_ACTION),
+    ("ID_EXPORT_ACTION", ID_EXPORT_ACTION),
     ("ID_MODE", ID_MODE),
     ("ID_PAUSE_STATUS", ID_PAUSE_STATUS),
     ("ID_PAUSE_BUTTON", ID_PAUSE_BUTTON),
@@ -1570,6 +3338,14 @@ const ALL_CONTROL_IDS: &[(&str, i32)] = &[
     ("ID_PAUSE_LABEL", ID_PAUSE_LABEL),
     ("ID_CHANGE_PAUSE", ID_CHANGE_PAUSE),
     ("ID_ADD_PROVIDER", ID_ADD_PROVIDER),
+    ("ID_UNDO", ID_UNDO),
+    ("ID_APPLY_FOCUSED", ID_APPLY_FOCUSED),
+    ("ID_ESCAPE", ID_ESCAPE),
+    ("ID_ROW_DESC", ID_ROW_DESC),
+    ("ID_ROW_SEPARATOR", ID_ROW_SEPARATOR),
+    ("ID_KEY_MODE", ID_KEY_MODE),
+    ("ID_DOUBLE_PRESS", ID_DOUBLE_PRESS),
+    ("ID_CLICK_AWAY", ID_CLICK_AWAY),
 ];
 
 // ---------------------------------------------------------------------------
@@ -1616,14 +3392,9 @@ const ES_AUTOHSCROLL: i32 = 0x0080;
 #[cfg(test)]
 const WM_PASTE: u32 = 0x0302;
 const ES_NUMBER: i32 = 0x2000;
-const BS_GROUPBOX: i32 = 0x0007;
 const BS_AUTOCHECKBOX: i32 = 0x0003;
 const BS_PUSHBUTTON: i32 = 0x0000;
-const BS_DEFPUSHBUTTON: i32 = 0x0001;
 const TBS_HORZ: i32 = 0x0000;
-/// #344: selects text in a plain edit control, used to highlight an invalid
-/// numeric field after a failed Save.
-const EM_SETSEL: u32 = 0x00B1;
 
 use windows::Win32::Graphics::Gdi::{
     InvalidateRect, RedrawWindow, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW,
@@ -1750,20 +3521,39 @@ const MIN_WIN_H_DP: i32 = 2 * FOOTER_H_DP;
 /// Height of the pinned Save/Cancel footer, in dp: the button row and its
 /// top and bottom margins (#481).
 const FOOTER_H_DP: i32 = BTN_H + MARGIN * 2;
+
+/// The gap above and below the status line inside the footer, in dp (#875).
+const STATUS_PAD_DP: i32 = 4;
 /// Space kept below the last group inside the scrolling body, in dp.
 const BODY_PAD_BOTTOM: i32 = MARGIN / 2;
 
-const MARGIN: i32 = 16;
-/// Where a page's first group starts, in dp from the top of the body (#872):
+const MARGIN: i32 = crate::ui::theme::MARGIN_DP;
+/// Where a page's first row starts, in dp from the top of the body (#872):
 /// level with the rail's first item.
 const PAGE_TOP_PAD_DP: i32 = crate::ui::theme::SPACE_SM_DP;
-const ROW_H: i32 = 22;
-const ROW_GAP: i32 = 6;
-const GROUP_GAP: i32 = 14;
-const GROUP_LABEL_TOP: i32 = 20; // room for the groupbox caption
-const LABEL_W: i32 = 140;
+/// The row measures (#877, #828): every one is a `theme.rs` token.
+const ROW_H: i32 = crate::ui::theme::ROW_CONTROL_H_DP;
+const ROW_PAD: i32 = crate::ui::theme::ROW_PAD_DP;
+const ROW_TITLE_H: i32 = crate::ui::theme::ROW_TITLE_H_DP;
+const DESC_LINE_H: i32 = crate::ui::theme::ROW_DESC_LINE_DP;
+const CONTROL_W: i32 = crate::ui::theme::ROW_CONTROL_W_DP;
+/// The gap between a row's text and its control column, and between two
+/// controls side by side (half of it).
+const COL_GAP: i32 = crate::ui::theme::SPACE_LG_DP;
+/// A one-line row: the control with its padding above and below.
+const ROW_PITCH: i32 = ROW_H + 2 * ROW_PAD;
+/// The gap between the prompt box and the button under it.
+const ROW_GAP: i32 = ROW_PAD;
+/// The Advanced page's heading: the title and one line of what it is for.
+const PROMPT_HEAD_H: i32 = 2 * ROW_PAD + ROW_TITLE_H + DESC_LINE_H;
 const BTN_W: i32 = 100;
 const BTN_H: i32 = 28;
+/// The width of a "Show" key toggle, and of the text scale's value.
+const SHOW_KEY_W: i32 = 62;
+const TEXT_SCALE_LABEL_W: i32 = 58;
+/// The Ollama status text (two lines) and the pull progress line.
+const OLLAMA_STATUS_H: i32 = 2 * DESC_LINE_H + 4;
+const PULL_STATUS_H: i32 = 2 * DESC_LINE_H;
 
 /// The DPI the Settings window lays out at: the window's real one, floored
 /// at 1. Every layout call goes through here so the UI gallery can simulate
@@ -1795,6 +3585,118 @@ fn forced_dpi() -> Option<u32> {
 
 fn to_px(dp: i32, dpi: u32) -> i32 {
     ((dp as i64 * dpi as i64 + 48) / 96) as i32
+}
+
+#[cfg(any(test, debug_assertions))]
+thread_local! {
+    /// The gallery's forced theme for this thread's Settings window, if any
+    /// (#582). A forced theme ignores the system and bypasses the dark gate.
+    static FORCED_THEME: std::cell::Cell<Option<crate::ui::theme::Theme>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Forces `theme` (or none) and drops the cached styles built under the old
+/// one, so the next paint resolves again.
+#[cfg(any(test, debug_assertions))]
+fn force_theme(theme: Option<crate::ui::theme::Theme>) {
+    FORCED_THEME.with(|f| f.set(theme));
+    unsafe {
+        invalidate_edit_style();
+        invalidate_rail_style();
+    }
+}
+
+/// What Settings draws with right now: the theme, the system colours that
+/// theme reads (high contrast), and whether the gallery forced it. Resolved
+/// once per change by [`edit_style`]; nothing else resolves the theme.
+#[derive(Debug, Clone, Copy)]
+struct Look {
+    theme: crate::ui::theme::Theme,
+    sys: crate::ui::theme::SysColors,
+    forced: bool,
+}
+
+/// Resolves the look: the forced theme (the gallery, which draws high contrast
+/// with Windows' black colours since it cannot switch the system), else the
+/// detected one, with dark gated off for real users (see
+/// `settings_theme::SETTINGS_DARK_ENABLED`).
+fn current_look() -> Look {
+    use crate::ui::theme::{detect_theme, SysColors};
+    #[cfg(any(test, debug_assertions))]
+    if let Some(theme) = FORCED_THEME.with(std::cell::Cell::get) {
+        let sys = if theme == crate::ui::theme::Theme::HighContrast {
+            crate::ui::theme::HC_BLACK
+        } else {
+            SysColors::read()
+        };
+        return Look {
+            theme,
+            sys,
+            forced: true,
+        };
+    }
+    Look {
+        theme: crate::ui::settings_theme::gate(
+            detect_theme(),
+            crate::ui::settings_theme::SETTINGS_DARK_ENABLED,
+        ),
+        sys: SysColors::read(),
+        forced: false,
+    }
+}
+
+/// Sets the title bar to the theme (`DWMWA_USE_IMMERSIVE_DARK_MODE`, documented
+/// since Windows 10 20H1). Left alone in high contrast, where the system draws
+/// the caption. A failure leaves the title bar as it was: the body is still
+/// right, so it fails safe. Light is only written back after a dark one was
+/// applied, so a light-only run never touches the attribute.
+unsafe fn apply_title_bar(hwnd: HWND) {
+    use windows::core::BOOL;
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+    thread_local! {
+        static DARK_APPLIED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if let Some(dark) = crate::ui::settings_theme::title_bar_dark(edit_style().look.theme) {
+        if !dark && !DARK_APPLIED.get() {
+            return;
+        }
+        DARK_APPLIED.set(dark);
+        let value = BOOL::from(dark);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &value as *const BOOL as *const c_void,
+            std::mem::size_of::<BOOL>() as u32,
+        );
+    }
+}
+
+/// Gives the body's own scrollbar the dark visual style in dark (#582), and
+/// takes it back when the theme leaves dark while Settings is open. Only the
+/// body: the spec measured the style to do nothing for edits, combos and the
+/// trackbar. The style is set on change only (creation, a theme message), never
+/// per paint. A failure leaves the stock bar, which is accessible. Light is
+/// only written back after a dark one was applied, so a light-only run never
+/// touches the window's theme.
+unsafe fn apply_body_scrollbar_theme(body: HWND) {
+    use windows::Win32::UI::Controls::SetWindowTheme;
+    thread_local! {
+        static DARK_APPLIED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if body.0.is_null() {
+        return;
+    }
+    let dark = crate::ui::settings_theme::scrollbar_is_dark(edit_style().look.theme);
+    if !dark && !DARK_APPLIED.get() {
+        return;
+    }
+    DARK_APPLIED.set(dark);
+    let class = wide_z(crate::ui::settings_theme::DARK_SCROLLBAR_CLASS);
+    let _ = if dark {
+        SetWindowTheme(body, PCWSTR(class.as_ptr()), PCWSTR::null())
+    } else {
+        SetWindowTheme(body, PCWSTR::null(), PCWSTR::null())
+    };
 }
 
 /// Below this the prompt box stops being usable; scroll rather than shrink
@@ -1843,13 +3745,13 @@ impl PromptFooterLayout {
 fn prompt_footer_layout(content_top: i32, win_h_dp: i32) -> PromptFooterLayout {
     let reset_btn_h = BTN_H;
     let prompt_top = content_top;
-    let prompt_label_bottom = prompt_top + GROUP_LABEL_TOP;
+    let prompt_label_bottom = prompt_top + PROMPT_HEAD_H;
 
     // The smallest the Prompt group can be and still hold a usable edit box
     // and the reset button: label, minimum edit height, the gap before the
     // reset button, the reset button itself, and a bottom margin before the
     // group's own border.
-    let min_prompt_group_h = GROUP_LABEL_TOP + MIN_PROMPT_EDIT_H + ROW_GAP + reset_btn_h + MARGIN;
+    let min_prompt_group_h = PROMPT_HEAD_H + MIN_PROMPT_EDIT_H + ROW_GAP + reset_btn_h + MARGIN;
 
     // With room to spare the group stretches to the viewport's bottom, so a
     // tall window shows no scrollbar range; without it the group takes its
@@ -1872,7 +3774,7 @@ fn prompt_footer_layout(content_top: i32, win_h_dp: i32) -> PromptFooterLayout {
 
 /// Height of the Advanced group while the prompt is hidden (#342): the
 /// caption, one button row (the show/hide toggle) and a bottom margin.
-const COLLAPSED_PROMPT_GROUP_H: i32 = GROUP_LABEL_TOP + BTN_H + MARGIN;
+const COLLAPSED_PROMPT_GROUP_H: i32 = PROMPT_HEAD_H + BTN_H + MARGIN;
 
 /// The footer layout for the Advanced group in either state (#342).
 /// Expanded is [`prompt_footer_layout`] unchanged. Collapsed has no edit box:
@@ -1885,7 +3787,7 @@ fn footer_layout(content_top: i32, win_h_dp: i32, expanded: bool) -> PromptFoote
         prompt_top: content_top,
         prompt_bottom: content_top + COLLAPSED_PROMPT_GROUP_H,
         prompt_edit_h: 0,
-        reset_btn_y: content_top + GROUP_LABEL_TOP,
+        reset_btn_y: content_top + PROMPT_HEAD_H,
         buttons_y: win_h_dp - BTN_H - MARGIN,
     }
 }
@@ -1988,8 +3890,9 @@ fn scroll_request_target(code: u32, pos: i32, track: i32, line: i32, page: i32, 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Anchor {
     Fixed,
+    /// A hairline between rows (#877): one physical pixel thick at any scale.
+    Hairline,
     PromptEdit,
-    PromptGroup,
     ResetBtn,
     Footer,
 }
@@ -2038,20 +3941,17 @@ fn child_rect_px(
 ) -> (i32, i32, i32, i32) {
     let (mut y, mut h) = (c.y, c.h);
     match c.anchor {
-        Anchor::Fixed => {}
+        Anchor::Fixed | Anchor::Hairline => {}
         Anchor::PromptEdit => h += new.prompt_edit_h - old.prompt_edit_h,
-        Anchor::PromptGroup => {
-            h += (new.prompt_bottom - new.prompt_top) - (old.prompt_bottom - old.prompt_top)
-        }
         Anchor::ResetBtn => y += new.reset_btn_y - old.reset_btn_y,
         Anchor::Footer => y += new.buttons_y - old.buttons_y,
     }
-    (
-        to_px(c.x, dpi),
-        to_px(y, dpi),
-        to_px(c.w, dpi),
-        to_px(h, dpi),
-    )
+    let h_px = if c.anchor == Anchor::Hairline {
+        1
+    } else {
+        to_px(h, dpi)
+    };
+    (to_px(c.x, dpi), to_px(y, dpi), to_px(c.w, dpi), h_px)
 }
 
 /// `WM_DPICHANGED`: the window moved to a monitor with a different scale.
@@ -2223,7 +4123,7 @@ fn tallest_page_dp(inner: &SettingsInner) -> i32 {
 fn page_max_dp(inner: &SettingsInner, page: Page) -> i32 {
     let full = inner.page_content_dp[page.index()];
     if page == Page::Models {
-        full - (ROW_H + ROW_GAP)
+        full - ROW_PITCH
     } else {
         full
     }
@@ -2235,7 +4135,8 @@ fn page_max_dp(inner: &SettingsInner, page: Page) -> i32 {
 /// folded away until asked for). The footer is on every page.
 unsafe fn child_visible(inner: &SettingsInner, c: &ChildLayout) -> bool {
     let Some(page) = c.page else {
-        return true;
+        // The footer is on every page; Undo shows only after a saved change.
+        return GetDlgCtrlID(c.hwnd) != ID_UNDO || inner.undo_shown;
     };
     if page != inner.page {
         return false;
@@ -2280,27 +4181,35 @@ unsafe fn sync_models_flow(inner: &mut SettingsInner) {
     let add = settings_models::add_button_shown(shown, inner.models_revealed);
     inner.models_shown = shown;
     inner.models_add_shown = add;
-    let pitch = ROW_H + ROW_GAP;
+    let pitch = ROW_PITCH;
     for f in &inner.models_flow {
         let dy = settings_models::slot_dy(f.slot, shown, add, pitch);
         if let Some(c) = inner.children.iter_mut().find(|c| c.hwnd == f.hwnd) {
-            if f.slot == Slot::Frame {
-                c.h = f.h + dy;
-            } else {
-                c.y = f.y + dy;
-            }
+            c.y = f.y + dy;
         }
     }
-    // A hidden Ollama card also takes its own height off the page. Its group
-    // frame is the tallest control made under the slot.
-    let card_h = inner
+    // A hidden Ollama card also takes its own height off the page: from the
+    // hairline above its status to the bottom of its last line and the padding
+    // under it, which the page's end counts like any row's.
+    let card_top = inner
         .models_flow
         .iter()
         .filter(|f| f.slot == Slot::OllamaCard)
-        .map(|f| f.h)
+        .map(|f| f.y)
+        .min()
+        .unwrap_or(0);
+    let card_bottom = inner
+        .models_flow
+        .iter()
+        .filter(|f| f.slot == Slot::OllamaCard)
+        .map(|f| f.y + f.h)
         .max()
         .unwrap_or(0);
-    let card_gone = if shown[3] { 0 } else { card_h + GROUP_GAP };
+    let card_gone = if shown[3] {
+        0
+    } else {
+        card_bottom + ROW_PAD - card_top
+    };
     inner.models_shrink_dp = -settings_models::slot_dy(Slot::Frame, shown, add, pitch) + card_gone;
     if !inner.hwnd.0.is_null() {
         // One repaint for the whole change, as `show_page` does: the layout
@@ -2438,8 +4347,9 @@ fn nc_width_px(hwnd: HWND) -> i32 {
 const CARD_SECONDS_EDIT_W: i32 = 50;
 /// The Card group's first row (#823): a short title, the number box, then
 /// what the number means. 0 is explained in words, not as a code.
-const CARD_SECONDS_LABEL: &str = "Hide the card after:";
-const CARD_SECONDS_UNIT: &str = "seconds (0 keeps it open)";
+const CARD_SECONDS_LABEL: &str = "Hide the card &after";
+const CARD_SECONDS_UNIT: &str = "seconds";
+const CARD_SECONDS_NOTE: &str = "0 keeps the card open until you close it.";
 
 /// #597: whether the Card display choice has any effect for this Card
 /// position label. "Next to the mouse" follows the pointer's own monitor, so
@@ -2549,26 +4459,32 @@ const CHECKBOX_TEXT_INDENT_DP: i32 = 16;
 fn is_hint_id(id: i32) -> bool {
     matches!(
         id,
-        ID_HOTKEY_STATUS | ID_MODEL_LIST_HINT | ID_CAPTURE_DETAIL_HINT | ID_REDACT_HINT
+        ID_HOTKEY_STATUS
+            | ID_MODEL_LIST_HINT
+            | ID_CAPTURE_DETAIL_HINT
+            | ID_REDACT_HINT
+            | ID_ROW_DESC
     )
 }
 
 /// The text colour of the helper lines (#824, #972). Secondary text, never the
-/// disabled grey: `theme::LIGHT.text_dim` on the light button face, and the
-/// system's own button text in high contrast (where grey means disabled).
-/// Settings is drawn on the system face today; the dark-mode work swaps in
-/// the theme's tokens.
-fn hint_text_color(high_contrast: bool, btn_text: u32) -> u32 {
-    if high_contrast {
+/// disabled grey: the theme's `text_dim` token, and the system's own button
+/// text in high contrast (where grey means disabled).
+fn hint_text_color(
+    theme: crate::ui::theme::Theme,
+    tokens: &crate::ui::theme::Tokens,
+    btn_text: u32,
+) -> u32 {
+    if theme == crate::ui::theme::Theme::HighContrast {
         btn_text
     } else {
-        crate::ui::theme::LIGHT.text_dim
+        tokens.text_dim
     }
 }
 
 /// #934: the colours of a text box. Tokens in a normal theme, system colours in
-/// high contrast. Settings is drawn on the system face and does not follow
-/// dark mode yet, so a normal theme here is always the light one.
+/// high contrast. `theme` is the look's: light for a real window until dark
+/// ships (#582).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct EditColors {
     fill: u32,
@@ -2582,6 +4498,12 @@ struct EditColors {
     disabled_fill: u32,
     disabled_border: u32,
     disabled_text: u32,
+    /// #1109: a hovered combo's border (the system highlight in high contrast).
+    hover_border: u32,
+    /// #1169: the row under the pointer or cursor in a dropped-open list (the
+    /// system highlight in high contrast), and the ink on it.
+    item_hover: u32,
+    item_text_hot: u32,
 }
 
 /// How far a disabled box's fill moves from the text box fill toward the
@@ -2589,33 +4511,66 @@ struct EditColors {
 const EDIT_DISABLED_FILL_PCT: u32 = 60;
 
 fn edit_colors(
-    high_contrast: bool,
+    theme: crate::ui::theme::Theme,
     sys: &crate::ui::theme::SysColors,
     accent: u32,
     face: u32,
 ) -> EditColors {
     use crate::ui::card_buttons::blend;
-    use crate::ui::theme::{menu_text_color, Theme, Tokens};
-    let theme = Theme::resolve(true, high_contrast);
+    use crate::ui::theme::{menu_hover_fill, menu_text_color, Theme, Tokens};
+    let high_contrast = theme == Theme::HighContrast;
     let t = Tokens::for_theme(theme, sys);
+    // Dark draws the control edge token (3:1); light keeps its hairline until
+    // light moves onto the new paint (spec: no change to light in this slice).
+    let edge = if theme == Theme::Dark {
+        t.control_border
+    } else {
+        t.border
+    };
+    // A list's rows lie on the text box fill, so the hover tint is taken from it.
+    let on_list = Tokens {
+        surface: t.control_fill,
+        ..t
+    };
     let (disabled_fill, disabled_border) = if high_contrast {
         // No tints in high contrast: the window colour, and GrayText ink.
         (sys.window, sys.gray_text)
     } else {
-        (
-            blend(t.control_fill, face, EDIT_DISABLED_FILL_PCT),
-            t.border,
-        )
+        (blend(t.control_fill, face, EDIT_DISABLED_FILL_PCT), edge)
     };
     EditColors {
         fill: t.control_fill,
-        border: t.border,
+        border: edge,
         text: t.text,
         focus_line: if high_contrast { sys.highlight } else { accent },
         face,
         disabled_fill,
         disabled_border,
         disabled_text: menu_text_color(theme, &t, sys, false, true),
+        hover_border: if high_contrast {
+            sys.highlight
+        } else {
+            blend(edge, t.text, EDIT_HOVER_BORDER_PCT)
+        },
+        item_hover: menu_hover_fill(theme, &on_list, sys),
+        item_text_hot: menu_text_color(theme, &on_list, sys, true, false),
+    }
+}
+
+/// How far a hovered combo's border moves from the border colour toward the
+/// text colour, in percent. The tint of the field is left out: the system draws
+/// the arrow button, so a tinted field would sit beside a white button.
+const EDIT_HOVER_BORDER_PCT: u32 = 30;
+
+/// The colours the frame is drawn with: the border of a hovered box is firmer.
+fn frame_colors(colors: &EditColors, hovered: bool) -> EditColors {
+    EditColors {
+        border: if hovered {
+            colors.hover_border
+        } else {
+            colors.border
+        },
+        ..*colors
     }
 }
 
@@ -2624,20 +4579,6 @@ thread_local! {
     /// How many times the colours were rebuilt (a registry read each) on
     /// this thread: painting must not move it.
     static EDIT_STYLE_BUILDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-}
-
-/// The colours for a text box right now. Reads the registry (the accent), so
-/// only [`edit_style`] calls it.
-unsafe fn current_edit_colors() -> EditColors {
-    use crate::ui::theme::{SysColors, Theme, LIGHT};
-    use windows::Win32::Graphics::Gdi::{GetSysColor, COLOR_3DFACE};
-    let high_contrast = crate::ui::card_buttons::system_high_contrast().is_some();
-    edit_colors(
-        high_contrast,
-        &SysColors::read(),
-        crate::ui::card_buttons::system_accent(Theme::Light, LIGHT.surface),
-        GetSysColor(COLOR_3DFACE),
-    )
 }
 
 /// The focus line of a text box `w` by `h` px: along the bottom, between the
@@ -2664,9 +4605,26 @@ const WM_DWMCOLORIZATIONCOLORCHANGED_MSG: u32 = 0x0320;
 /// back. Owned here and freed by [`invalidate_edit_style`].
 #[derive(Clone, Copy)]
 struct EditStyle {
+    /// #582: the one place the theme is resolved; the rail, the divider, the
+    /// title bar and the colour messages all read it from here.
+    look: Look,
+    /// Whether Settings fills its own face (dark, or the gallery's forced high
+    /// contrast). False means the system draws it, as before.
+    paints_face: bool,
+    /// The window face: the surface token where Settings paints it, else the
+    /// system's.
+    face: u32,
+    face_brush: windows::Win32::Graphics::Gdi::HBRUSH,
+    /// The helper lines' ink (#824, #972).
+    hint_text: u32,
     colors: EditColors,
     brush: windows::Win32::Graphics::Gdi::HBRUSH,
     disabled_brush: windows::Win32::Graphics::Gdi::HBRUSH,
+    /// The line between rows (#877): the border token, or the system's window
+    /// text in high contrast.
+    hairline_brush: windows::Win32::Graphics::Gdi::HBRUSH,
+    /// The hovered row of a combo's drop list (#1169).
+    item_hover_brush: windows::Win32::Graphics::Gdi::HBRUSH,
 }
 
 thread_local! {
@@ -2676,18 +4634,42 @@ thread_local! {
 /// The cached style, built on first use after a theme change. Painting and
 /// colour messages run on the UI thread, so they never reach the registry.
 unsafe fn edit_style() -> EditStyle {
-    use windows::Win32::Graphics::Gdi::CreateSolidBrush;
+    use crate::ui::settings_theme::{face_color, paints_face};
+    use crate::ui::theme::{Theme, Tokens};
+    use windows::Win32::Graphics::Gdi::{
+        CreateSolidBrush, GetSysColor, COLOR_3DFACE, COLOR_BTNTEXT,
+    };
     if let Some(style) = EDIT_STYLE.get() {
         return style;
     }
     #[cfg(test)]
     EDIT_STYLE_BUILDS.set(EDIT_STYLE_BUILDS.get() + 1);
-    let colors = current_edit_colors();
+    let look = current_look();
+    let tokens = Tokens::for_theme(look.theme, &look.sys);
+    let face = face_color(look.theme, look.forced, &tokens, GetSysColor(COLOR_3DFACE));
+    let accent = if look.theme == Theme::HighContrast {
+        face
+    } else {
+        crate::ui::card_buttons::system_accent(look.theme, tokens.surface)
+    };
+    let colors = edit_colors(look.theme, &look.sys, accent, face);
+    let btn_text = if look.forced {
+        look.sys.window_text
+    } else {
+        GetSysColor(COLOR_BTNTEXT)
+    };
     let solid = |c: u32| CreateSolidBrush(windows::Win32::Foundation::COLORREF(c));
     let style = EditStyle {
+        look,
+        paints_face: paints_face(look.theme, look.forced),
+        face,
+        face_brush: solid(face),
+        hint_text: hint_text_color(look.theme, &tokens, btn_text),
         colors,
         brush: solid(colors.fill),
         disabled_brush: solid(colors.disabled_fill),
+        hairline_brush: solid(colors.border),
+        item_hover_brush: solid(colors.item_hover),
     };
     EDIT_STYLE.set(Some(style));
     style
@@ -2697,8 +4679,11 @@ unsafe fn edit_style() -> EditStyle {
 /// on a theme, accent or system colour change, and when Settings closes.
 unsafe fn invalidate_edit_style() {
     if let Some(style) = EDIT_STYLE.take() {
+        let _ = DeleteObject(HGDIOBJ(style.face_brush.0));
         let _ = DeleteObject(HGDIOBJ(style.brush.0));
         let _ = DeleteObject(HGDIOBJ(style.disabled_brush.0));
+        let _ = DeleteObject(HGDIOBJ(style.hairline_brush.0));
+        let _ = DeleteObject(HGDIOBJ(style.item_hover_brush.0));
     }
 }
 
@@ -2728,6 +4713,76 @@ unsafe fn answer_edit_colors(hdc: windows::Win32::Graphics::Gdi::HDC, disabled: 
     SetTextColor(hdc, COLORREF(ink));
     SetBkColor(hdc, COLORREF(fill));
     LRESULT(brush.0 as isize)
+}
+
+/// The brush the window's face is, for the controls it shows through: the
+/// surface token where Settings paints its face (#582), else the system's.
+unsafe fn face_brush_now() -> windows::Win32::Graphics::Gdi::HBRUSH {
+    let style = edit_style();
+    if style.paints_face {
+        style.face_brush
+    } else {
+        windows::Win32::Graphics::Gdi::GetSysColorBrush(windows::Win32::Graphics::Gdi::COLOR_3DFACE)
+    }
+}
+
+/// Answers a label's colour request when Settings paints its own face: the
+/// text token on a transparent background, with the face brush behind it. The
+/// caller only asks while `paints_face` is set, so light and the system's high
+/// contrast keep the default answer.
+unsafe fn answer_label_colors(hdc: windows::Win32::Graphics::Gdi::HDC) -> LRESULT {
+    use windows::Win32::Foundation::COLORREF;
+    use windows::Win32::Graphics::Gdi::{SetBkMode, SetTextColor, TRANSPARENT};
+    let style = edit_style();
+    SetTextColor(hdc, COLORREF(style.colors.text));
+    SetBkMode(hdc, TRANSPARENT);
+    LRESULT(face_brush_now().0 as isize)
+}
+
+/// `WM_NOTIFY` from a child when Settings paints its own look (#582): a push
+/// button, checkbox or the trackbar asks before painting (`NM_CUSTOMDRAW`, common controls
+/// v6) and is drawn from the tokens. Everything else, and every notification
+/// while the system draws (light, real high contrast), gets `None` and the
+/// default answer, exactly as before. The brush and colours are the cached
+/// style's, so nothing is created per message.
+unsafe fn answer_button_draw(hwnd: HWND, lparam: LPARAM) -> Option<LRESULT> {
+    use crate::ui::settings_buttons::{handle_custom_draw, Palette, NM_CUSTOMDRAW_CODE};
+    let style = edit_style();
+    if !style.paints_face || lparam.0 == 0 {
+        return None;
+    }
+    let header = &*(lparam.0 as *const windows::Win32::UI::Controls::NMHDR);
+    if header.code != NM_CUSTOMDRAW_CODE {
+        return None;
+    }
+    let palette = Palette::new(style.look.theme, &style.look.sys, style.colors.focus_line);
+    // #582 slice 4: the trackbar answers for itself; anything else is a button.
+    if let Some(answer) =
+        crate::ui::settings_trackbar::handle_custom_draw(lparam, dpi_for(hwnd), &palette)
+    {
+        return Some(LRESULT(answer));
+    }
+    Some(LRESULT(handle_custom_draw(
+        lparam,
+        dpi_for(hwnd),
+        &palette,
+        style.face_brush,
+    )))
+}
+
+/// `WM_ERASEBKGND` when Settings paints its own face: fills the client area
+/// with the face colour. The class brush is the system face, which would show
+/// light in dark.
+unsafe fn erase_with_face(hwnd: HWND, wparam: WPARAM) -> LRESULT {
+    let mut rc = windows::Win32::Foundation::RECT::default();
+    if GetClientRect(hwnd, &mut rc).is_ok() {
+        windows::Win32::Graphics::Gdi::FillRect(
+            windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut c_void),
+            &rc,
+            face_brush_now(),
+        );
+    }
+    LRESULT(1)
 }
 
 /// Draws a text box's frame onto `hdc` (#934): the Windows 11 look of a
@@ -2801,7 +4856,7 @@ unsafe fn paint_edit_frame(hwnd: HWND) {
         wr.right - wr.left,
         wr.bottom - wr.top,
         dpi_for(hwnd),
-        &edit_style().colors,
+        &frame_colors(&edit_style().colors, combo_is_hovered(hwnd)),
         GetFocus() == hwnd,
         windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(hwnd).as_bool(),
     );
@@ -2960,11 +5015,9 @@ fn footer_divider_rect(client_w_px: i32, client_h_px: i32, dpi: u32) -> (i32, i3
 
 /// #935: the divider's colour: the hairline token of the current theme, which
 /// is the system's window text in high contrast, where a pale hairline would
-/// not show. Settings does not follow dark mode yet, so a normal theme here is
-/// the light one (as for the text boxes).
-fn footer_divider_color(high_contrast: bool, sys: &crate::ui::theme::SysColors) -> u32 {
-    use crate::ui::theme::{Theme, Tokens};
-    Tokens::for_theme(Theme::resolve(true, high_contrast), sys).border
+/// not show.
+fn footer_divider_color(theme: crate::ui::theme::Theme, sys: &crate::ui::theme::SysColors) -> u32 {
+    crate::ui::theme::Tokens::for_theme(theme, sys).border
 }
 
 /// Paints the footer divider (#935). The class background has already filled
@@ -2977,8 +5030,8 @@ unsafe fn paint_footer_divider(hwnd: HWND) {
     let hdc = BeginPaint(hwnd, &mut ps);
     let mut rc = windows::Win32::Foundation::RECT::default();
     if GetClientRect(hwnd, &mut rc).is_ok() {
-        let high_contrast = crate::ui::card_buttons::system_high_contrast().is_some();
-        let ink = footer_divider_color(high_contrast, &crate::ui::theme::SysColors::read());
+        let look = edit_style().look;
+        let ink = footer_divider_color(look.theme, &look.sys);
         let (l, t, r, b) =
             footer_divider_rect(rc.right - rc.left, rc.bottom - rc.top, dpi_for(hwnd));
         let brush = CreateSolidBrush(windows::Win32::Foundation::COLORREF(ink));
@@ -3002,6 +5055,12 @@ unsafe extern "system" fn body_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // #582: push buttons and checkboxes draw from the tokens in dark.
+    if msg == windows::Win32::UI::WindowsAndMessaging::WM_NOTIFY {
+        if let Some(answer) = answer_button_draw(hwnd, lparam) {
+            return answer;
+        }
+    }
     match msg {
         WM_COMMAND | WM_HSCROLL => {
             let parent = GetParent(hwnd).unwrap_or_default();
@@ -3015,16 +5074,24 @@ unsafe extern "system" fn body_wndproc(
         windows::Win32::UI::WindowsAndMessaging::WM_CTLCOLORSTATIC
             if is_hint_id(GetDlgCtrlID(HWND(lparam.0 as *mut c_void))) =>
         {
-            use windows::Win32::Graphics::Gdi::{
-                GetSysColor, GetSysColorBrush, SetBkMode, SetTextColor, COLOR_3DFACE,
-                COLOR_BTNTEXT, TRANSPARENT,
-            };
+            use windows::Win32::Graphics::Gdi::{SetBkMode, SetTextColor, TRANSPARENT};
             let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut c_void);
-            let high_contrast = crate::ui::card_buttons::system_high_contrast().is_some();
-            let ink = hint_text_color(high_contrast, GetSysColor(COLOR_BTNTEXT));
-            SetTextColor(hdc, windows::Win32::Foundation::COLORREF(ink));
+            SetTextColor(
+                hdc,
+                windows::Win32::Foundation::COLORREF(edit_style().hint_text),
+            );
             SetBkMode(hdc, TRANSPARENT);
-            LRESULT(GetSysColorBrush(COLOR_3DFACE).0 as isize)
+            LRESULT(face_brush_now().0 as isize)
+        }
+        // #582: the body's own face, where Settings paints it (dark).
+        windows::Win32::UI::WindowsAndMessaging::WM_ERASEBKGND if edit_style().paints_face => {
+            erase_with_face(hwnd, wparam)
+        }
+        // #877: a hairline is a one pixel static filled with the border token.
+        windows::Win32::UI::WindowsAndMessaging::WM_CTLCOLORSTATIC
+            if GetDlgCtrlID(HWND(lparam.0 as *mut c_void)) == ID_ROW_SEPARATOR =>
+        {
+            LRESULT(edit_style().hairline_brush.0 as isize)
         }
         // #934: a text box is the token fill with the token text on it.
         windows::Win32::UI::WindowsAndMessaging::WM_CTLCOLOREDIT => answer_edit_colors(
@@ -3040,6 +5107,12 @@ unsafe extern "system" fn body_wndproc(
                 windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut c_void),
                 true,
             )
+        }
+        // #582: every other label (and a group box's caption) in the text
+        // token on the painted face. Light and the system's high contrast take
+        // the default answer, as before.
+        windows::Win32::UI::WindowsAndMessaging::WM_CTLCOLORSTATIC if edit_style().paints_face => {
+            answer_label_colors(windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut c_void))
         }
         WM_VSCROLL => {
             let si = body_scroll_info(hwnd);
@@ -3182,10 +5255,10 @@ unsafe fn ensure_visible(body: HWND, ctrl: HWND) {
     if !ScreenToClient(body, &mut top).as_bool() || !ScreenToClient(body, &mut bottom).as_bool() {
         return;
     }
-    // Room above for the group's caption (and the window's top margin for the
-    // first group), a little below.
+    // Room above for the row's title and its hairline (and the window's top
+    // margin for the first row), a little below.
     let dpi = dpi_for(body);
-    let pad_top = to_px(GROUP_LABEL_TOP + MARGIN, dpi);
+    let pad_top = to_px(ROW_PAD + MARGIN, dpi);
     let pad_bottom = to_px(ROW_GAP, dpi);
     let new = scroll_into_view(
         si.nPos,
@@ -3472,21 +5545,88 @@ unsafe fn build_hint_font(body: HFONT, dpi: u32) -> HFONT {
 // UI construction
 // ---------------------------------------------------------------------------
 
-/// A tiny cursor for stacking rows top-to-bottom inside one group's content
-/// area. All coordinates are logical (96dpi) units, scaled at creation time.
+/// A cursor for stacking rows top-to-bottom down a page. All coordinates are
+/// logical (96dpi) units, scaled at creation time.
 struct Rows {
     x: i32,
     y: i32,
     w: i32,
+    /// Whether the next row is the page's first: it has no hairline above it.
+    first: bool,
+    /// The width of the control column. Rows whose controls are small buttons
+    /// narrow it, so a long title (a key combination) has the room.
+    ctl_w: i32,
 }
 
 impl Rows {
     fn new(x: i32, y: i32, w: i32) -> Self {
-        Rows { x, y, w }
+        Rows {
+            x,
+            y,
+            w,
+            first: true,
+            ctl_w: CONTROL_W,
+        }
     }
 
-    fn advance(&mut self) {
-        self.y += ROW_H + ROW_GAP;
+    /// The width of the title and description column.
+    fn left_w(&self) -> i32 {
+        self.w - self.ctl_w - COL_GAP
+    }
+
+    /// Where the control column starts.
+    fn control_x(&self) -> i32 {
+        self.right() - self.ctl_w
+    }
+
+    /// The right edge of the rows: where the control column ends.
+    fn right(&self) -> i32 {
+        self.x + self.w
+    }
+}
+
+/// How tall a row is for `desc_lines` lines of description (#877). A wide row
+/// adds the height its control takes from the title's line.
+fn row_height(desc_lines: i32) -> i32 {
+    if desc_lines == 0 {
+        ROW_PITCH
+    } else {
+        2 * ROW_PAD + ROW_TITLE_H + desc_lines * DESC_LINE_H
+    }
+}
+
+/// A row that has been started: where it sits and how tall it is.
+struct RowGeom {
+    y: i32,
+    h: i32,
+    desc_lines: i32,
+    /// Whether the description runs the page's width, under the control, so
+    /// the control sits on the title's line instead of the row's middle.
+    wide: bool,
+}
+
+impl RowGeom {
+    /// The top of a control of height [`ROW_H`]: centred in the row, or level
+    /// with the title when the description runs under it.
+    fn control_y(&self) -> i32 {
+        if self.wide {
+            self.y + ROW_PAD
+        } else {
+            self.y + (self.h - ROW_H) / 2
+        }
+    }
+
+    /// The top of the description.
+    fn desc_y(&self) -> i32 {
+        self.y
+            + ROW_PAD
+            + if self.wide {
+                ROW_H
+            } else if self.desc_lines == 0 {
+                0
+            } else {
+                ROW_TITLE_H
+            }
     }
 }
 
@@ -3579,6 +5719,7 @@ impl Ctx {
                         COMBO_SUBCLASS_ID,
                         0,
                     );
+                    subclass_combo_list(hwnd);
                 }
             }
             if class == WC_EDIT {
@@ -3612,6 +5753,127 @@ impl Ctx {
 }
 
 impl Ctx {
+    /// A hairline across the row that starts at `r.y` (#877).
+    fn hairline(&self, r: &Rows) {
+        let h = self.create(WC_STATIC, "", 0, 0, r.x, r.y, r.w, 1, ID_ROW_SEPARATOR);
+        self.set_anchor(h, Anchor::Hairline);
+    }
+
+    /// Starts a row (#877): the hairline above it (all but a page's first
+    /// row), then its title at the left. The caller makes the control, then
+    /// calls [`Ctx::end_row`]. The title comes right before the control in
+    /// z-order, which is what makes a screen reader name the control by it.
+    fn begin_row(&self, r: &mut Rows, title: &str, title_id: i32, desc_lines: i32) -> RowGeom {
+        self.begin_row_as(r, title, title_id, desc_lines, false)
+    }
+
+    /// [`Ctx::begin_row`] for a row whose description runs the page's width.
+    fn begin_wide_row(&self, r: &mut Rows, title: &str, title_id: i32, desc_lines: i32) -> RowGeom {
+        self.begin_row_as(r, title, title_id, desc_lines, true)
+    }
+
+    fn begin_row_as(
+        &self,
+        r: &mut Rows,
+        title: &str,
+        title_id: i32,
+        desc_lines: i32,
+        wide: bool,
+    ) -> RowGeom {
+        if !r.first {
+            self.hairline(r);
+        }
+        r.first = false;
+        let h = row_height(desc_lines) + if wide { ROW_H - ROW_TITLE_H } else { 0 };
+        let title_h = if desc_lines == 0 || wide {
+            ROW_H
+        } else {
+            ROW_TITLE_H
+        };
+        self.create(
+            WC_STATIC,
+            title,
+            0,
+            0,
+            r.x,
+            r.y + ROW_PAD,
+            r.left_w(),
+            title_h,
+            title_id,
+        );
+        RowGeom {
+            y: r.y,
+            h,
+            desc_lines,
+            wide,
+        }
+    }
+
+    /// Ends a row: its description under the title, made after the control so
+    /// the control is named by the title and not by the description (`wide`
+    /// lets the line run under the control column too), then the cursor moves
+    /// to the next row.
+    fn end_row(&self, r: &mut Rows, g: &RowGeom, desc: Option<(&str, i32)>) {
+        if let Some((text, id)) = desc {
+            let w = if g.wide { r.w } else { r.left_w() };
+            self.create(
+                WC_STATIC,
+                text,
+                0,
+                0,
+                r.x,
+                g.desc_y(),
+                w,
+                g.desc_lines * DESC_LINE_H,
+                id,
+            );
+        }
+        r.y += g.h;
+    }
+
+    /// A row whose control is a check box that carries the title itself, with
+    /// the description under it, lined up with the box's text (#972).
+    fn check_row(
+        &self,
+        r: &mut Rows,
+        text: &str,
+        id: i32,
+        desc: Option<(&str, i32)>,
+        desc_lines: i32,
+    ) -> HWND {
+        if !r.first {
+            self.hairline(r);
+        }
+        r.first = false;
+        let h = 2 * ROW_PAD + ROW_H + desc_lines * DESC_LINE_H;
+        let check = self.create(
+            WC_BUTTON,
+            text,
+            BS_AUTOCHECKBOX as u32 | WS_TABSTOP.0,
+            0,
+            r.x,
+            r.y + ROW_PAD,
+            r.w,
+            ROW_H,
+            id,
+        );
+        if let Some((text, id)) = desc {
+            self.create(
+                WC_STATIC,
+                text,
+                0,
+                0,
+                r.x + CHECKBOX_TEXT_INDENT_DP,
+                r.y + ROW_PAD + ROW_H,
+                r.w - CHECKBOX_TEXT_INDENT_DP,
+                desc_lines * DESC_LINE_H,
+                id,
+            );
+        }
+        r.y += h;
+        check
+    }
+
     /// Marks an already-created child as one of the elastic pieces of the
     /// Prompt/footer region (see [`Anchor`]).
     fn set_anchor(&self, hwnd: HWND, anchor: Anchor) {
@@ -3803,6 +6065,11 @@ fn apply_cloud_models(hwnd: HWND, combo_id: i32, fetched: &[String], configured:
 /// index in [`CLOUD_VENDORS`].
 const WM_CLOUD_MODELS: u32 = 0x8000 + 42; // WM_APP + 42
 
+/// Posted to the Settings window when a vendor has answered for a typed key:
+/// `wparam` is the vendor's index in [`CLOUD_VENDORS`], `lparam` the check's
+/// number and the verdict (`commit::encode_verdict`).
+const WM_KEY_CHECKED: u32 = 0x8000 + 48; // WM_APP + 48
+
 /// The cloud vendors Settings refreshes, in the order [`CloudModels`] stores
 /// them.
 const CLOUD_VENDORS: [crate::provider::model_list::Vendor; 3] = [
@@ -3845,6 +6112,7 @@ fn spawn_cloud_models_fetch(
             hwnd,
             index,
             key.clone(),
+            true,
             slots.clone(),
             sync.clone(),
             alive.clone(),
@@ -3862,6 +6130,10 @@ struct CloudSync {
     /// key field with the same key does not fetch again, and a failed fetch
     /// is retried on the next focus-out.
     fetched_keys: std::sync::Mutex<[String; 3]>,
+    /// The newest fetch number each vendor's list was saved to disk for
+    /// (#585). Held while the file is written, so the newer list wins. The UI
+    /// thread never takes it, so a slow disk cannot stall it.
+    saved_generation: std::sync::Mutex<[u64; 3]>,
 }
 
 /// Whether a worker holding `mine` is still the newest for its vendor.
@@ -3946,16 +6218,41 @@ fn fetch_for_typed_key(inner: &mut SettingsInner, index: usize) {
         inner.hwnd,
         index,
         key,
+        false,
         inner.cloud_models.clone(),
         inner.cloud_sync.clone(),
         inner.alive.clone(),
     );
 }
 
+/// Keeps a saved list for vendor `index` while nothing better is there: not
+/// over a fetched list, and not when a newer fetch has started. Does not mark
+/// a key as fetched, so a failed refresh is still retried. Returns whether it
+/// stored.
+fn store_cached_list(
+    slots: &CloudModels,
+    sync: &CloudSync,
+    index: usize,
+    mine: u64,
+    ids: Vec<String>,
+) -> bool {
+    let Ok(mut guard) = slots.lock() else {
+        return false;
+    };
+    if !is_current_generation(sync.generation[index].load(Ordering::SeqCst), mine)
+        || guard[index].is_some()
+    {
+        return false;
+    }
+    guard[index] = Some(ids);
+    true
+}
+
 fn spawn_one_cloud_fetch(
     hwnd: HWND,
     index: usize,
     key: String,
+    use_cache: bool,
     slots: CloudModels,
     sync: std::sync::Arc<CloudSync>,
     alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -3966,6 +6263,22 @@ fn spawn_one_cloud_fetch(
     let _ = std::thread::Builder::new()
         .name("settings-cloud-models".into())
         .spawn(move || {
+            // #585: the saved list first, so the dropdown is full before the
+            // network answers. The vendor is asked again either way.
+            if use_cache {
+                if let Some(ids) = crate::provider::model_cache::load(vendor) {
+                    if store_cached_list(&slots, &sync, index, mine, ids) {
+                        post_while_open(&alive, || unsafe {
+                            let _ = PostMessageW(
+                                Some(HWND(hwnd_raw as *mut c_void)),
+                                WM_CLOUD_MODELS,
+                                WPARAM(index),
+                                LPARAM(0),
+                            );
+                        });
+                    }
+                }
+            }
             let ids = match crate::provider::model_list::fetch(vendor, &key) {
                 Ok(ids) => ids,
                 Err(_) => {
@@ -3979,23 +6292,11 @@ fn spawn_one_cloud_fetch(
                     return;
                 }
             };
-            // A newer fetch for this vendor started while this one ran: its
-            // result wins, so this one is dropped. The check and the store
-            // happen under one lock, so an older worker cannot pass the check
-            // and then store after a newer one finished (#678).
-            let Ok(mut guard) = slots.lock() else {
-                return;
-            };
-            if !is_current_generation(sync.generation[index].load(Ordering::SeqCst), mine) {
+            // A failed fetch returned above and left the last good list (the
+            // slot and the saved copy) as it was.
+            if !store_fetched_list(&slots, &sync, index, mine, &key, ids) {
                 return;
             }
-            guard[index] = Some(ids);
-            // The fetched-key record is written under the same slots lock
-            // (always slots first, then keys), so it cannot go stale.
-            if let Ok(mut keys) = sync.fetched_keys.lock() {
-                keys[index] = key.trim().to_string();
-            }
-            drop(guard);
             post_while_open(&alive, || unsafe {
                 let _ = PostMessageW(
                     Some(HWND(hwnd_raw as *mut c_void)),
@@ -4005,6 +6306,53 @@ fn spawn_one_cloud_fetch(
                 );
             });
         });
+}
+
+/// Keeps a fetched list for vendor `index`, unless a newer fetch for that vendor
+/// started while this one ran: its result wins, so this one is dropped. The check
+/// and the store happen under one lock, so an older worker cannot pass the check
+/// and then store after a newer one finished (#678). Returns whether it stored.
+///
+/// An accepted list is also saved to disk (#585), after the slots lock is
+/// released (the UI thread takes that lock). Called from worker threads only.
+fn store_fetched_list(
+    slots: &CloudModels,
+    sync: &CloudSync,
+    index: usize,
+    mine: u64,
+    key: &str,
+    ids: Vec<String>,
+) -> bool {
+    let saved = ids.clone();
+    {
+        let Ok(mut guard) = slots.lock() else {
+            return false;
+        };
+        if !is_current_generation(sync.generation[index].load(Ordering::SeqCst), mine) {
+            return false;
+        }
+        guard[index] = Some(ids);
+        // The fetched-key record is written under the same slots lock (always
+        // slots first, then keys), so it cannot go stale.
+        if let Ok(mut keys) = sync.fetched_keys.lock() {
+            keys[index] = key.trim().to_string();
+        }
+    }
+    save_accepted_list(sync, index, mine, &saved);
+    true
+}
+
+/// Saves an accepted list to disk unless a newer fetch's list was saved
+/// already, so the newer list wins even when the workers finish out of order.
+fn save_accepted_list(sync: &CloudSync, index: usize, mine: u64, ids: &[String]) {
+    let Ok(mut saved) = sync.saved_generation.lock() else {
+        return;
+    };
+    if saved[index] > mine {
+        return;
+    }
+    crate::provider::model_cache::store(CLOUD_VENDORS[index], ids);
+    saved[index] = mine;
 }
 
 /// Runs `post` only while the Settings window is still open (#569). `alive`
@@ -4631,7 +6979,12 @@ fn ollama_installed() -> bool {
 /// The second shortcut's line (#823): named by what it is for, since the
 /// Copilot key line above it already says which key is the first.
 fn secondary_label(chord: &crate::hotkey::Chord) -> String {
-    format!("Shortcut for any keyboard: {}", chord_to_string(chord))
+    format!("&Shortcut for any keyboard: {}", chord_to_string(chord))
+}
+
+/// The Copilot key's line (#823).
+fn primary_label(chord: &crate::hotkey::Chord) -> String {
+    format!("Copilot &key: {}", chord_to_string(chord))
 }
 
 /// The Mode combo's rows: the tray submenu's four, in its order, labelled by
@@ -4679,9 +7032,9 @@ const PAUSE_MENU: [(crate::pause::PauseChoice, &str); 3] = [
 /// The pause shortcut's line; it may be unset (#873).
 fn pause_label(chord: &Option<crate::hotkey::Chord>) -> String {
     match chord {
-        Some(c) => format!("Pause shortcut: {}", chord_to_string(c)),
+        Some(c) => format!("Pause s&hortcut: {}", chord_to_string(c)),
         None => format!(
-            "Pause shortcut: {}",
+            "Pause s&hortcut: {}",
             crate::hotkey::pause_binding_label(None)
         ),
     }
@@ -4753,9 +7106,11 @@ fn send_command_to(hwnd: HWND, owner: HWND, command: crate::app::SettingsCommand
     }
     if !crate::app::post_settings_command(owner.0 as isize, command) {
         // Rule 7: say so inline, never a silent no-op.
-        if let Some(msg) = get_dlg_item(hwnd, ID_VALIDATION_MESSAGE) {
-            set_text(msg, "Wingman's main window is not running.");
-        }
+        say(
+            hwnd,
+            ID_VALIDATION_MESSAGE,
+            "Wingman's main window is not running.",
+        );
     }
 }
 
@@ -4770,22 +7125,31 @@ const WM_PAUSE_MENU: u32 = 0x8000 + 0x873;
 /// window's state: the owner is copied first, and nothing of the state is read
 /// after the menu, which may have outlived the window.
 unsafe fn run_pause_menu(hwnd: HWND) {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreatePopupMenu, DestroyMenu, IsWindow, TrackPopupMenu, MF_STRING,
-        TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
-    };
     let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const SettingsInner;
     if state.is_null() {
         return;
     }
     let owner = (*state).owner;
-    let Some(button) = get_dlg_item(hwnd, ID_PAUSE_BUTTON) else {
+    let labels: Vec<String> = PAUSE_MENU.iter().map(|(_, l)| l.to_string()).collect();
+    let Some(i) = pick_from_menu(hwnd, ID_PAUSE_BUTTON, &labels) else {
         return;
     };
-    let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
-        return;
+    if let Some((choice, _)) = PAUSE_MENU.get(i) {
+        send_command_to(hwnd, owner, crate::app::SettingsCommand::Pause(*choice));
+    }
+}
+
+/// A small menu under the button `button_id` with one item per label; the
+/// index picked, or `None` when it was dismissed or the window closed while
+/// the menu was up. Holds no borrow of the window's state.
+unsafe fn pick_from_menu(hwnd: HWND, button_id: i32, labels: &[String]) -> Option<usize> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, CreatePopupMenu, DestroyMenu, IsWindow, TrackPopupMenu, MF_STRING,
+        TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
     };
-    for (i, (_, label)) in PAUSE_MENU.iter().enumerate() {
+    let button = get_dlg_item(hwnd, button_id)?;
+    let menu = unsafe { CreatePopupMenu() }.ok()?;
+    for (i, label) in labels.iter().enumerate() {
         let text = wide_z(label);
         unsafe {
             let _ = AppendMenuW(menu, MF_STRING, i + 1, PCWSTR(text.as_ptr()));
@@ -4809,19 +7173,181 @@ unsafe fn run_pause_menu(hwnd: HWND) {
     }
     // A Quit while the menu was up closed the window: say nothing to it.
     if !IsWindow(Some(hwnd)).as_bool() {
-        return;
+        return None;
     }
-    let choice = usize::try_from(picked.0)
+    usize::try_from(picked.0)
         .ok()
         .and_then(|n| n.checked_sub(1))
-        .and_then(|i| PAUSE_MENU.get(i));
-    if let Some((choice, _)) = choice {
-        send_command_to(hwnd, owner, crate::app::SettingsCommand::Pause(*choice));
+        .filter(|i| *i < labels.len())
+}
+
+/// Posted by the Export button to the window itself, once the worker has the
+/// list of actions to offer (#1152). Same reason as [`WM_PAUSE_MENU`].
+const WM_EXPORT_MENU: u32 = 0x8000 + 0x874;
+
+/// The Export menu: the user's actions under the button; the pick goes to the
+/// app, which asks for the file name. The list is copied out before the menu.
+unsafe fn run_export_menu(hwnd: HWND) {
+    let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const SettingsInner;
+    if state.is_null() {
+        return;
+    }
+    let owner = (*state).owner;
+    let choices = (*state).export_choices.clone();
+    let labels: Vec<String> = choices.iter().map(|(_, name)| menu_label(name)).collect();
+    let Some(i) = pick_from_menu(hwnd, ID_EXPORT_ACTION, &labels) else {
+        return;
+    };
+    let Some((id, _)) = choices.into_iter().nth(i) else {
+        return;
+    };
+    if owner.0.is_null() {
+        return;
+    }
+    if !crate::app::post_export_pick(owner.0 as isize, id) {
+        say(hwnd, ID_VALIDATION_MESSAGE, MAIN_WINDOW_GONE);
+    }
+}
+
+/// A menu item's text with each `&` doubled, so a name shows as written.
+fn menu_label(name: &str) -> String {
+    name.replace('&', "&&")
+}
+
+const MAIN_WINDOW_GONE: &str = "Wingman's main window is not running.";
+
+/// What the Actions page's worker can be asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActionsJob {
+    /// Find the actions file, to open it.
+    Open,
+    /// List the actions the user wrote, for the Export menu.
+    Export,
+}
+
+/// What the worker found. The window acts on it: the shell and the menu are
+/// not for a worker thread.
+enum ActionsDone {
+    OpenPath(std::path::PathBuf),
+    Say(String),
+    Export(Result<Vec<(String, String)>, String>),
+}
+
+type ActionsSlot = std::sync::Arc<std::sync::Mutex<Option<ActionsDone>>>;
+
+/// Shown when there is no actions file yet (rule 7: a line, not a no-op).
+const NO_ACTIONS_FILE: &str = "There is no actions file yet. Import an action to start one.";
+const OPEN_ACTIONS_FAILED: &str = "Could not open the actions file.";
+const NO_ACTIONS_TO_EXPORT: &str =
+    "You have not written any actions yet, so there is nothing to export.";
+const ACTIONS_NOT_STARTED: &str = "Could not start. Try again.";
+
+/// The worker's whole job (#1152): the only place the Actions page reads the disk.
+fn run_actions_job(job: ActionsJob) -> ActionsDone {
+    match job {
+        ActionsJob::Open => match crate::actions::path() {
+            Ok(path) if path.exists() => ActionsDone::OpenPath(path),
+            Ok(_) => ActionsDone::Say(NO_ACTIONS_FILE.to_string()),
+            Err(_) => ActionsDone::Say(OPEN_ACTIONS_FAILED.to_string()),
+        },
+        ActionsJob::Export => ActionsDone::Export(
+            crate::actions::load_actions()
+                .map(|all| crate::actions::share::export_candidates(&all))
+                .map_err(|e| format!("{e:#}")),
+        ),
+    }
+}
+
+/// What the Export button does with the worker's list.
+#[derive(Debug, PartialEq, Eq)]
+enum ExportOutcome {
+    Menu(Vec<(String, String)>),
+    Say(String),
+}
+
+fn export_outcome(list: Result<Vec<(String, String)>, String>) -> ExportOutcome {
+    match list {
+        Ok(list) if list.is_empty() => ExportOutcome::Say(NO_ACTIONS_TO_EXPORT.to_string()),
+        Ok(list) => ExportOutcome::Menu(list),
+        Err(e) => ExportOutcome::Say(format!("Could not read your actions: {e}")),
+    }
+}
+
+/// Hands `job` to a worker thread; the answer comes back as
+/// `WM_SETTINGS_ACTIONS`. One at a time: a click while one runs does nothing,
+/// as the line it will print is on its way.
+fn start_actions_job(inner: &mut SettingsInner, job: ActionsJob) {
+    if inner.closing || inner.actions_busy.load(Ordering::SeqCst) {
+        return;
+    }
+    inner.actions_busy.store(true, Ordering::SeqCst);
+    let slot = inner.actions_slot.clone();
+    let alive = inner.alive.clone();
+    let busy = inner.actions_busy.clone();
+    let hwnd = inner.hwnd.0 as isize;
+    let spawned = std::thread::Builder::new()
+        .name("settings-actions".into())
+        .spawn(move || {
+            let done = run_actions_job(job);
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(done);
+            }
+            let mut posted = false;
+            post_while_open(&alive, || {
+                posted = unsafe {
+                    PostMessageW(
+                        Some(HWND(hwnd as *mut c_void)),
+                        WM_SETTINGS_ACTIONS,
+                        WPARAM(0),
+                        LPARAM(0),
+                    )
+                }
+                .is_ok();
+            });
+            // Nobody will answer: free the page for the next click.
+            if !posted {
+                busy.store(false, Ordering::SeqCst);
+            }
+        });
+    if spawned.is_err() {
+        inner.actions_busy.store(false, Ordering::SeqCst);
+        say(inner.hwnd, ID_VALIDATION_MESSAGE, ACTIONS_NOT_STARTED);
+    }
+}
+
+/// The worker's answer: open the file, say what is wrong, or ask the window to
+/// show the Export menu (not from here: this runs in the window's handler).
+fn take_actions(inner: &mut SettingsInner) {
+    inner.actions_busy.store(false, Ordering::SeqCst);
+    let Some(done) = inner.actions_slot.lock().ok().and_then(|mut g| g.take()) else {
+        return;
+    };
+    if inner.closing {
+        return;
+    }
+    match done {
+        ActionsDone::OpenPath(path) => {
+            if !open_url(&path.to_string_lossy()) {
+                say(inner.hwnd, ID_VALIDATION_MESSAGE, OPEN_ACTIONS_FAILED);
+            }
+        }
+        ActionsDone::Say(line) => say(inner.hwnd, ID_VALIDATION_MESSAGE, &line),
+        ActionsDone::Export(list) => match export_outcome(list) {
+            ExportOutcome::Say(line) => say(inner.hwnd, ID_VALIDATION_MESSAGE, &line),
+            ExportOutcome::Menu(list) => {
+                inner.export_choices = list;
+                unsafe {
+                    let _ = PostMessageW(Some(inner.hwnd), WM_EXPORT_MENU, WPARAM(0), LPARAM(0));
+                }
+            }
+        },
     }
 }
 
 /// Width of the "Open config file" button, in dp (#823).
 const OPEN_CONFIG_W: i32 = 120;
+/// #1152: the width of the Actions page's buttons, in dp.
+const ACTIONS_BUTTON_W: i32 = 140;
 /// #874: the width of "Add another provider".
 const ADD_PROVIDER_W: i32 = 170;
 
@@ -4837,9 +7363,7 @@ fn open_config_file(inner: &SettingsInner) {
         _ => false,
     };
     if !opened {
-        if let Some(msg) = get_dlg_item(inner.hwnd, ID_VALIDATION_MESSAGE) {
-            set_text(msg, OPEN_CONFIG_FAILED);
-        }
+        say(inner.hwnd, ID_VALIDATION_MESSAGE, OPEN_CONFIG_FAILED);
     }
 }
 
@@ -4862,6 +7386,56 @@ fn open_url(url: &str) -> bool {
 
 /// What the Ollama status shows until the probe reports (#527, #568).
 const OLLAMA_CHECKING_TEXT: &str = "Checking Ollama...";
+
+/// #828: the timer that moves the dots of [`OLLAMA_CHECKING_TEXT`] while the
+/// check runs. Set when the window opens, killed when the result arrives or
+/// the window closes, so nothing ticks once the check is done (AGENTS.md
+/// rule 5).
+const CHECK_TIMER_ID: usize = 0x346;
+const CHECK_TIMER_MS: u32 = 400;
+
+/// The cue's text for `frame`: one, two or three dots. Frame 2 is the static
+/// text the window is built with.
+fn checking_text(frame: usize) -> String {
+    format!("Checking Ollama{}", ".".repeat(frame % 3 + 1))
+}
+
+/// True for any frame of the cue, so a tick never overwrites another message
+/// (a started fix, a result).
+fn is_checking_text(text: &str) -> bool {
+    text.strip_prefix("Checking Ollama")
+        .is_some_and(|dots| matches!(dots, "." | ".." | "..."))
+}
+
+/// Starts the cue unless the user turned client-area animation off (then the
+/// static text stays).
+fn start_checking_animation(inner: &mut SettingsInner, animate: bool) {
+    if !animate || inner.checking_frame.is_some() {
+        return;
+    }
+    inner.checking_frame = Some(2);
+    unsafe { SetTimer(Some(inner.hwnd), CHECK_TIMER_ID, CHECK_TIMER_MS, None) };
+}
+
+fn tick_checking_animation(inner: &mut SettingsInner) {
+    let Some(frame) = inner.checking_frame else {
+        let _ = unsafe { KillTimer(Some(inner.hwnd), CHECK_TIMER_ID) };
+        return;
+    };
+    let next = (frame + 1) % 3;
+    inner.checking_frame = Some(next);
+    if let Some(status) = get_dlg_item(inner.hwnd, ID_OLLAMA_STATUS) {
+        if is_checking_text(&get_text(status)) {
+            set_text(status, &checking_text(next));
+        }
+    }
+}
+
+fn stop_checking_animation(inner: &mut SettingsInner) {
+    if inner.checking_frame.take().is_some() {
+        let _ = unsafe { KillTimer(Some(inner.hwnd), CHECK_TIMER_ID) };
+    }
+}
 
 /// The most characters the two-row Ollama status label shows without
 /// clipping, with room to spare for word wrapping (#527). Optional parts
@@ -5043,6 +7617,7 @@ fn build_ui_recorded(
     // controls made last are the last stops.
     let rail = create_rail(hwnd, instance, dpi, font);
     let body = create_body(hwnd, instance, dpi);
+    unsafe { apply_body_scrollbar_theme(body) };
     let ctx = Ctx {
         parent: std::cell::Cell::new(if body.0.is_null() { hwnd } else { body }),
         page: std::cell::Cell::new(None),
@@ -5055,39 +7630,24 @@ fn build_ui_recorded(
     };
     let content_x = MARGIN;
     let content_w = PAGE_W_DP - 2 * MARGIN;
+    let combo_style = (CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32;
 
-    // Every page stacks its groups from the top; these follow where the next
-    // group of each page starts and where its last one ended (dp).
-    let mut page_y = [PAGE_TOP_PAD_DP; 5];
+    // Where each page's last row ends (dp).
     let mut page_bottom = [0i32; 5];
-    let mut y;
 
-    // -- Providers (Models) --------------------------------------------
+    // -- Models ------------------------------------------------------------
     ctx.page.set(Some(Page::Models));
-    y = page_y[Page::Models.index()];
-    let providers_top = y;
-    y += GROUP_LABEL_TOP;
-    let mut r = Rows::new(content_x + MARGIN, y, content_w - 2 * MARGIN);
+    let mut r = Rows::new(content_x, PAGE_TOP_PAD_DP, content_w);
 
-    ctx.create(
-        WC_STATIC,
-        "Active provider:",
-        0,
-        0,
-        r.x,
-        r.y,
-        LABEL_W,
-        ROW_H,
-        0,
-    );
+    let g = ctx.begin_row(&mut r, "Active &provider", 0, 0);
     let active_combo = ctx.create(
         WC_COMBOBOX,
         "",
-        (CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32,
+        combo_style,
         0,
-        r.x + LABEL_W,
-        r.y,
-        r.w - LABEL_W,
+        r.control_x(),
+        g.control_y(),
+        CONTROL_W,
         ROW_H * 6,
         ID_ACTIVE_PROVIDER,
     );
@@ -5096,296 +7656,109 @@ fn build_ui_recorded(
     combo_add(active_combo, "Ollama (local)");
     combo_add(active_combo, "Gemini (Google)");
     combo_select_index(active_combo, combo_index_for_order(&config.providers.order));
-    r.advance();
+    ctx.end_row(&mut r, &g, None);
 
-    // OpenAI
-    ctx.slot.set(Some(Slot::OpenAi));
-    ctx.create(
-        WC_STATIC,
-        "OpenAI API key:",
-        0,
-        0,
-        r.x,
-        r.y,
-        LABEL_W,
-        ROW_H,
-        0,
-    );
-    ctx.create(
-        WC_EDIT,
-        &key_field_display(&config.providers.openai.api_key),
-        (ES_PASSWORD | ES_AUTOHSCROLL) as u32,
-        WS_EX_CLIENTEDGE,
-        r.x + LABEL_W,
-        r.y,
-        r.w - LABEL_W - 70,
-        ROW_H,
-        ID_OPENAI_KEY,
-    );
-    ctx.create(
-        WC_BUTTON,
-        "Show",
-        BS_AUTOCHECKBOX as u32,
-        0,
-        r.x + r.w - 62,
-        r.y,
-        62,
-        ROW_H,
-        ID_OPENAI_SHOW_KEY,
-    );
-    r.advance();
+    // The three cloud vendors: a key, a model and a thinking time each (#195).
+    // Every title names its vendor, so a screen reader hears "OpenAI model",
+    // not a third "Model" (#781).
+    let vendors = [
+        (
+            &CLOUD_ROWS[0],
+            key_field_display(&config.providers.openai.api_key),
+            &config.providers.openai.models[..],
+            &config.providers.openai.model[..],
+            effort_display(&config.providers.openai.effort).to_string(),
+        ),
+        (
+            &CLOUD_ROWS[1],
+            key_field_display(&config.providers.anthropic.api_key),
+            &config.providers.anthropic.models[..],
+            &config.providers.anthropic.model[..],
+            effort_display(&config.providers.anthropic.effort).to_string(),
+        ),
+        (
+            &CLOUD_ROWS[2],
+            key_field_display(&config.providers.gemini.api_key),
+            &config.providers.gemini.models[..],
+            &config.providers.gemini.model[..],
+            effort_display(&config.providers.gemini.effort).to_string(),
+        ),
+    ];
+    for (rows, key, models, model, effort) in vendors {
+        ctx.slot.set(Some(rows.slot));
+        let g = ctx.begin_row(&mut r, rows.key_title, 0, 0);
+        ctx.create(
+            WC_EDIT,
+            &key,
+            (ES_PASSWORD | ES_AUTOHSCROLL) as u32,
+            WS_EX_CLIENTEDGE,
+            r.control_x(),
+            g.control_y(),
+            CONTROL_W - SHOW_KEY_W - COL_GAP / 2,
+            ROW_H,
+            rows.key_id,
+        );
+        ctx.create(
+            WC_BUTTON,
+            "Show",
+            BS_AUTOCHECKBOX as u32,
+            0,
+            r.right() - SHOW_KEY_W,
+            g.control_y(),
+            SHOW_KEY_W,
+            ROW_H,
+            rows.show_id,
+        );
+        ctx.end_row(&mut r, &g, None);
 
-    ctx.create(WC_STATIC, "Model:", 0, 0, r.x, r.y, LABEL_W, ROW_H, 0);
-    let openai_model = ctx.create(
-        WC_COMBOBOX,
-        "",
-        (CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32,
-        0,
-        r.x + LABEL_W,
-        r.y,
-        r.w - LABEL_W,
-        ROW_H * 8,
-        ID_OPENAI_MODEL,
-    );
-    fill_model_combo(
-        openai_model,
-        &config.providers.openai.models,
-        &config.providers.openai.model,
-    );
-    r.advance();
+        let g = ctx.begin_row(&mut r, rows.model_title, 0, 0);
+        let model_combo = ctx.create(
+            WC_COMBOBOX,
+            "",
+            combo_style,
+            0,
+            r.control_x(),
+            g.control_y(),
+            CONTROL_W,
+            ROW_H * 8,
+            rows.model_id,
+        );
+        fill_model_combo(model_combo, models, model);
+        ctx.end_row(&mut r, &g, None);
 
-    ctx.create(
-        WC_STATIC,
-        "Thinking time:",
-        0,
-        0,
-        r.x,
-        r.y,
-        LABEL_W,
-        ROW_H,
-        0,
-    );
-    let openai_effort = ctx.create(
-        WC_COMBOBOX,
-        "",
-        (CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32,
-        0,
-        r.x + LABEL_W,
-        r.y,
-        r.w - LABEL_W,
-        ROW_H * 4,
-        ID_OPENAI_EFFORT,
-    );
-    for e in EFFORT_LABELS {
-        combo_add(openai_effort, e);
+        let g = ctx.begin_row(&mut r, rows.effort_title, rows.effort_title_id, 0);
+        let effort_combo = ctx.create(
+            WC_COMBOBOX,
+            "",
+            combo_style,
+            0,
+            r.control_x(),
+            g.control_y(),
+            CONTROL_W,
+            ROW_H * 4,
+            rows.effort_id,
+        );
+        for e in EFFORT_LABELS {
+            combo_add(effort_combo, e);
+        }
+        combo_select_with_custom(effort_combo, &EFFORT_LABELS, &effort);
+        ctx.end_row(&mut r, &g, None);
     }
-    combo_select_with_custom(
-        openai_effort,
-        &EFFORT_LABELS,
-        &effort_display(&config.providers.openai.effort),
-    );
-    r.advance();
-
-    // Anthropic
-    ctx.slot.set(Some(Slot::Anthropic));
-    ctx.create(
-        WC_STATIC,
-        "Anthropic API key:",
-        0,
-        0,
-        r.x,
-        r.y,
-        LABEL_W,
-        ROW_H,
-        0,
-    );
-    ctx.create(
-        WC_EDIT,
-        &key_field_display(&config.providers.anthropic.api_key),
-        (ES_PASSWORD | ES_AUTOHSCROLL) as u32,
-        WS_EX_CLIENTEDGE,
-        r.x + LABEL_W,
-        r.y,
-        r.w - LABEL_W - 70,
-        ROW_H,
-        ID_ANTHROPIC_KEY,
-    );
-    ctx.create(
-        WC_BUTTON,
-        "Show",
-        BS_AUTOCHECKBOX as u32,
-        0,
-        r.x + r.w - 62,
-        r.y,
-        62,
-        ROW_H,
-        ID_ANTHROPIC_SHOW_KEY,
-    );
-    r.advance();
-
-    ctx.create(WC_STATIC, "Model:", 0, 0, r.x, r.y, LABEL_W, ROW_H, 0);
-    let anthropic_model = ctx.create(
-        WC_COMBOBOX,
-        "",
-        (CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32,
-        0,
-        r.x + LABEL_W,
-        r.y,
-        r.w - LABEL_W,
-        ROW_H * 8,
-        ID_ANTHROPIC_MODEL,
-    );
-    fill_model_combo(
-        anthropic_model,
-        &config.providers.anthropic.models,
-        &config.providers.anthropic.model,
-    );
-    r.advance();
-
-    ctx.create(
-        WC_STATIC,
-        "Thinking time:",
-        0,
-        0,
-        r.x,
-        r.y,
-        LABEL_W,
-        ROW_H,
-        0,
-    );
-    let anthropic_effort = ctx.create(
-        WC_COMBOBOX,
-        "",
-        (CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32,
-        0,
-        r.x + LABEL_W,
-        r.y,
-        r.w - LABEL_W,
-        ROW_H * 4,
-        ID_ANTHROPIC_EFFORT,
-    );
-    for e in EFFORT_LABELS {
-        combo_add(anthropic_effort, e);
-    }
-    combo_select_with_custom(
-        anthropic_effort,
-        &EFFORT_LABELS,
-        &effort_display(&config.providers.anthropic.effort),
-    );
-    r.advance();
-
-    // Gemini (#195): same three rows as the other cloud providers.
-    ctx.slot.set(Some(Slot::Gemini));
-    ctx.create(
-        WC_STATIC,
-        "Gemini API key:",
-        0,
-        0,
-        r.x,
-        r.y,
-        LABEL_W,
-        ROW_H,
-        0,
-    );
-    ctx.create(
-        WC_EDIT,
-        &key_field_display(&config.providers.gemini.api_key),
-        (ES_PASSWORD | ES_AUTOHSCROLL) as u32,
-        WS_EX_CLIENTEDGE,
-        r.x + LABEL_W,
-        r.y,
-        r.w - LABEL_W - 70,
-        ROW_H,
-        ID_GEMINI_KEY,
-    );
-    ctx.create(
-        WC_BUTTON,
-        "Show",
-        BS_AUTOCHECKBOX as u32,
-        0,
-        r.x + r.w - 62,
-        r.y,
-        62,
-        ROW_H,
-        ID_GEMINI_SHOW_KEY,
-    );
-    r.advance();
-
-    ctx.create(WC_STATIC, "Model:", 0, 0, r.x, r.y, LABEL_W, ROW_H, 0);
-    let gemini_model = ctx.create(
-        WC_COMBOBOX,
-        "",
-        (CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32,
-        0,
-        r.x + LABEL_W,
-        r.y,
-        r.w - LABEL_W,
-        ROW_H * 8,
-        ID_GEMINI_MODEL,
-    );
-    fill_model_combo(
-        gemini_model,
-        &config.providers.gemini.models,
-        &config.providers.gemini.model,
-    );
-    r.advance();
-
-    ctx.create(
-        WC_STATIC,
-        "Thinking time:",
-        0,
-        0,
-        r.x,
-        r.y,
-        LABEL_W,
-        ROW_H,
-        ID_GEMINI_EFFORT_LABEL,
-    );
-    let gemini_effort = ctx.create(
-        WC_COMBOBOX,
-        "",
-        (CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32,
-        0,
-        r.x + LABEL_W,
-        r.y,
-        r.w - LABEL_W,
-        ROW_H * 4,
-        ID_GEMINI_EFFORT,
-    );
-    for e in EFFORT_LABELS {
-        combo_add(gemini_effort, e);
-    }
-    combo_select_with_custom(
-        gemini_effort,
-        &EFFORT_LABELS,
-        &effort_display(&config.providers.gemini.effort),
-    );
     sync_gemini_thinking_enabled(hwnd);
-    r.advance();
 
     // Ollama (#183): no key, only which pulled model to use. The combo starts
     // with the configured model alone; the pulled models are added when the
     // background fetch reports in (see `spawn_ollama_models_fetch`).
     ctx.slot.set(Some(Slot::Ollama));
-    ctx.create(
-        WC_STATIC,
-        "Ollama model:",
-        0,
-        0,
-        r.x,
-        r.y,
-        LABEL_W,
-        ROW_H,
-        0,
-    );
+    let g = ctx.begin_row(&mut r, "Oll&ama model", 0, 0);
     let ollama_model = ctx.create(
         WC_COMBOBOX,
         "",
-        (CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32,
+        combo_style,
         0,
-        r.x + LABEL_W,
-        r.y,
-        r.w - LABEL_W,
+        r.control_x(),
+        g.control_y(),
+        CONTROL_W,
         ROW_H * 8,
         ID_OLLAMA_MODEL,
     );
@@ -5396,79 +7769,46 @@ fn build_ui_recorded(
     if !labels.is_empty() {
         combo_select_index(ollama_model, selected as i32);
     }
-    r.advance();
+    ctx.end_row(&mut r, &g, None);
 
     // #874: shows the providers that are hidden. Under the blocks it
     // reveals, so a reader reaches it after the rows they can already see.
     ctx.slot.set(Some(Slot::AddButton));
+    let g = ctx.begin_row(&mut r, "Other providers", 0, 0);
     ctx.create(
         WC_BUTTON,
         "Add another provider",
         BS_PUSHBUTTON as u32 | WS_TABSTOP.0,
         0,
-        r.x + LABEL_W,
-        r.y,
+        r.control_x(),
+        g.control_y(),
         ADD_PROVIDER_W,
         ROW_H,
         ID_ADD_PROVIDER,
     );
-    r.advance();
+    ctx.end_row(&mut r, &g, None);
 
     // #427: the cloud model dropdowns list what the provider offers (or
     // what is in config.toml), so say where to add one that is missing.
     ctx.slot.set(Some(Slot::Hint));
-    ctx.create(
-        WC_STATIC,
+    let g = ctx.begin_row(
+        &mut r,
         model_list_hint_for(config.mode),
-        0,
-        0,
-        r.x,
-        r.y,
-        r.w - OPEN_CONFIG_W - 8,
-        ROW_H,
         ID_MODEL_LIST_HINT,
+        0,
     );
     ctx.create(
         WC_BUTTON,
         "Open config file",
         BS_PUSHBUTTON as u32 | WS_TABSTOP.0,
         0,
-        r.x + r.w - OPEN_CONFIG_W,
-        r.y,
+        r.control_x(),
+        g.control_y(),
         OPEN_CONFIG_W,
         ROW_H,
         ID_OPEN_CONFIG,
     );
-    r.advance();
-    ctx.slot.set(None);
-
-    // `r` already moved past the last row and its gap (#785).
-    let providers_bottom = r.y + 4;
-    // Created last, once the real extent of what it should enclose is
-    // known, so its height doesn't need to be precomputed by hand. This
-    // does put it on top in z-order, but a BS_GROUPBOX only ever paints its
-    // frame outline and caption text (its interior is left untouched, not
-    // filled), and this layout keeps that outline/caption clear of every
-    // field it encloses, so nothing ends up visually covered.
-    ctx.slot.set(Some(Slot::Frame));
-    ctx.create(
-        WC_BUTTON,
-        "Providers",
-        BS_GROUPBOX as u32,
-        0,
-        content_x,
-        providers_top,
-        content_w,
-        providers_bottom - providers_top,
-        0,
-    );
-    // The Ollama card under the frame shows with the Ollama block and moves
-    // up with the frame (#874).
-    ctx.slot.set(Some(Slot::OllamaCard));
-
-    y = providers_bottom + GROUP_GAP;
-    page_y[Page::Models.index()] = y;
-    page_bottom[Page::Models.index()] = providers_bottom;
+    ctx.end_row(&mut r, &g, None);
 
     // -- Ollama status (#14, #15) ----------------------------------------
     // One read-only line: whether anything answers on the configured
@@ -5479,26 +7819,26 @@ fn build_ui_recorded(
     // local models support vision. See `ollama_status_line`.
     //
     // Read-only: choosing Ollama as the active provider and its model is
-    // done in the Providers group above (#183). `base_url` stays a
-    // config.toml setting.
-    y = page_y[Page::Models.index()];
-    let ollama_top = y;
-    y += GROUP_LABEL_TOP;
+    // done in the rows above (#183). `base_url` stays a config.toml setting.
+    // It shows with the Ollama block and moves up with the rows above it
+    // (#874).
+    ctx.slot.set(Some(Slot::OllamaCard));
+    ctx.hairline(&r);
     // The text is a placeholder until the worker reports (#527, #568), so the
     // window never waits on Ollama or the disk. The link button sits at the
-    // right of the two text rows, so it adds no height to the window (#481);
-    // it is created hidden and shown when the result says it has a link, so
-    // the text is always laid out narrower to leave room for it.
-    let link_w = OLLAMA_LINK_W + 12;
+    // right of the two text rows; it is created hidden and shown when the
+    // result says it has a link, so the text is always laid out narrower to
+    // leave room for it.
+    let link_w = OLLAMA_LINK_W + COL_GAP;
     ctx.create(
         WC_STATIC,
         OLLAMA_CHECKING_TEXT,
         0,
         0,
-        content_x + MARGIN,
-        y,
-        content_w - 2 * MARGIN - link_w,
-        ROW_H * 2,
+        r.x,
+        r.y + ROW_PAD,
+        r.w - link_w,
+        OLLAMA_STATUS_H,
         ID_OLLAMA_STATUS,
     );
     ctx.create(
@@ -5506,8 +7846,8 @@ fn build_ui_recorded(
         "Local models",
         BS_PUSHBUTTON as u32,
         0,
-        content_x + content_w - MARGIN - OLLAMA_LINK_W,
-        y + (ROW_H * 2 - BTN_H) / 2,
+        r.x + r.w - OLLAMA_LINK_W,
+        r.y + ROW_PAD + (OLLAMA_STATUS_H - BTN_H) / 2,
         OLLAMA_LINK_W,
         BTN_H,
         ID_OLLAMA_LINK,
@@ -5517,32 +7857,20 @@ fn build_ui_recorded(
             let _ = ShowWindow(link, SW_HIDE);
         }
     }
-    y += ROW_H * 2;
+    r.y += 2 * ROW_PAD + OLLAMA_STATUS_H;
     // #566: pull a model by name. The name box, a Pull/Stop button, and one
     // line for progress or the reason it failed. No list of suggested
     // models: the user types the name (see docs/providers.md).
-    let pull_x = content_x + MARGIN;
-    let pull_inner_w = content_w - 2 * MARGIN;
-    ctx.create(
-        WC_STATIC,
-        "Pull model:",
-        0,
-        0,
-        pull_x,
-        y + 3,
-        LABEL_W,
-        ROW_H,
-        0,
-    );
+    let g = ctx.begin_row(&mut r, "P&ull model", 0, 0);
     ctx.create(
         WC_EDIT,
         "",
         ES_AUTOHSCROLL as u32,
         WS_EX_CLIENTEDGE,
-        pull_x + LABEL_W,
-        y,
-        pull_inner_w - LABEL_W - OLLAMA_PULL_BTN_W - 8,
-        ROW_H + 4,
+        r.control_x(),
+        g.control_y(),
+        CONTROL_W - OLLAMA_PULL_BTN_W - COL_GAP / 2,
+        ROW_H,
         ID_PULL_NAME,
     );
     ctx.create(
@@ -5550,60 +7878,44 @@ fn build_ui_recorded(
         "Pull",
         BS_PUSHBUTTON as u32,
         0,
-        pull_x + pull_inner_w - OLLAMA_PULL_BTN_W,
-        y - 1,
+        r.right() - OLLAMA_PULL_BTN_W,
+        g.control_y(),
         OLLAMA_PULL_BTN_W,
-        BTN_H,
+        ROW_H,
         ID_PULL_BUTTON,
     );
-    y += BTN_H + 4;
+    // Progress or the reason it failed, the width of the page: it is a
+    // result, not a hint, so it keeps the label colour.
+    ctx.end_row(&mut r, &g, None);
     ctx.create(
         WC_STATIC,
         "",
         0,
         0,
-        pull_x,
-        y,
-        pull_inner_w,
-        ROW_H * 2,
+        r.x,
+        r.y - ROW_PAD,
+        r.w,
+        PULL_STATUS_H,
         ID_PULL_STATUS,
     );
-    y += ROW_H * 2;
-    let ollama_bottom = y + 4;
-    ctx.create(
-        WC_BUTTON,
-        "Ollama",
-        BS_GROUPBOX as u32,
-        0,
-        content_x,
-        ollama_top,
-        content_w,
-        ollama_bottom - ollama_top,
-        0,
-    );
-    y = ollama_bottom + GROUP_GAP;
-    page_y[Page::Models.index()] = y;
-    page_bottom[Page::Models.index()] = ollama_bottom;
+    r.y += PULL_STATUS_H;
     ctx.slot.set(None);
+    page_bottom[Page::Models.index()] = r.y;
 
-    // -- Hotkeys (General) --------------------------------------------------------
+    // -- General -------------------------------------------------------------
     ctx.page.set(Some(Page::General));
-    y = page_y[Page::General.index()];
-    let hotkeys_top = y;
-    y += GROUP_LABEL_TOP;
-    let mut r = Rows::new(content_x + MARGIN, y, content_w - 2 * MARGIN);
+    let mut r = Rows::new(content_x, PAGE_TOP_PAD_DP, content_w);
     let change_w = 90;
-    let label_w = r.w - change_w - 12;
     // #873: Mode and Pause act at once, through the tray's own handlers.
-    ctx.create(WC_STATIC, "Mode:", 0, 0, r.x, r.y, LABEL_W, ROW_H, 0);
+    let g = ctx.begin_row(&mut r, "&Mode", 0, 2);
     let mode_combo = ctx.create(
         WC_COMBOBOX,
         "",
-        (CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32,
+        combo_style,
         0,
-        r.x + LABEL_W,
-        r.y,
-        r.w - LABEL_W,
+        r.control_x(),
+        g.control_y(),
+        CONTROL_W,
         ROW_H * 5,
         ID_MODE,
     );
@@ -5611,38 +7923,36 @@ fn build_ui_recorded(
         combo_add(mode_combo, m.label());
     }
     combo_select(mode_combo, config.mode.label());
-    r.advance();
+    ctx.end_row(&mut r, &g, Some((MODE_DESC, ID_ROW_DESC)));
+
+    // The rows with only small buttons give their title the room.
+    r.ctl_w = 2 * change_w + COL_GAP / 2;
     let paused_now = crate::pause::is_paused_now();
     let (can_pause, can_resume) = pause_buttons_enabled(paused_now);
-    ctx.create(
-        WC_STATIC,
+    let g = ctx.begin_row(
+        &mut r,
         &pause_status_line(paused_now.then_some("Paused")),
-        0,
-        0,
-        r.x,
-        r.y,
-        label_w - change_w - 8,
-        ROW_H,
         ID_PAUSE_STATUS,
+        0,
     );
     let pause_button = ctx.create(
         WC_BUTTON,
-        "Pause...",
+        "&Pause...",
         BS_PUSHBUTTON as u32 | WS_TABSTOP.0,
         0,
-        r.x + r.w - 2 * change_w - 8,
-        r.y,
+        r.right() - 2 * change_w - COL_GAP / 2,
+        g.control_y(),
         change_w,
         ROW_H,
         ID_PAUSE_BUTTON,
     );
     let resume_button = ctx.create(
         WC_BUTTON,
-        "Resume",
+        "&Resume",
         BS_PUSHBUTTON as u32 | WS_TABSTOP.0,
         0,
-        r.x + r.w - change_w,
-        r.y,
+        r.right() - change_w,
+        g.control_y(),
         change_w,
         ROW_H,
         ID_RESUME_BUTTON,
@@ -5651,275 +7961,131 @@ fn build_ui_recorded(
         let _ = EnableWindow(pause_button, can_pause);
         let _ = EnableWindow(resume_button, can_resume);
     }
-    r.advance();
-    ctx.create(
-        WC_STATIC,
-        &format!("Copilot key: {}", chord_to_string(&config.hotkeys.primary)),
-        0,
-        0,
-        r.x,
-        r.y,
-        label_w,
-        ROW_H,
-        ID_PRIMARY_LABEL,
-    );
-    ctx.create(
-        WC_BUTTON,
-        "Change...",
-        BS_PUSHBUTTON as u32 | WS_TABSTOP.0,
-        0,
-        r.x + r.w - change_w,
-        r.y,
-        change_w,
-        ROW_H,
-        ID_CHANGE_PRIMARY,
-    );
-    r.advance();
-    ctx.create(
-        WC_STATIC,
-        &secondary_label(&config.hotkeys.secondary),
-        0,
-        0,
-        r.x,
-        r.y,
-        label_w,
-        ROW_H,
-        ID_SECONDARY_LABEL,
-    );
-    ctx.create(
-        WC_BUTTON,
-        "Change...",
-        BS_PUSHBUTTON as u32 | WS_TABSTOP.0,
-        0,
-        r.x + r.w - change_w,
-        r.y,
-        change_w,
-        ROW_H,
-        ID_CHANGE_SECONDARY,
-    );
-    r.advance();
-    // #873: the pause shortcut, moved here from the tray menu.
-    ctx.create(
-        WC_STATIC,
+    ctx.end_row(&mut r, &g, None);
+
+    // The three key rows: what it is, and the button that changes it.
+    for (label, id_label, button) in [
+        (
+            primary_label(&config.hotkeys.primary),
+            ID_PRIMARY_LABEL,
+            ID_CHANGE_PRIMARY,
+        ),
+        (
+            secondary_label(&config.hotkeys.secondary),
+            ID_SECONDARY_LABEL,
+            ID_CHANGE_SECONDARY,
+        ),
+    ] {
+        let g = ctx.begin_row(&mut r, &label, id_label, 0);
+        ctx.create(
+            WC_BUTTON,
+            "Change...",
+            BS_PUSHBUTTON as u32 | WS_TABSTOP.0,
+            0,
+            r.right() - change_w,
+            g.control_y(),
+            change_w,
+            ROW_H,
+            button,
+        );
+        ctx.end_row(&mut r, &g, None);
+    }
+    // #873: the pause shortcut, moved here from the tray menu. The learn
+    // flow's whole conversation happens on the line under it, inline: never a
+    // dialog and never a card (rule 7).
+    let g = ctx.begin_wide_row(
+        &mut r,
         &pause_label(&config.hotkeys.pause),
-        0,
-        0,
-        r.x,
-        r.y,
-        label_w,
-        ROW_H,
         ID_PAUSE_LABEL,
+        1,
     );
     ctx.create(
         WC_BUTTON,
         "Change...",
         BS_PUSHBUTTON as u32 | WS_TABSTOP.0,
         0,
-        r.x + r.w - change_w,
-        r.y,
+        r.right() - change_w,
+        g.control_y(),
         change_w,
         ROW_H,
         ID_CHANGE_PAUSE,
     );
-    r.advance();
-    // The learn flow's whole conversation happens on this one line, inline:
-    // never a dialog and never a card (rule 7).
+    ctx.end_row(
+        &mut r,
+        &g,
+        Some(("Click Change, then press the new key.", ID_HOTKEY_STATUS)),
+    );
+
+    r.ctl_w = CONTROL_W;
+
+    // #393: what the Wingman key does while a card is showing. Each row applies
+    // at once and the key reads the setting on every press, so no restart.
+    let g = ctx.begin_row(&mut r, "Wingman ke&y on a card", 0, 0);
+    let key_mode = ctx.create(
+        WC_COMBOBOX,
+        "",
+        combo_style,
+        0,
+        r.control_x(),
+        g.control_y(),
+        CONTROL_W,
+        ROW_H * 5,
+        ID_KEY_MODE,
+    );
+    for label in KEY_MODE_LABELS {
+        combo_add(key_mode, label);
+    }
+    combo_select(key_mode, key_mode_label(config.hotkeys.key_mode_value()));
+    ctx.end_row(&mut r, &g, None);
+
+    let g = ctx.begin_row(&mut r, DOUBLE_PRESS_LABEL, 0, 1);
+    ctx.create(
+        WC_EDIT,
+        &config.hotkeys.double_press_ms.to_string(),
+        (ES_NUMBER | ES_AUTOHSCROLL) as u32,
+        WS_EX_CLIENTEDGE,
+        r.control_x(),
+        g.control_y(),
+        CARD_SECONDS_EDIT_W,
+        ROW_H,
+        ID_DOUBLE_PRESS,
+    );
     ctx.create(
         WC_STATIC,
-        "Click Change, then press the new key.",
+        DOUBLE_PRESS_UNIT,
         0,
         0,
-        r.x,
-        r.y,
-        r.w,
+        r.control_x() + CARD_SECONDS_EDIT_W + COL_GAP / 2,
+        g.control_y(),
+        CONTROL_W - CARD_SECONDS_EDIT_W - COL_GAP / 2,
         ROW_H,
-        ID_HOTKEY_STATUS,
+        0,
     );
-    r.advance();
+    ctx.end_row(&mut r, &g, Some((DOUBLE_PRESS_NOTE, ID_ROW_DESC)));
 
-    // Autostart state is owned by Windows, not by Config -- read the Run key
-    // itself so the box can never disagree with reality.
-    let autostart = ctx.create(
-        WC_BUTTON,
-        "Start with Windows",
-        BS_AUTOCHECKBOX as u32 | WS_TABSTOP.0,
-        0,
-        r.x,
-        r.y,
-        r.w,
-        ROW_H,
-        ID_AUTOSTART,
-    );
-    set_checkbox(autostart, crate::autostart::is_enabled());
+    let click_away = ctx.check_row(&mut r, CLICK_AWAY_LABEL, ID_CLICK_AWAY, None, 0);
+    set_checkbox(click_away, config.options.click_away_dismiss);
+
+    // Autostart state is owned by Windows, not by Config. The box starts
+    // unchecked: the Run key is read by a worker once the window exists (#1105),
+    // so the box can never disagree with reality for long.
+    let autostart = ctx.check_row(&mut r, "Start with &Windows", ID_AUTOSTART, None, 0);
     // Portable mode (#130) makes no registry writes, so the switch is greyed.
     if crate::portable::is_portable() {
         unsafe {
             let _ = EnableWindow(autostart, false);
         }
     }
-    r.advance();
-
-    let hotkeys_bottom = r.y + 4;
-    ctx.create(
-        WC_BUTTON,
-        "General",
-        BS_GROUPBOX as u32,
-        0,
-        content_x,
-        hotkeys_top,
-        content_w,
-        hotkeys_bottom - hotkeys_top,
-        0,
-    );
-    y = hotkeys_bottom + GROUP_GAP;
-    page_y[Page::General.index()] = y;
-    page_bottom[Page::General.index()] = hotkeys_bottom;
-
-    // -- Capture (Privacy) ----------------------------------------------------------
-    ctx.page.set(Some(Page::Privacy));
-    y = page_y[Page::Privacy.index()];
-    let capture_top = y;
-    y += GROUP_LABEL_TOP;
-    let mut r = Rows::new(content_x + MARGIN, y, content_w - 2 * MARGIN);
-    ctx.create(
-        WC_STATIC,
-        "Screenshot detail:",
-        0,
-        0,
-        r.x,
-        r.y,
-        LABEL_W,
-        ROW_H,
-        0,
-    );
-    let max_edge = ctx.create(
-        WC_COMBOBOX,
-        "",
-        (CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32,
-        0,
-        r.x + LABEL_W,
-        r.y,
-        r.w - LABEL_W,
-        ROW_H * 6,
-        ID_MAX_EDGE,
-    );
-    for v in MAX_EDGE_LABELS {
-        combo_add(max_edge, v);
-    }
-    combo_select_with_custom(
-        max_edge,
-        &MAX_EDGE_LABELS,
-        &max_edge_display(config.capture.max_edge),
-    );
-
-    r.advance();
-
-    ctx.create(WC_STATIC, "Screen:", 0, 0, r.x, r.y, LABEL_W, ROW_H, 0);
-    let monitor = ctx.create(
-        WC_COMBOBOX,
-        "",
-        (CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32,
-        0,
-        r.x + LABEL_W,
-        r.y,
-        r.w - LABEL_W,
-        ROW_H * 4,
-        ID_MONITOR,
-    );
-    for v in MONITOR_LABELS {
-        combo_add(monitor, v);
-    }
-    combo_select_with_custom(
-        monitor,
-        &MONITOR_LABELS,
-        &monitor_display(&config.capture.monitor),
-    );
-    r.advance();
-
-    // #341: a one-line hint, since "screenshot detail" alone doesn't say
-    // what changes or why it costs more.
-    ctx.create(
-        WC_STATIC,
-        "Higher reads small text better, costs more.",
-        0,
-        0,
-        r.x,
-        r.y,
-        r.w,
-        ROW_H,
-        ID_CAPTURE_DETAIL_HINT,
-    );
-    r.advance();
-
-    // #509: capture.redact. The hint is two rows tall so it wraps in words
-    // rather than running off the group.
-    let redact = ctx.create(
-        WC_BUTTON,
-        REDACT_LABEL,
-        BS_AUTOCHECKBOX as u32 | WS_TABSTOP.0,
-        0,
-        r.x,
-        r.y,
-        r.w,
-        ROW_H,
-        ID_REDACT,
-    );
-    set_checkbox(redact, config.capture.redact);
-    r.advance();
-    ctx.create(
-        WC_STATIC,
-        REDACT_HINT,
-        0,
-        0,
-        r.x + CHECKBOX_TEXT_INDENT_DP,
-        r.y,
-        r.w - CHECKBOX_TEXT_INDENT_DP,
-        ROW_H * 2,
-        ID_REDACT_HINT,
-    );
-    // The note's own two rows, then the group's usual bottom padding (#785).
-    r.y += ROW_H * 2;
-    let capture_bottom = r.y + 4;
-    ctx.create(
-        WC_BUTTON,
-        "Capture",
-        BS_GROUPBOX as u32,
-        0,
-        content_x,
-        capture_top,
-        content_w,
-        capture_bottom - capture_top,
-        0,
-    );
-    y = capture_bottom + GROUP_GAP;
-    page_y[Page::Privacy.index()] = y;
-    page_bottom[Page::Privacy.index()] = capture_bottom;
 
     // -- Card (General) ---------------------------------------------------------
-    ctx.page.set(Some(Page::General));
-    y = page_y[Page::General.index()];
-    let card_top = y;
-    y += GROUP_LABEL_TOP;
-    let mut r = Rows::new(content_x + MARGIN, y, content_w - 2 * MARGIN);
-
-    ctx.create(
-        WC_STATIC,
-        CARD_SECONDS_LABEL,
-        0,
-        0,
-        r.x,
-        r.y,
-        LABEL_W,
-        ROW_H,
-        0,
-    );
+    let g = ctx.begin_row(&mut r, CARD_SECONDS_LABEL, 0, 1);
     ctx.create(
         WC_EDIT,
         &config.ui.card_seconds.to_string(),
         (ES_NUMBER | ES_AUTOHSCROLL) as u32,
         WS_EX_CLIENTEDGE,
-        r.x + LABEL_W,
-        r.y,
+        r.control_x(),
+        g.control_y(),
         CARD_SECONDS_EDIT_W,
         ROW_H,
         ID_CARD_SECONDS,
@@ -5929,23 +8095,23 @@ fn build_ui_recorded(
         CARD_SECONDS_UNIT,
         0,
         0,
-        r.x + LABEL_W + CARD_SECONDS_EDIT_W + 8,
-        r.y,
-        r.w - LABEL_W - CARD_SECONDS_EDIT_W - 8,
+        r.control_x() + CARD_SECONDS_EDIT_W + COL_GAP / 2,
+        g.control_y(),
+        CONTROL_W - CARD_SECONDS_EDIT_W - COL_GAP / 2,
         ROW_H,
         0,
     );
-    r.advance();
+    ctx.end_row(&mut r, &g, Some((CARD_SECONDS_NOTE, ID_ROW_DESC)));
 
-    ctx.create(WC_STATIC, "Text scale:", 0, 0, r.x, r.y, LABEL_W, ROW_H, 0);
+    let g = ctx.begin_row(&mut r, "&Text scale", 0, 0);
     let track = ctx.create(
         TRACKBAR_CLASS_STR,
         "",
         TBS_HORZ as u32,
         0,
-        r.x + LABEL_W,
-        r.y,
-        r.w - LABEL_W - 60,
+        r.control_x(),
+        g.control_y(),
+        CONTROL_W - TEXT_SCALE_LABEL_W,
         ROW_H,
         ID_TEXT_SCALE_TRACK,
     );
@@ -5958,6 +8124,7 @@ fn build_ui_recorded(
         );
         SendMessageW(track, TBM_SETLINESIZE, None, Some(LPARAM(5)));
         SendMessageW(track, TBM_SETPAGESIZE, None, Some(LPARAM(10)));
+        crate::ui::settings_trackbar::track_hover(track, || edit_style().paints_face);
         let pos = (clamp_text_scale(config.ui.text_scale) * 100.0).round() as i32;
         SendMessageW(
             track,
@@ -5966,31 +8133,30 @@ fn build_ui_recorded(
             Some(LPARAM(pos as isize)),
         );
     }
-    let scale_label = ctx.create(
+    ctx.create(
         WC_STATIC,
-        &format!("{:.2}x", clamp_text_scale(config.ui.text_scale)),
+        &text_scale_label(config.ui.text_scale),
         0,
         0,
-        r.x + r.w - 55,
-        r.y,
-        55,
+        r.right() - TEXT_SCALE_LABEL_W + COL_GAP / 2,
+        g.control_y(),
+        TEXT_SCALE_LABEL_W - COL_GAP / 2,
         ROW_H,
         ID_TEXT_SCALE_LABEL,
     );
-    let _ = scale_label;
-    r.advance();
+    ctx.end_row(&mut r, &g, None);
 
     // #498: where the card appears. The monitor list is read when Settings
     // opens, so a display plugged in afterwards shows up next time.
-    ctx.create(WC_STATIC, "Card corner:", 0, 0, r.x, r.y, LABEL_W, ROW_H, 0);
+    let g = ctx.begin_row(&mut r, "Card &corner", 0, 0);
     let corner = ctx.create(
         WC_COMBOBOX,
         "",
-        (CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32,
+        combo_style,
         0,
-        r.x + LABEL_W,
-        r.y,
-        r.w - LABEL_W,
+        r.control_x(),
+        g.control_y(),
+        CONTROL_W,
         ROW_H * 7,
         ID_CARD_CORNER,
     );
@@ -5998,27 +8164,17 @@ fn build_ui_recorded(
         combo_add(corner, label);
     }
     combo_select(corner, card_corner_label(config.ui.card_corner));
-    r.advance();
+    ctx.end_row(&mut r, &g, None);
 
-    ctx.create(
-        WC_STATIC,
-        "Card monitor:",
-        0,
-        0,
-        r.x,
-        r.y,
-        LABEL_W,
-        ROW_H,
-        ID_CARD_MONITOR_LABEL,
-    );
+    let g = ctx.begin_row(&mut r, "Card m&onitor", ID_CARD_MONITOR_LABEL, 0);
     let card_monitor = ctx.create(
         WC_COMBOBOX,
         "",
-        (CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32,
+        combo_style,
         0,
-        r.x + LABEL_W,
-        r.y,
-        r.w - LABEL_W,
+        r.control_x(),
+        g.control_y(),
+        CONTROL_W,
         ROW_H * 8,
         ID_CARD_MONITOR,
     );
@@ -6033,50 +8189,86 @@ fn build_ui_recorded(
         &monitor_presets,
         &card_monitor_display(&config.ui.card_monitor, monitors),
     );
-    r.advance();
+    ctx.end_row(&mut r, &g, None);
+    page_bottom[Page::General.index()] = r.y;
 
-    let card_bottom = r.y + 4;
-    ctx.create(
-        WC_BUTTON,
-        "Card",
-        BS_GROUPBOX as u32,
-        0,
-        content_x,
-        card_top,
-        content_w,
-        card_bottom - card_top,
-        0,
-    );
-    y = card_bottom + GROUP_GAP;
-    page_y[Page::General.index()] = y;
-    page_bottom[Page::General.index()] = card_bottom;
-
-    // -- Forms (#403, Privacy) -------------------------------------------------
+    // -- Privacy -------------------------------------------------------------
     ctx.page.set(Some(Page::Privacy));
-    y = page_y[Page::Privacy.index()];
-    let forms_top = y;
-    y += GROUP_LABEL_TOP;
-    let mut r = Rows::new(content_x + MARGIN, y, content_w - 2 * MARGIN);
-
-    ctx.create(
-        WC_STATIC,
-        "Review before filling:",
+    let mut r = Rows::new(content_x, PAGE_TOP_PAD_DP, content_w);
+    // #341: a one-line note, since "screenshot detail" alone doesn't say what
+    // changes or why it costs more.
+    let g = ctx.begin_row(&mut r, "Screenshot &detail", 0, 1);
+    let max_edge = ctx.create(
+        WC_COMBOBOX,
+        "",
+        combo_style,
         0,
-        0,
-        r.x,
-        r.y,
-        LABEL_W,
-        ROW_H,
-        0,
+        r.control_x(),
+        g.control_y(),
+        CONTROL_W,
+        ROW_H * 6,
+        ID_MAX_EDGE,
     );
+    for v in MAX_EDGE_LABELS {
+        combo_add(max_edge, v);
+    }
+    combo_select_with_custom(
+        max_edge,
+        &MAX_EDGE_LABELS,
+        &max_edge_display(config.capture.max_edge),
+    );
+    ctx.end_row(
+        &mut r,
+        &g,
+        Some((
+            "Higher reads small text better, costs more.",
+            ID_CAPTURE_DETAIL_HINT,
+        )),
+    );
+
+    let g = ctx.begin_row(&mut r, "Sc&reen", 0, 0);
+    let monitor = ctx.create(
+        WC_COMBOBOX,
+        "",
+        combo_style,
+        0,
+        r.control_x(),
+        g.control_y(),
+        CONTROL_W,
+        ROW_H * 4,
+        ID_MONITOR,
+    );
+    for v in MONITOR_LABELS {
+        combo_add(monitor, v);
+    }
+    combo_select_with_custom(
+        monitor,
+        &MONITOR_LABELS,
+        &monitor_display(&config.capture.monitor),
+    );
+    ctx.end_row(&mut r, &g, None);
+
+    // #509: capture.redact. The note is two lines so it wraps in words rather
+    // than running off the page.
+    let redact = ctx.check_row(
+        &mut r,
+        REDACT_LABEL,
+        ID_REDACT,
+        Some((REDACT_HINT, ID_REDACT_HINT)),
+        2,
+    );
+    set_checkbox(redact, config.capture.redact);
+
+    // -- Forms (#403) --------------------------------------------------------
+    let g = ctx.begin_row(&mut r, "Review &before filling", 0, 0);
     let require_tick_for = ctx.create(
         WC_COMBOBOX,
         "",
-        (CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32,
+        combo_style,
         0,
-        r.x + LABEL_W,
-        r.y,
-        r.w - LABEL_W,
+        r.control_x(),
+        g.control_y(),
+        CONTROL_W,
         ROW_H * 4,
         ID_REQUIRE_TICK_FOR,
     );
@@ -6087,73 +8279,89 @@ fn build_ui_recorded(
         require_tick_for,
         require_tick_for_label(config.forms.require_tick_for),
     );
-    r.advance();
-
-    let forms_bottom = r.y + 4;
-    ctx.create(
-        WC_BUTTON,
-        "Fill forms",
-        BS_GROUPBOX as u32,
-        0,
-        content_x,
-        forms_top,
-        content_w,
-        forms_bottom - forms_top,
-        0,
-    );
-    page_bottom[Page::Privacy.index()] = forms_bottom;
+    ctx.end_row(&mut r, &g, None);
+    page_bottom[Page::Privacy.index()] = r.y;
 
     // -- Actions (#872): no setting yet, so one note, never an empty page ---
     ctx.page.set(Some(Page::Actions));
-    y = page_y[Page::Actions.index()];
-    let actions_top = y;
-    y += GROUP_LABEL_TOP;
-    let note_h = ROW_H * 3;
+    let mut r = Rows::new(content_x, PAGE_TOP_PAD_DP, content_w);
+    let note_h = ROW_H * 2;
     ctx.create(
         WC_STATIC,
         ACTIONS_NOTE,
         0,
         0,
-        content_x + MARGIN,
-        y,
-        content_w - 2 * MARGIN,
+        r.x,
+        r.y + ROW_PAD,
+        r.w,
         note_h,
         ID_ACTIONS_NOTE,
     );
-    y += note_h;
-    let actions_bottom = y + 4;
-    ctx.create(
-        WC_BUTTON,
-        "Your actions",
-        BS_GROUPBOX as u32,
-        0,
-        content_x,
-        actions_top,
-        content_w,
-        actions_bottom - actions_top,
-        0,
-    );
-    page_bottom[Page::Actions.index()] = actions_bottom;
+    r.y += 2 * ROW_PAD + note_h;
+    // #1152: the three buttons, one row each, the title before the button.
+    for (title, desc, text, id) in [
+        (
+            "Your actions &file",
+            "Where the actions you wrote live.",
+            "Open actions file",
+            ID_OPEN_ACTIONS,
+        ),
+        (
+            "Import an actio&n",
+            "Pick a file someone shared. You see what it does first.",
+            "Import action",
+            ID_IMPORT_ACTION,
+        ),
+        (
+            "&Export an action",
+            "Save one of your actions to a file to share.",
+            "Export action",
+            ID_EXPORT_ACTION,
+        ),
+    ] {
+        let g = ctx.begin_row(&mut r, title, 0, 1);
+        ctx.create(
+            WC_BUTTON,
+            text,
+            BS_PUSHBUTTON as u32 | WS_TABSTOP.0,
+            0,
+            r.control_x(),
+            g.control_y(),
+            ACTIONS_BUTTON_W,
+            ROW_H,
+            id,
+        );
+        ctx.end_row(&mut r, &g, Some((desc, ID_ROW_DESC)));
+    }
+    page_bottom[Page::Actions.index()] = r.y;
 
     // -- Prompt (Advanced; grows to fill the space above the button row) ----
     ctx.page.set(Some(Page::Advanced));
-    y = page_y[Page::Advanced.index()];
-    let footer = footer_layout(y, win_h_dp, false);
+    let footer = footer_layout(PAGE_TOP_PAD_DP, win_h_dp, false);
     let prompt_top = footer.prompt_top;
-    let prompt_bottom = footer.prompt_bottom;
-    y = prompt_top + GROUP_LABEL_TOP;
-
+    let content_top_dp = footer.prompt_top;
+    // The title first, so the box that follows is named by it.
+    ctx.create(
+        WC_STATIC,
+        PROMPT_TITLE,
+        0,
+        0,
+        content_x,
+        prompt_top + ROW_PAD,
+        content_w,
+        ROW_TITLE_H,
+        0,
+    );
     let reset_btn_h = BTN_H;
     let prompt_edit_h = footer.prompt_edit_h;
-    let content_top_dp = footer.prompt_top;
     let prompt_edit = ctx.create(
         WC_EDIT,
         &prompt_to_edit(&config.ui.prompt),
         (ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL) as u32,
         WS_EX_CLIENTEDGE,
-        content_x + MARGIN,
-        y,
-        content_w - 2 * MARGIN,
+        content_x,
+        prompt_top + PROMPT_HEAD_H,
+        content_w,
         prompt_edit_h,
         ID_PROMPT_EDIT,
     );
@@ -6182,7 +8390,7 @@ fn build_ui_recorded(
         prompt_toggle_label(false),
         BS_PUSHBUTTON as u32,
         0,
-        content_x + MARGIN,
+        content_x,
         footer.reset_btn_y,
         PROMPT_TOGGLE_W,
         reset_btn_h,
@@ -6191,10 +8399,10 @@ fn build_ui_recorded(
     ctx.set_anchor(toggle_btn, Anchor::ResetBtn);
     let reset_btn = ctx.create(
         WC_BUTTON,
-        "Reset prompt to default",
+        "&Reset prompt to default",
         BS_PUSHBUTTON as u32,
         0,
-        content_x + MARGIN + PROMPT_TOGGLE_W + 12,
+        content_x + PROMPT_TOGGLE_W + COL_GAP,
         footer.reset_btn_y,
         200,
         reset_btn_h,
@@ -6204,67 +8412,59 @@ fn build_ui_recorded(
     unsafe {
         let _ = ShowWindow(reset_btn, SW_HIDE);
     }
-
-    let prompt_group = ctx.create(
-        WC_BUTTON,
-        "Advanced",
-        BS_GROUPBOX as u32,
+    // What the prompt is for, under the title. Made after the box so the box
+    // is named by the title and not by this line.
+    ctx.create(
+        WC_STATIC,
+        PROMPT_NOTE,
+        0,
         0,
         content_x,
-        prompt_top,
+        prompt_top + ROW_PAD + ROW_TITLE_H,
         content_w,
-        prompt_bottom - prompt_top,
-        0,
+        DESC_LINE_H,
+        ID_ROW_DESC,
     );
-    ctx.set_anchor(prompt_group, Anchor::PromptGroup);
 
-    // -- Save / Cancel ------------------------------------------------
+    // -- Status line and Undo ------------------------------------------
     // Pinned footer: a sibling of the body, not inside it, so it never scrolls.
     // It belongs to no page and sits under the pages, right of the rail.
     ctx.parent.set(hwnd);
     ctx.page.set(None);
     let buttons_y = footer.buttons_y;
-    // #344: inline "that field is wrong" message, blank until a Save
-    // attempt fails validation. Sits to the left of the Save/Cancel row so
-    // it never overlaps either the Prompt group or the buttons.
+    // #344, #875: the status line. "Saved: Card corner", what is wrong with a
+    // row, or why a change was not saved; up to three lines, left of Undo.
     let validation = ctx.create(
         WC_STATIC,
         "",
-        0x4000, // SS_ENDELLIPSIS
+        0,
         0,
         RAIL_W_DP + content_x + MARGIN,
-        buttons_y + (BTN_H - ROW_H) / 2,
-        content_w - 2 * MARGIN - 2 * BTN_W - 12 - 12,
-        ROW_H,
+        buttons_y - MARGIN + STATUS_PAD_DP,
+        content_w - 2 * MARGIN - BTN_W - 12,
+        FOOTER_H_DP - 2 * STATUS_PAD_DP,
         ID_VALIDATION_MESSAGE,
     );
     ctx.set_anchor(validation, Anchor::Footer);
     // #778: a key an environment variable overrides cannot be edited here.
     lock_env_key_fields(hwnd);
-    let cancel = ctx.create(
+    // #875: Undo restores the latest change. It shows only once that change was
+    // saved, and never for a key (whose old value is not kept).
+    let undo = ctx.create(
         WC_BUTTON,
-        "Cancel",
-        (BS_PUSHBUTTON) as u32,
+        "Undo",
+        BS_PUSHBUTTON as u32,
         0,
         WIN_W_DP - MARGIN - BTN_W,
         buttons_y,
         BTN_W,
         BTN_H,
-        ID_CANCEL,
+        ID_UNDO,
     );
-    ctx.set_anchor(cancel, Anchor::Footer);
-    let save = ctx.create(
-        WC_BUTTON,
-        "Save",
-        (BS_DEFPUSHBUTTON) as u32,
-        0,
-        WIN_W_DP - MARGIN - BTN_W - 12 - BTN_W,
-        buttons_y,
-        BTN_W,
-        BTN_H,
-        ID_SAVE,
-    );
-    ctx.set_anchor(save, Anchor::Footer);
+    ctx.set_anchor(undo, Anchor::Footer);
+    unsafe {
+        let _ = ShowWindow(undo, SW_HIDE);
+    }
 
     // Tab order / grouping: give the first control of each visual group
     // WS_GROUP so arrow-key navigation and Tab-between-groups behave.
@@ -6278,9 +8478,10 @@ fn build_ui_recorded(
         ID_CARD_SECONDS,
         ID_REQUIRE_TICK_FOR,
         ID_PROMPT_EDIT,
-        ID_SAVE,
+        ID_UNDO,
         ID_AUTOSTART,
         ID_MODE,
+        ID_KEY_MODE,
     ] {
         if let Some(h) = get_dlg_item(hwnd, id) {
             add_style(h, WS_GROUP.0);
@@ -6305,6 +8506,9 @@ fn build_ui_recorded(
         ID_MONITOR,
         ID_REDACT,
         ID_MODE,
+        ID_KEY_MODE,
+        ID_DOUBLE_PRESS,
+        ID_CLICK_AWAY,
         ID_CARD_SECONDS,
         ID_TEXT_SCALE_TRACK,
         ID_CARD_CORNER,
@@ -6316,13 +8520,14 @@ fn build_ui_recorded(
         ID_PROMPT_TOGGLE,
         ID_PROMPT_EDIT,
         ID_RESET_PROMPT,
-        ID_SAVE,
-        ID_CANCEL,
+        ID_UNDO,
     ] {
         if let Some(h) = get_dlg_item(hwnd, id) {
             add_style(h, WS_TABSTOP.0);
         }
     }
+
+    annotate_accessible_names(hwnd);
 
     let mut page_content_dp = [0i32; 5];
     for page in Page::ALL {
@@ -6375,6 +8580,21 @@ const WC_LISTBOX: &str = "LISTBOX";
 /// Posted to the window to change the page or move focus between the rail and
 /// the page. `wparam` says what (the `PAGE_*` codes), `lparam` is its argument.
 const WM_SETTINGS_PAGE: u32 = 0x8000 + 45; // WM_APP + 45
+/// #875: the app's answer for a write, sent to the window with a
+/// [`WriteAnswer`] in `lparam`. The window answers `1` when a row took it.
+const WM_SETTINGS_WRITE_RESULT: u32 = 0x8000 + 46; // WM_APP + 46
+/// #875: the worker that re-reads the file after an activation has its answer
+/// ready in `refresh_slot`.
+const WM_SETTINGS_REFRESH: u32 = 0x8000 + 47; // WM_APP + 47
+
+/// Posted when the Start with Windows worker has stored its answer (#1105).
+const WM_SETTINGS_AUTOSTART: u32 = 0x8000 + 52; // WM_APP + 52
+
+/// Posted when the open-time read of the file has stored its answer (#1105).
+const WM_SETTINGS_OPENED: u32 = 0x8000 + 53; // WM_APP + 53
+
+/// Posted when the Actions page's worker has stored its answer (#1152).
+const WM_SETTINGS_ACTIONS: u32 = 0x8000 + 54; // WM_APP + 54
 /// `lparam` is the page's rail position.
 const PAGE_PICK: usize = 0;
 /// `lparam` is how many pages to move (negative goes back), wrapping.
@@ -6598,10 +8818,7 @@ thread_local! {
 
 /// The cached rail style for `dpi`, built on first use after a change.
 unsafe fn rail_style(dpi: u32) -> RailStyle {
-    use crate::ui::theme::{
-        accent_fill, read_accent_shades, SysColors, Theme, Tokens, ICON_FONT_DP,
-    };
-    use windows::Win32::Graphics::Gdi::{GetSysColor, COLOR_BTNFACE};
+    use crate::ui::theme::{accent_fill, read_accent_shades, Theme, Tokens, ICON_FONT_DP};
     if let Some(style) = RAIL_STYLE.get() {
         if style.dpi == dpi {
             return style;
@@ -6610,11 +8827,10 @@ unsafe fn rail_style(dpi: u32) -> RailStyle {
     }
     #[cfg(test)]
     RAIL_STYLE_BUILDS.set(RAIL_STYLE_BUILDS.get() + 1);
-    let high_contrast = crate::ui::card_buttons::system_high_contrast().is_some();
-    let sys = SysColors::read();
-    let theme = Theme::resolve(true, high_contrast);
+    let shared = edit_style();
+    let (theme, sys, face) = (shared.look.theme, shared.look.sys, shared.face);
+    let high_contrast = theme == Theme::HighContrast;
     let tokens = Tokens::for_theme(theme, &sys);
-    let face = GetSysColor(COLOR_BTNFACE);
     let accent = if high_contrast {
         face
     } else {
@@ -6676,6 +8892,206 @@ fn combo_text_rect(
 
 const COMBO_SUBCLASS_ID: usize = 0x854;
 
+/// The Card corner combo, which the gallery puts the mouse over.
+#[cfg(debug_assertions)]
+pub(crate) const CARD_CORNER_COMBO: i32 = ID_CARD_CORNER;
+
+/// `WM_MOUSELEAVE`, sent once after `TrackMouseEvent(TME_LEAVE)`.
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_ENABLE: u32 = 0x000A;
+const WM_SHOWWINDOW: u32 = 0x0018;
+const WM_CAPTURECHANGED: u32 = 0x0215;
+
+thread_local! {
+    /// #1109: the combo the mouse is over (0: none). One mouse, one hover.
+    static HOVERED_COMBO: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    /// How many times a hover change repainted a combo, for the tests.
+    #[cfg(test)]
+    static COMBO_HOVER_REPAINTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+thread_local! {
+    /// #1238: the combo whose arrow button the mouse is over (0: none).
+    static HOT_ARROW: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+
+/// Follows the mouse onto and off the arrow button of `hwnd` (`lparam` is the
+/// `WM_MOUSEMOVE` position). Only a change repaints, and only the button.
+fn set_arrow_hot(hwnd: HWND, lparam: LPARAM) {
+    use windows::Win32::UI::Controls::COMBOBOXINFO;
+    use windows::Win32::UI::WindowsAndMessaging::CB_GETCOMBOBOXINFO;
+    // Light and the system's high contrast keep the system's button.
+    if !unsafe { edit_style() }.paints_face {
+        return;
+    }
+    let me = hwnd.0 as isize;
+    let mut info = COMBOBOXINFO {
+        cbSize: std::mem::size_of::<COMBOBOXINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        SendMessageW(
+            hwnd,
+            CB_GETCOMBOBOXINFO,
+            Some(WPARAM(0)),
+            Some(LPARAM(&mut info as *mut COMBOBOXINFO as isize)),
+        );
+    }
+    let (x, y) = (
+        (lparam.0 & 0xFFFF) as i16 as i32,
+        ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+    );
+    let b = info.rcButton;
+    let over = x >= b.left && x < b.right && y >= b.top && y < b.bottom;
+    if over == (HOT_ARROW.get() == me) {
+        return;
+    }
+    HOT_ARROW.set(if over { me } else { 0 });
+    unsafe {
+        let _ = RedrawWindow(Some(hwnd), Some(&b), None, RDW_INVALIDATE);
+    }
+}
+
+fn combo_is_hovered(hwnd: HWND) -> bool {
+    HOVERED_COMBO.get() == hwnd.0 as isize
+}
+
+#[cfg(test)]
+fn combo_hover_repaints() -> u32 {
+    COMBO_HOVER_REPAINTS.get()
+}
+
+/// Moves the hover to `hwnd` (`on`) or takes it off `hwnd`. Repaints the combos
+/// that changed, and returns whether anything did: a mouse moving inside the
+/// field changes nothing and costs nothing.
+fn set_combo_hover(hwnd: HWND, on: bool) -> bool {
+    let me = hwnd.0 as isize;
+    let before = HOVERED_COMBO.get();
+    let after = if on {
+        me
+    } else if before == me {
+        0
+    } else {
+        before
+    };
+    if after == before {
+        return false;
+    }
+    HOVERED_COMBO.set(after);
+    if !on && HOT_ARROW.get() == me {
+        HOT_ARROW.set(0);
+    }
+    #[cfg(test)]
+    COMBO_HOVER_REPAINTS.set(COMBO_HOVER_REPAINTS.get() + 1);
+    for changed in [before, after] {
+        if changed != 0 {
+            unsafe {
+                let _ = RedrawWindow(
+                    Some(HWND(changed as *mut c_void)),
+                    None,
+                    None,
+                    windows::Win32::Graphics::Gdi::RDW_FRAME | RDW_INVALIDATE,
+                );
+            }
+        }
+    }
+    true
+}
+
+/// Takes the hover and the hot arrow off `hwnd`. The arrow goes first: another
+/// combo may already hold the hover, which would end `set_combo_hover` early.
+fn end_combo_hover(hwnd: HWND) {
+    if HOT_ARROW.get() == hwnd.0 as isize {
+        HOT_ARROW.set(0);
+    }
+    set_combo_hover(hwnd, false);
+}
+
+/// Asks Windows for one `WM_MOUSELEAVE` when the mouse leaves `hwnd`.
+fn track_mouse_leave(hwnd: HWND) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    };
+    let mut track = TRACKMOUSEEVENT {
+        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: TME_LEAVE,
+        hwndTrack: hwnd,
+        dwHoverTime: 0,
+    };
+    unsafe {
+        let _ = TrackMouseEvent(&mut track);
+    }
+}
+
+/// #582: where Settings paints its own face (dark), the system's light arrow
+/// button is painted over with the text box fill and a chevron in the text
+/// ink. Everywhere else the system's button stays, untouched. `onto` is the DC
+/// of a client print; `None` paints on the window's own client DC.
+unsafe fn paint_combo_arrow(hwnd: HWND, onto: Option<windows::Win32::Graphics::Gdi::HDC>) {
+    use windows::Win32::Graphics::Gdi::{GetDC, ReleaseDC};
+    use windows::Win32::UI::Controls::COMBOBOXINFO;
+    use windows::Win32::UI::WindowsAndMessaging::CB_GETCOMBOBOXINFO;
+    let style = edit_style();
+    if !style.paints_face {
+        return;
+    }
+    let mut info = COMBOBOXINFO {
+        cbSize: std::mem::size_of::<COMBOBOXINFO>() as u32,
+        ..Default::default()
+    };
+    SendMessageW(
+        hwnd,
+        CB_GETCOMBOBOXINFO,
+        Some(WPARAM(0)),
+        Some(LPARAM(&mut info as *mut COMBOBOXINFO as isize)),
+    );
+    let enabled = windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(hwnd).as_bool();
+    let (fill, ink) = if enabled {
+        let high_contrast = (style.look.theme == crate::ui::theme::Theme::HighContrast)
+            .then_some((style.look.sys.highlight, style.look.sys.highlight_text));
+        crate::ui::settings_combo::arrow_colors(
+            crate::ui::settings_combo::arrow_state(
+                true,
+                HOT_ARROW.get() == hwnd.0 as isize,
+                SendMessageW(
+                    hwnd,
+                    windows::Win32::UI::WindowsAndMessaging::CB_GETDROPPEDSTATE,
+                    None,
+                    None,
+                )
+                .0 != 0,
+                info.stateButton.0,
+            ),
+            style.colors.fill,
+            style.colors.text,
+            high_contrast,
+        )
+    } else {
+        (style.colors.disabled_fill, style.colors.disabled_text)
+    };
+    let hdc = onto.unwrap_or_else(|| GetDC(Some(hwnd)));
+    if hdc.is_invalid() {
+        return;
+    }
+    crate::ui::settings_combo::paint_arrow(
+        hdc,
+        &info.rcItem,
+        &info.rcButton,
+        dpi_for(hwnd),
+        fill,
+        ink,
+    );
+    if onto.is_none() {
+        ReleaseDC(Some(hwnd), hdc);
+    }
+}
+
+/// Gives the gallery a hovered combo: the state a mouse over it leaves.
+#[cfg(debug_assertions)]
+fn hover_combo_for_gallery(combo: HWND) {
+    set_combo_hover(combo, true);
+}
+
 /// An owner-drawn combo loses the system's light themed frame, so the frame is
 /// put back after each paint in the text box's look (#934): the same border,
 /// corners and accent line, which also keeps a row of controls consistent.
@@ -6691,11 +9107,154 @@ unsafe extern "system" fn combo_subclass(
     match msg {
         WM_PAINT => {
             let result = DefSubclassProc(hwnd, msg, wparam, lparam);
+            // A print (`PrintWindow`) arrives as `WM_PAINT` with the DC to paint on.
+            let print_dc = (wparam.0 != 0)
+                .then_some(windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut c_void));
+            paint_combo_arrow(hwnd, print_dc);
             paint_edit_frame(hwnd);
             result
         }
+        // A print of the client area (`PrintWindow`, the gallery) carries its
+        // own DC; the arrow goes onto it the same way.
+        windows::Win32::UI::WindowsAndMessaging::WM_PRINTCLIENT => {
+            use windows::Win32::Graphics::Gdi::{RestoreDC, SaveDC, HDC};
+            let dc = HDC(wparam.0 as *mut c_void);
+            // The system's own print leaves the clip cut to its field, so it is
+            // put back before the arrow goes on.
+            let saved = SaveDC(dc);
+            let result = DefSubclassProc(hwnd, msg, wparam, lparam);
+            if saved != 0 {
+                let _ = RestoreDC(dc, saved);
+            }
+            paint_combo_arrow(hwnd, Some(dc));
+            result
+        }
+        // #1109: the mouse over the field hovers it; Windows says when it leaves.
+        // Only a change repaints, and nothing runs while the mouse is still.
+        windows::Win32::UI::WindowsAndMessaging::WM_MOUSEMOVE => {
+            if set_combo_hover(hwnd, true) {
+                track_mouse_leave(hwnd);
+            }
+            set_arrow_hot(hwnd, lparam);
+            DefSubclassProc(hwnd, msg, wparam, lparam)
+        }
+        WM_MOUSELEAVE => {
+            end_combo_hover(hwnd);
+            DefSubclassProc(hwnd, msg, wparam, lparam)
+        }
+        // #1143: Windows does not always send `WM_MOUSELEAVE` to a combo that is
+        // disabled, hidden or has lost the mouse capture to its list, so those
+        // end the hover themselves. (The list opening is `CBN_DROPDOWN`, which
+        // the window handles.)
+        WM_ENABLE | WM_SHOWWINDOW if wparam.0 == 0 => {
+            end_combo_hover(hwnd);
+            DefSubclassProc(hwnd, msg, wparam, lparam)
+        }
+        WM_CAPTURECHANGED => {
+            end_combo_hover(hwnd);
+            DefSubclassProc(hwnd, msg, wparam, lparam)
+        }
         WM_NCDESTROY => {
+            end_combo_hover(hwnd);
             let _ = RemoveWindowSubclass(hwnd, Some(combo_subclass), COMBO_SUBCLASS_ID);
+            DefSubclassProc(hwnd, msg, wparam, lparam)
+        }
+        _ => DefSubclassProc(hwnd, msg, wparam, lparam),
+    }
+}
+
+const COMBO_LIST_SUBCLASS_ID: usize = 0x1164;
+
+/// Gives the drop list of `combo` the Settings look: its frame and the fill
+/// behind its rows (#1169). The list window exists from the combo's creation, so
+/// it is subclassed once here and goes away with the combo.
+unsafe fn subclass_combo_list(combo: HWND) {
+    use windows::Win32::UI::Controls::COMBOBOXINFO;
+    use windows::Win32::UI::WindowsAndMessaging::CB_GETCOMBOBOXINFO;
+    let mut info = COMBOBOXINFO {
+        cbSize: std::mem::size_of::<COMBOBOXINFO>() as u32,
+        ..Default::default()
+    };
+    SendMessageW(
+        combo,
+        CB_GETCOMBOBOXINFO,
+        Some(WPARAM(0)),
+        Some(LPARAM(&mut info as *mut COMBOBOXINFO as isize)),
+    );
+    if !info.hwndList.is_invalid() {
+        let _ = windows::Win32::UI::Shell::SetWindowSubclass(
+            info.hwndList,
+            Some(combo_list_subclass),
+            COMBO_LIST_SUBCLASS_ID,
+            0,
+        );
+    }
+}
+
+/// The drop list's own frame and background: the border colour of the closed
+/// combo around it, and the list fill where no row reaches (#1169). Only cached
+/// brushes. A list long enough for a scroll bar lets the system draw that first.
+/// The list is a top-level popup, so `dpi_for` reads its own monitor's scale on
+/// every paint (nothing is cached per DPI); the cached colours are dropped on a
+/// theme change and the list repaints whole each time it opens.
+unsafe extern "system" fn combo_list_subclass(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{FillRect, GetWindowDC, ReleaseDC, HDC};
+    use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, GetWindowLongPtrW, GWL_STYLE, SM_CXBORDER, WM_ERASEBKGND, WM_NCDESTROY,
+        WM_NCPAINT,
+    };
+    match msg {
+        WM_ERASEBKGND => {
+            let mut rc = RECT::default();
+            if GetClientRect(hwnd, &mut rc).is_ok() {
+                FillRect(HDC(wparam.0 as *mut c_void), &rc, edit_style().brush);
+                LRESULT(1)
+            } else {
+                DefSubclassProc(hwnd, msg, wparam, lparam)
+            }
+        }
+        WM_NCPAINT => {
+            let scrolls = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_VSCROLL.0;
+            let result = if scrolls != 0 {
+                DefSubclassProc(hwnd, msg, wparam, lparam)
+            } else {
+                LRESULT(0)
+            };
+            let mut wr = RECT::default();
+            let hdc = GetWindowDC(Some(hwnd));
+            if !hdc.is_invalid() {
+                if GetWindowRect(hwnd, &mut wr).is_ok() {
+                    // The ring the system reserves for the frame, in the border
+                    // colour of the closed combo.
+                    let (w, h) = (wr.right - wr.left, wr.bottom - wr.top);
+                    let edge = GetSystemMetricsForDpi(SM_CXBORDER, dpi_for(hwnd)).max(1);
+                    let brush = edit_style().hairline_brush;
+                    let side = |left, top, right, bottom| RECT {
+                        left,
+                        top,
+                        right,
+                        bottom,
+                    };
+                    FillRect(hdc, &side(0, 0, w, edge), brush);
+                    FillRect(hdc, &side(0, h - edge, w, h), brush);
+                    FillRect(hdc, &side(0, 0, edge, h), brush);
+                    FillRect(hdc, &side(w - edge, 0, w, h), brush);
+                }
+                ReleaseDC(Some(hwnd), hdc);
+            }
+            result
+        }
+        WM_NCDESTROY => {
+            let _ = RemoveWindowSubclass(hwnd, Some(combo_list_subclass), COMBO_LIST_SUBCLASS_ID);
             DefSubclassProc(hwnd, msg, wparam, lparam)
         }
         _ => DefSubclassProc(hwnd, msg, wparam, lparam),
@@ -6755,17 +9314,54 @@ unsafe fn measure_combo_item(lparam: LPARAM, dpi: u32) -> bool {
     true
 }
 
-/// `WM_DRAWITEM` for a combo: the item (or the closed field) on the system
-/// colours, its text kept `COMBO_TEXT_PAD_DP` off the border. Returns false
-/// for anything else. Only system brushes and colours, so nothing to free and
-/// high contrast needs no special case.
+/// The hover pill of a list row (#1169): inset like a Windows 11 menu's, with
+/// 4 dp corners, filled with the cached hover brush. High contrast fills the
+/// whole row square, as every native list does. Nothing is created or freed.
+unsafe fn draw_item_pill(
+    hdc: windows::Win32::Graphics::Gdi::HDC,
+    rc: windows::Win32::Foundation::RECT,
+    dpi: u32,
+    style: &EditStyle,
+) {
+    use crate::ui::theme::{COMBO_ITEM_INSET_Y_DP, CONTROL_RADIUS_DP, MENU_EDGE_PAD_DP};
+    use windows::Win32::Graphics::Gdi::{
+        FillRect, GetStockObject, RoundRect, SelectObject, NULL_PEN,
+    };
+    if style.look.theme == crate::ui::theme::Theme::HighContrast {
+        FillRect(hdc, &rc, style.item_hover_brush);
+        return;
+    }
+    let (inset_x, inset_y) = (
+        to_px(MENU_EDGE_PAD_DP, dpi),
+        to_px(COMBO_ITEM_INSET_Y_DP, dpi),
+    );
+    let round = 2 * to_px(CONTROL_RADIUS_DP, dpi);
+    let old_brush = SelectObject(hdc, HGDIOBJ(style.item_hover_brush.0));
+    let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
+    // A null pen leaves the right and bottom edges off, so grow them by one.
+    let _ = RoundRect(
+        hdc,
+        rc.left + inset_x,
+        rc.top + inset_y,
+        rc.right - inset_x + 1,
+        rc.bottom - inset_y + 1,
+        round,
+        round,
+    );
+    SelectObject(hdc, old_pen);
+    SelectObject(hdc, old_brush);
+}
+
+/// `WM_DRAWITEM` for a combo: the item (or the closed field), its text kept
+/// `COMBO_TEXT_PAD_DP` off the border. Returns false for anything else. Colours
+/// come from the cached [`edit_style`] (system colours in high contrast) or the
+/// system's own brushes, so nothing is created per paint.
 unsafe fn draw_combo_item(lparam: LPARAM) -> bool {
     use windows::Win32::Foundation::COLORREF;
     use windows::Win32::Graphics::Gdi::{
         DrawTextW, FillRect, GetSysColor, GetSysColorBrush, SelectObject, SetBkMode, SetTextColor,
-        COLOR_3DFACE, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW,
-        COLOR_WINDOWTEXT, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
-        TRANSPARENT,
+        COLOR_3DFACE, COLOR_GRAYTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT, DT_END_ELLIPSIS, DT_LEFT,
+        DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, TRANSPARENT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{CB_GETLBTEXT, CB_GETLBTEXTLEN, WM_GETFONT};
 
@@ -6782,14 +9378,37 @@ unsafe fn draw_combo_item(lparam: LPARAM) -> bool {
     // frame draws is its focus mark.
     let in_field = state & ODS_COMBOBOXEDIT != 0;
     let selected = state & ODS_SELECTED != 0 && !disabled && !in_field;
-    let (face, ink) = if disabled {
-        (COLOR_3DFACE, COLOR_GRAYTEXT)
-    } else if selected {
-        (COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT)
+    // A list row lies on the text box fill and its hover is a rounded pill, as
+    // in Windows 11's own lists (#1169); the closed field and a disabled combo
+    // keep the system colours.
+    let style = edit_style();
+    let ink = if style.paints_face && (in_field || disabled) {
+        // #582: where Settings paints its own face the closed field and a
+        // disabled combo lie on the token fills too, not the system's light ones.
+        if disabled {
+            FillRect(hdc, &rc, style.disabled_brush);
+            style.colors.disabled_text
+        } else {
+            FillRect(hdc, &rc, style.brush);
+            style.colors.text
+        }
+    } else if !in_field && !disabled {
+        FillRect(hdc, &rc, style.brush);
+        if selected {
+            draw_item_pill(hdc, rc, dpi_for(di.hwndItem), &style);
+            style.colors.item_text_hot
+        } else {
+            style.colors.text
+        }
     } else {
-        (COLOR_WINDOW, COLOR_WINDOWTEXT)
+        let (face, ink) = if disabled {
+            (COLOR_3DFACE, COLOR_GRAYTEXT)
+        } else {
+            (COLOR_WINDOW, COLOR_WINDOWTEXT)
+        };
+        FillRect(hdc, &rc, GetSysColorBrush(face));
+        GetSysColor(ink)
     };
-    FillRect(hdc, &rc, GetSysColorBrush(face));
 
     // An empty combo asks to be drawn with item id -1: just the background.
     let Ok(index) = usize::try_from(di.itemID as i32) else {
@@ -6817,7 +9436,7 @@ unsafe fn draw_combo_item(lparam: LPARAM) -> bool {
     let font = SendMessageW(di.hwndItem, WM_GETFONT, None, None).0;
     let old = (font != 0).then(|| SelectObject(hdc, HGDIOBJ(font as *mut c_void)));
     SetBkMode(hdc, TRANSPARENT);
-    SetTextColor(hdc, COLORREF(GetSysColor(ink)));
+    SetTextColor(hdc, COLORREF(ink));
     DrawTextW(
         hdc,
         &mut text,
@@ -7101,6 +9720,22 @@ struct RawForm {
     card_monitor: String,
     /// #509: the redaction checkbox (capture.redact).
     redact: bool,
+    /// #393: the key-mode combo's text, the press-time box's text and the
+    /// click-away checkbox.
+    key_mode: String,
+    double_press_text: String,
+    click_away_dismiss: bool,
+}
+
+/// The Active provider combo's selection as `RawForm::provider_choice`. A
+/// control that was never created, or one with nothing selected, is
+/// `usize::MAX` (no choice), which keeps the stored order. A null window would
+/// read 0, which is "ChatGPT first" (#782).
+fn provider_choice_from(cursel: Option<isize>) -> usize {
+    match cursel {
+        Some(i) if i >= 0 => i as usize,
+        _ => usize::MAX,
+    }
 }
 
 /// Reads every control into a [`RawForm`], without yet folding it into a
@@ -7109,15 +9744,10 @@ struct RawForm {
 fn read_raw_form(inner: &SettingsInner) -> RawForm {
     let hwnd = inner.hwnd;
     RawForm {
-        provider_choice: unsafe {
-            SendMessageW(
-                get_dlg_item(hwnd, ID_ACTIVE_PROVIDER).unwrap_or(HWND(std::ptr::null_mut())),
-                CB_GETCURSEL,
-                None,
-                None,
-            )
-            .0 as usize
-        },
+        provider_choice: provider_choice_from(
+            get_dlg_item(hwnd, ID_ACTIVE_PROVIDER)
+                .map(|h| unsafe { SendMessageW(h, CB_GETCURSEL, None, None).0 }),
+        ),
         ollama_model: combo_selected_text(hwnd, ID_OLLAMA_MODEL),
         openai_key: get_dlg_item(hwnd, ID_OPENAI_KEY)
             .map(get_text)
@@ -7161,6 +9791,15 @@ fn read_raw_form(inner: &SettingsInner) -> RawForm {
         } else {
             inner.original.capture.redact
         },
+        key_mode: combo_selected_text(hwnd, ID_KEY_MODE),
+        double_press_text: get_dlg_item(hwnd, ID_DOUBLE_PRESS)
+            .map(get_text)
+            .unwrap_or_default(),
+        click_away_dismiss: if get_dlg_item(hwnd, ID_CLICK_AWAY).is_some() {
+            checkbox_checked(hwnd, ID_CLICK_AWAY)
+        } else {
+            inner.original.options.click_away_dismiss
+        },
     }
 }
 
@@ -7195,23 +9834,23 @@ fn learn_unavailable_reason(paused: bool, hook_ready: bool) -> Option<&'static s
 /// this window.
 fn finalize_config(inner: &SettingsInner, raw: &RawForm) -> Config {
     let mut cfg = build_config(&inner.original, raw);
+    // The staged copy holds the chords learned here. The key mode and press time
+    // are rows of their own (#393): the form's values, never the staged copy's.
+    let (key_mode, double_press_ms) = (cfg.hotkeys.key_mode, cfg.hotkeys.double_press_ms);
     cfg.hotkeys = inner.hotkeys.clone();
+    cfg.hotkeys.key_mode = key_mode;
+    cfg.hotkeys.double_press_ms = double_press_ms;
     cfg
 }
 
 fn set_hotkey_status(hwnd: HWND, text: &str) {
-    if let Some(status) = get_dlg_item(hwnd, ID_HOTKEY_STATUS) {
-        set_text(status, text);
-    }
+    say(hwnd, ID_HOTKEY_STATUS, text);
 }
 
 /// Points the two shortcut labels at `hotkeys`.
 fn set_hotkey_labels(hwnd: HWND, hotkeys: &Hotkeys) {
     if let Some(l) = get_dlg_item(hwnd, ID_PRIMARY_LABEL) {
-        set_text(
-            l,
-            &format!("Copilot key: {}", chord_to_string(&hotkeys.primary)),
-        );
+        set_text(l, &primary_label(&hotkeys.primary));
     }
     if let Some(l) = get_dlg_item(hwnd, ID_SECONDARY_LABEL) {
         set_text(l, &secondary_label(&hotkeys.secondary));
@@ -7306,9 +9945,15 @@ fn handle_learned(inner: &mut SettingsInner, which: usize, chord: Chord) {
             stop_learning(inner);
             apply_learned(&mut inner.hotkeys, which, chord);
             set_hotkey_labels(inner.hwnd, &inner.hotkeys);
-            set_hotkey_status(
-                inner.hwnd,
-                &format!("Set to {}. Press Save to keep it.", chord_to_string(&chord)),
+            set_hotkey_status(inner.hwnd, &format!("Set to {}.", chord_to_string(&chord)));
+            // #875: applied at once, like every other field.
+            commit_field(
+                inner,
+                match which {
+                    HK_PRIMARY => Field::PrimaryKey,
+                    HK_SECONDARY => Field::SecondaryKey,
+                    _ => Field::PauseKey,
+                },
             );
         }
     }
@@ -7646,6 +10291,40 @@ fn label_to_card_corner(label: &str) -> Option<CardCorner> {
     .find(|&c| card_corner_label(c) == label)
 }
 
+/// #393: the three key modes in the Settings combo, in display order. Short
+/// enough for the control column; the row's note says the rest.
+const KEY_MODE_LABELS: [&str; 3] = [
+    "Picks an option or closes",
+    "Always picks an option",
+    "Always closes the card",
+];
+
+/// The label shown for a [`KeyMode`](crate::keypress::KeyMode). Inverse of
+/// [`label_to_key_mode`].
+fn key_mode_label(mode: crate::keypress::KeyMode) -> &'static str {
+    use crate::keypress::KeyMode;
+    match mode {
+        KeyMode::Dynamic => KEY_MODE_LABELS[0],
+        KeyMode::Pick => KEY_MODE_LABELS[1],
+        KeyMode::Close => KEY_MODE_LABELS[2],
+    }
+}
+
+/// Parses a combo selection back into a key mode. `None` for a blank or
+/// unrecognized selection, so callers keep the original config value.
+fn label_to_key_mode(label: &str) -> Option<crate::keypress::KeyMode> {
+    use crate::keypress::KeyMode;
+    [KeyMode::Dynamic, KeyMode::Pick, KeyMode::Close]
+        .into_iter()
+        .find(|&m| key_mode_label(m) == label)
+}
+
+/// The press-time row's title, unit and note, and the click-away row's title.
+const DOUBLE_PRESS_LABEL: &str = "Dou&ble press time";
+const DOUBLE_PRESS_UNIT: &str = "milliseconds";
+const DOUBLE_PRESS_NOTE: &str = "Two presses this close pick option 2. 0 is off.";
+const CLICK_AWAY_LABEL: &str = "Click away c&loses an answer or options card";
+
 const CARD_MONITOR_CURSOR_LABEL: &str = "Where the mouse is";
 const CARD_MONITOR_PRIMARY_LABEL: &str = "The main display";
 
@@ -7701,62 +10380,6 @@ fn label_to_card_monitor(label: &str) -> Option<String> {
         return Some(n.to_string());
     }
     parse_custom_label(label).map(str::to_string)
-}
-
-/// #344: a numeric Settings field whose text does not parse to a value
-/// `build_config` would actually accept, found by [`find_invalid_numeric_field`].
-/// Distinct from "blank", which `build_config` already treats as "leave the
-/// original value alone" -- this only fires for text a user actually typed
-/// that isn't a valid whole number.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum InvalidField {
-    MaxEdge,
-    CardSeconds,
-}
-
-impl InvalidField {
-    /// The control to focus so the user can fix it immediately.
-    fn control_id(self) -> i32 {
-        match self {
-            InvalidField::MaxEdge => ID_MAX_EDGE,
-            InvalidField::CardSeconds => ID_CARD_SECONDS,
-        }
-    }
-
-    /// The inline message shown next to Save (rule 7: never a dialog box).
-    /// No em dash (rule 11).
-    fn message(self) -> &'static str {
-        match self {
-            InvalidField::MaxEdge => "Max edge must be a whole number greater than 0.",
-            InvalidField::CardSeconds => "Auto-dismiss must be a whole number of seconds.",
-        }
-    }
-}
-
-/// Checks the two free-typed numeric fields for text that would silently be
-/// discarded by [`build_config`]'s fallback (#344: the bug was that garbage
-/// input like "2ooo" saved as if nothing had been typed, with no sign
-/// anything was wrong). A blank field is not an error here -- it is the
-/// established "leave this alone" convention `build_config` already
-/// implements and several tests already rely on. Only text that is present
-/// but does not parse to a value `build_config` would actually use counts as
-/// invalid. Returns the first invalid field found (max edge before card
-/// seconds), since only one inline message is shown at a time.
-fn find_invalid_numeric_field(raw: &RawForm) -> Option<InvalidField> {
-    let max_edge = raw.max_edge_text.trim();
-    if !max_edge.is_empty() {
-        match max_edge.parse::<u32>() {
-            Ok(v) if v > 0 => {}
-            _ => return Some(InvalidField::MaxEdge),
-        }
-    }
-
-    let card_seconds = raw.card_seconds_text.trim();
-    if !card_seconds.is_empty() && card_seconds.parse::<u32>().is_err() {
-        return Some(InvalidField::CardSeconds);
-    }
-
-    None
 }
 
 /// Clamps to the range `Card::set_text_scale` (see `ui/card.rs`) accepts;
@@ -7853,7 +10476,7 @@ fn env_var_is_set(var: &str) -> bool {
     if let Some(set) = ENV_KEYS_SET.with(|c| c.borrow().clone()) {
         return set.contains(&var);
     }
-    std::env::var(var).is_ok()
+    crate::config::env_var_usable(var)
 }
 
 /// The key fields whose environment variable is set (#778): the variable wins
@@ -7898,9 +10521,7 @@ fn lock_env_key_fields(hwnd: HWND) {
             }
         }
     }
-    if let Some(msg) = get_dlg_item(hwnd, ID_VALIDATION_MESSAGE) {
-        set_text(msg, &env_key_hint(&env_hint_vars()));
-    }
+    say(hwnd, ID_VALIDATION_MESSAGE, &env_key_hint(&env_hint_vars()));
 }
 
 /// The names of the set key variables, for [`env_key_hint`].
@@ -7909,12 +10530,6 @@ fn env_hint_vars() -> Vec<&'static str> {
         .into_iter()
         .map(|(_, v)| v)
         .collect()
-}
-
-/// What Save says when the start-with-Windows switch could not be changed
-/// (#777). The window stays open so nothing is lost.
-fn autostart_failure_message() -> &'static str {
-    "Could not change Start with Windows."
 }
 
 /// The prompt as the multiline edit wants it: CRLF line breaks (#779). The
@@ -8004,6 +10619,18 @@ fn build_config(original: &Config, raw: &RawForm) -> Config {
     cfg.forms.require_tick_for =
         label_to_require_tick_for(&raw.require_tick_for).unwrap_or(original.forms.require_tick_for);
 
+    // #393: a hand-written key mode the combo cannot show (a typo such as
+    // "nope") stays as written until the user picks a mode; a blank box keeps
+    // the number. Unchanged picks write nothing, so "PICK " stays too.
+    if let Some(mode) = label_to_key_mode(&raw.key_mode) {
+        if mode != original.hotkeys.key_mode_value() {
+            cfg.hotkeys.key_mode = mode.name().to_string();
+        }
+    }
+    cfg.hotkeys.double_press_ms =
+        parse_u32_or(&raw.double_press_text, original.hotkeys.double_press_ms);
+    cfg.options.click_away_dismiss = raw.click_away_dismiss;
+
     cfg
 }
 
@@ -8092,7 +10719,21 @@ impl GalleryWindow {
     /// Opens the window and shows it without taking focus. `dpi` lays it out
     /// at that DPI whatever the monitor says (the gallery's `--dpi`); `None`
     /// uses the window's own.
+    #[cfg(test)]
     pub fn open(instance: HINSTANCE, dpi: Option<u32>) -> Option<GalleryWindow> {
+        GalleryWindow::open_themed(instance, dpi, None)
+    }
+
+    /// Opens the window and shows it without taking focus, under a forced theme
+    /// (#582); `None` follows the system. `dpi` is as for the plain open. The
+    /// forced theme lasts until the window is dropped. High contrast is drawn
+    /// with Windows' black colours, since the gallery cannot switch the system
+    /// theme; dark is drawn although real windows keep it off.
+    pub fn open_themed(
+        instance: HINSTANCE,
+        dpi: Option<u32>,
+        theme: Option<crate::ui::theme::Theme>,
+    ) -> Option<GalleryWindow> {
         static ONCE: std::sync::Once = std::sync::Once::new();
         static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         ONCE.call_once(|| {
@@ -8110,6 +10751,7 @@ impl GalleryWindow {
         let unaware = (dpi == Some(96)).then(UnawareScope::enter);
         let dpi = if unaware.is_some() { None } else { dpi };
         FORCED_DPI.with(|f| f.set(dpi.map(|d| d.max(1))));
+        force_theme(theme);
 
         let config = Config::default();
         let raw = Box::into_raw(Box::new(SettingsInner::new(config.clone())));
@@ -8133,6 +10775,7 @@ impl GalleryWindow {
         };
         let Ok(hwnd) = created else {
             FORCED_DPI.with(|f| f.set(None));
+            force_theme(None);
             unsafe { drop(Box::from_raw(raw)) };
             return None;
         };
@@ -8191,6 +10834,14 @@ impl GalleryWindow {
         unsafe { show_page(inner, page) };
     }
 
+    /// Puts `text` on the status line, with Undo when `undo` (what a saved change
+    /// or a failed one shows).
+    pub(crate) fn show_status(&mut self, text: &str, undo: bool) {
+        let inner = unsafe { &mut *self.raw };
+        set_status(inner, text, undo);
+        unsafe { sync_visibility(inner) };
+    }
+
     /// Picks the active provider on the Models page (what the combo does).
     pub(crate) fn pick_provider(&mut self, provider: ActiveProvider) {
         let inner = unsafe { &mut *self.raw };
@@ -8200,10 +10851,117 @@ impl GalleryWindow {
         }
     }
 
+    /// Puts the mouse over the combo `id` (what hovering it leaves), for the gallery.
+    pub(crate) fn hover_combo(&mut self, id: i32) {
+        let inner = unsafe { &mut *self.raw };
+        if let Some(combo) = get_dlg_item(inner.hwnd, id) {
+            hover_combo_for_gallery(combo);
+        }
+    }
+
+    /// Drops the list of the combo `id` open (what a click on it does), for the gallery.
+    pub(crate) fn open_combo_list(&mut self, id: i32) {
+        let inner = unsafe { &mut *self.raw };
+        if let Some(combo) = get_dlg_item(inner.hwnd, id) {
+            unsafe {
+                SendMessageW(
+                    combo,
+                    windows::Win32::UI::WindowsAndMessaging::CB_SHOWDROPDOWN,
+                    Some(WPARAM(1)),
+                    Some(LPARAM(0)),
+                );
+            }
+        }
+    }
+
+    /// Ticks the Start with Windows checkbox and gives it the keyboard focus
+    /// with the focus cue showing (what Tab onto it leaves), for the gallery.
+    pub(crate) fn focus_checked_autostart(&mut self) {
+        const WM_UPDATEUISTATE: u32 = 0x0128;
+        const BM_SETCHECK: u32 = 0x00F1;
+        let inner = unsafe { &mut *self.raw };
+        if let Some(check) = get_dlg_item(inner.hwnd, ID_AUTOSTART) {
+            unsafe {
+                SendMessageW(check, BM_SETCHECK, Some(WPARAM(1)), None);
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(check));
+                // UIS_CLEAR (2) of UISF_HIDEFOCUS (1): show the cue.
+                SendMessageW(check, WM_UPDATEUISTATE, Some(WPARAM(2 | (1 << 16))), None);
+            }
+        }
+    }
+
+    /// Gives the Text scale trackbar the keyboard focus with the focus cue
+    /// showing and moves it off the default, for the gallery.
+    pub(crate) fn focus_text_scale_track(&mut self) {
+        const WM_UPDATEUISTATE: u32 = 0x0128;
+        let inner = unsafe { &mut *self.raw };
+        if let Some(track) = get_dlg_item(inner.hwnd, ID_TEXT_SCALE_TRACK) {
+            unsafe {
+                SendMessageW(track, TBM_SETPOS, Some(WPARAM(1)), Some(LPARAM(140)));
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(track));
+                // UIS_CLEAR (2) of UISF_HIDEFOCUS (1): show the cue.
+                SendMessageW(track, WM_UPDATEUISTATE, Some(WPARAM(2 | (1 << 16))), None);
+            }
+        }
+    }
+
+    /// The window of the open drop list of the combo `id`, if it is showing.
+    pub(crate) fn combo_list_hwnd(&self, id: i32) -> Option<HWND> {
+        use windows::Win32::UI::Controls::COMBOBOXINFO;
+        use windows::Win32::UI::WindowsAndMessaging::{IsWindowVisible, CB_GETCOMBOBOXINFO};
+        let inner = unsafe { &*self.raw };
+        let combo = get_dlg_item(inner.hwnd, id)?;
+        let mut info = COMBOBOXINFO {
+            cbSize: std::mem::size_of::<COMBOBOXINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe {
+            SendMessageW(
+                combo,
+                CB_GETCOMBOBOXINFO,
+                Some(WPARAM(0)),
+                Some(LPARAM(&mut info as *mut COMBOBOXINFO as isize)),
+            );
+            (!info.hwndList.is_invalid() && IsWindowVisible(info.hwndList).as_bool())
+                .then_some(info.hwndList)
+        }
+    }
+
     /// Shows every provider (what "Add another provider" does).
     pub(crate) fn reveal_providers(&mut self) {
         let inner = unsafe { &mut *self.raw };
         unsafe { reveal_providers(inner) };
+    }
+
+    /// Makes the window a third shorter, as on a small screen, so the body
+    /// overflows, then scrolls it to the end of its range, for the gallery
+    /// (#1246). At the full height every page fits and there is nothing to
+    /// scroll.
+    pub(crate) fn scroll_to_end(&mut self) {
+        let inner = unsafe { &mut *self.raw };
+        unsafe {
+            let mut r = windows::Win32::Foundation::RECT::default();
+            if GetWindowRect(inner.hwnd, &mut r).is_ok() {
+                let _ = SetWindowPos(
+                    inner.hwnd,
+                    None,
+                    0,
+                    0,
+                    r.right - r.left,
+                    (r.bottom - r.top) * 2 / 3,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            apply_layout(inner, false);
+            scroll_body_to(inner.body, i32::MAX / 2);
+        }
+    }
+
+    /// How far the body is scrolled, in pixels (a test reads it).
+    #[cfg(test)]
+    pub(crate) fn scroll_pos(&self) -> i32 {
+        let inner = unsafe { &*self.raw };
+        unsafe { body_scroll_info(inner.body).nPos }
     }
 
     /// Expands or collapses the Advanced group (what its toggle does).
@@ -8226,13 +10984,92 @@ impl Drop for GalleryWindow {
             let _ = DestroyWindow((*self.raw).hwnd);
             drop(Box::from_raw(self.raw));
         }
+        force_theme(None);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::theme::Theme;
     use windows::Win32::UI::WindowsAndMessaging::GW_HWNDPREV;
+
+    #[test]
+    fn an_older_accepted_list_never_overwrites_a_newer_saved_one() {
+        use crate::provider::model_list::Vendor;
+        let sync = CloudSync::default();
+        save_accepted_list(&sync, 2, 5, &["newer".to_string()]);
+        // Both were accepted in their time; the older one finishes writing last.
+        save_accepted_list(&sync, 2, 4, &["older".to_string()]);
+        assert_eq!(
+            crate::provider::model_cache::load(Vendor::Gemini),
+            Some(vec!["newer".to_string()])
+        );
+        save_accepted_list(&sync, 2, 6, &["newest".to_string()]);
+        assert_eq!(
+            crate::provider::model_cache::load(Vendor::Gemini),
+            Some(vec!["newest".to_string()])
+        );
+    }
+
+    #[test]
+    fn a_superseded_worker_does_not_overwrite_the_saved_list() {
+        use crate::provider::model_list::Vendor;
+        let slots: CloudModels = Default::default();
+        let sync = CloudSync::default();
+        // Worker 1 started, then worker 2 replaced it.
+        sync.generation[1].store(2, Ordering::SeqCst);
+        assert!(store_fetched_list(
+            &slots,
+            &sync,
+            1,
+            2,
+            "k",
+            vec!["from-worker-2".into()]
+        ));
+        // Worker 1 returns last: dropped, and the saved copy stays worker 2's.
+        assert!(!store_fetched_list(
+            &slots,
+            &sync,
+            1,
+            1,
+            "k",
+            vec!["from-worker-1".into()]
+        ));
+        assert_eq!(
+            crate::provider::model_cache::load(Vendor::Anthropic),
+            Some(vec!["from-worker-2".to_string()])
+        );
+    }
+
+    #[test]
+    fn a_saved_list_never_replaces_a_fetched_one_or_a_newer_fetch() {
+        let slots: CloudModels = Default::default();
+        let sync = CloudSync::default();
+        sync.generation[0].store(2, Ordering::SeqCst);
+        // An older worker's saved list is dropped.
+        assert!(!store_cached_list(&slots, &sync, 0, 1, vec!["old".into()]));
+        assert!(store_cached_list(&slots, &sync, 0, 2, vec!["saved".into()]));
+        // It does not mark the key as fetched, so a failed refresh retries.
+        assert_eq!(sync.fetched_keys.lock().unwrap()[0], "");
+        // A fetched list replaces it; a later saved list does not replace that.
+        assert!(store_fetched_list(
+            &slots,
+            &sync,
+            0,
+            2,
+            "k",
+            vec!["live".into()]
+        ));
+        assert!(!store_cached_list(
+            &slots,
+            &sync,
+            0,
+            2,
+            vec!["saved".into()]
+        ));
+        assert_eq!(slots.lock().unwrap()[0], Some(vec!["live".to_string()]));
+    }
 
     /// Test-only window class (rule 9): same `wndproc`, never the production
     /// class name.
@@ -8321,7 +11158,7 @@ mod tests {
                 }
             }
             // The footer belongs to no page.
-            for id in [ID_SAVE, ID_CANCEL, ID_VALIDATION_MESSAGE] {
+            for id in [ID_UNDO, ID_VALIDATION_MESSAGE] {
                 let h = get_dlg_item(hwnd, id).expect("footer control");
                 let child = inner
                     .children
@@ -8333,7 +11170,7 @@ mod tests {
             // Every recorded child is on a page or in the footer: a group box
             // or a label made on no page would show on all of them.
             let untagged = inner.children.iter().filter(|c| c.page.is_none()).count();
-            assert_eq!(untagged, 3, "only Save, Cancel and the message line");
+            assert_eq!(untagged, 2, "only Undo and the status line");
         });
     }
 
@@ -8345,7 +11182,10 @@ mod tests {
             assert!(is_shown(hwnd, ID_AUTOSTART));
             assert!(!is_shown(hwnd, ID_REDACT), "Privacy is not showing");
             assert!(!is_shown(hwnd, ID_OPENAI_KEY), "Models is not showing");
-            assert!(is_shown(hwnd, ID_SAVE), "the footer is on every page");
+            assert!(
+                is_shown(hwnd, ID_VALIDATION_MESSAGE),
+                "the footer is on every page"
+            );
 
             // Ctrl+3: Privacy.
             unsafe { handle_page_request(inner, PAGE_PICK, 2) };
@@ -8353,7 +11193,7 @@ mod tests {
             assert!(is_shown(hwnd, ID_REDACT));
             assert!(is_shown(hwnd, ID_MAX_EDGE));
             assert!(!is_shown(hwnd, ID_AUTOSTART));
-            assert!(is_shown(hwnd, ID_SAVE));
+            assert!(is_shown(hwnd, ID_VALIDATION_MESSAGE));
             let sel = unsafe { SendMessageW(inner.rail, LB_GETCURSEL, None, None).0 };
             assert_eq!(sel, 2, "the rail follows a keyboard pick");
 
@@ -8508,38 +11348,6 @@ mod tests {
         assert_eq!(page_key('3' as u32, true, true), None);
         assert_eq!(page_key(0x22, true, true), None);
         assert_eq!(page_key(0x21, true, true), None);
-    }
-
-    /// Save on a bad field shows the page the field is on, then focuses it:
-    /// SetFocus on a hidden page's control does nothing.
-    #[test]
-    fn save_rejecting_a_field_shows_its_page_and_focuses_it() {
-        use windows::Win32::UI::WindowsAndMessaging::IsWindow;
-        with_open_window(|hwnd, _owner| {
-            let inner =
-                unsafe { &mut *(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SettingsInner) };
-            set_text(get_dlg_item(hwnd, ID_CARD_SECONDS).unwrap(), "abc");
-            unsafe { show_page(inner, Page::Privacy) };
-            assert!(!is_shown(hwnd, ID_CARD_SECONDS));
-            unsafe {
-                SendMessageW(
-                    hwnd,
-                    WM_COMMAND,
-                    Some(WPARAM(ID_SAVE as usize)),
-                    Some(LPARAM(0)),
-                );
-            }
-            assert_eq!(inner.page, Page::General);
-            assert!(is_shown(hwnd, ID_CARD_SECONDS));
-            assert!(
-                unsafe { IsWindow(Some(hwnd)) }.as_bool(),
-                "Save was rejected"
-            );
-            assert_eq!(
-                unsafe { GetFocus() },
-                get_dlg_item(hwnd, ID_CARD_SECONDS).unwrap()
-            );
-        });
     }
 
     #[test]
@@ -8716,6 +11524,533 @@ mod tests {
                     .map(|c| c.page);
                 assert_eq!(on_page, Some(Some(page)), "after the rail on {page:?}");
             }
+        });
+    }
+
+    // -- rows, names and mnemonics (#877) -----------------------------------
+
+    /// The Alt letter a text declares (`&x`, lower case), if any. `&&` is a
+    /// literal ampersand.
+    fn mnemonic_of(text: &str) -> Option<char> {
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '&' {
+                match chars.next() {
+                    Some('&') | None => {}
+                    Some(m) => return Some(m.to_ascii_lowercase()),
+                }
+            }
+        }
+        None
+    }
+
+    /// The words a screen reader says for a text: without the mnemonic mark
+    /// and the colon a title used to end in.
+    fn spoken(text: &str) -> String {
+        text.replace("&&", "\u{1}")
+            .replace('&', "")
+            .replace('\u{1}', "&")
+            .trim_end_matches(':')
+            .to_string()
+    }
+
+    unsafe fn class_of(hwnd: HWND) -> String {
+        use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
+        let mut name = [0u16; 32];
+        let n = GetClassNameW(hwnd, &mut name) as usize;
+        String::from_utf16_lossy(&name[..n])
+    }
+
+    #[test]
+    fn the_mnemonic_helpers_read_the_ampersand() {
+        assert_eq!(mnemonic_of("&Mode"), Some('m'));
+        assert_eq!(mnemonic_of("Card m&onitor"), Some('o'));
+        assert_eq!(mnemonic_of("Fish && &Chips"), Some('c'));
+        assert_eq!(mnemonic_of("No mark"), None);
+        assert_eq!(mnemonic_of("Trailing &"), None);
+        assert_eq!(spoken("OpenAI &model"), "OpenAI model");
+        assert_eq!(spoken("Fish && Chips:"), "Fish & Chips");
+    }
+
+    /// No two labels on a page share an Alt letter (a letter may repeat across
+    /// pages: a hidden page is unreachable), and every page with settings has
+    /// some. A repeated letter makes Alt+letter cycle instead of going to the
+    /// row asked for.
+    #[test]
+    fn mnemonics_are_unique_within_each_page() {
+        with_window(Config::default(), |_hwnd, raw| {
+            let inner = unsafe { &*raw };
+            for page in Page::ALL {
+                let mut seen: Vec<(char, String)> = Vec::new();
+                for c in inner.children.iter().filter(|c| c.page == Some(page)) {
+                    let text = get_text(c.hwnd);
+                    let Some(m) = mnemonic_of(&text) else {
+                        continue;
+                    };
+                    if let Some((_, other)) = seen.iter().find(|(k, _)| *k == m) {
+                        panic!("{page:?}: Alt+{m} is on both {other:?} and {text:?}");
+                    }
+                    seen.push((m, text));
+                }
+                if page != Page::Actions {
+                    assert!(!seen.is_empty(), "{page:?} has no mnemonics");
+                }
+            }
+        });
+    }
+
+    /// The Gemini thinking row is greyed for a 2.5 model. Its Alt letter then
+    /// goes nowhere: the focus stays where it was, it never lands on whatever
+    /// control sits next to the greyed row.
+    #[test]
+    fn the_alt_letter_of_a_greyed_row_does_not_move_focus_to_a_neighbour() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{IsWindowEnabled, SetFocus};
+        use windows::Win32::UI::WindowsAndMessaging::{IsDialogMessageW, MSG, WM_SYSCHAR};
+        let mut cfg = Config::default();
+        cfg.providers.order = vec!["gemini".to_string()];
+        cfg.providers.gemini.model = "gemini-2.5-pro".to_string();
+        with_window(cfg, |hwnd, raw| {
+            unsafe { show_page(&mut *raw, Page::Models) };
+            sync_gemini_thinking_enabled(hwnd);
+            let label = get_dlg_item(hwnd, ID_GEMINI_EFFORT_LABEL).expect("label");
+            let m = mnemonic_of(&get_text(label)).expect("the label has a mnemonic");
+            let combo = get_dlg_item(hwnd, ID_GEMINI_MODEL).expect("combo");
+            assert!(!unsafe { IsWindowEnabled(label) }.as_bool(), "row greyed");
+            unsafe {
+                let _ = SetFocus(Some(combo));
+                let before = GetFocus();
+                assert_eq!(before, combo, "the test needs a real focus to compare");
+                let msg = MSG {
+                    hwnd: combo,
+                    message: WM_SYSCHAR,
+                    wParam: WPARAM(m as usize),
+                    lParam: LPARAM(0),
+                    ..Default::default()
+                };
+                let _ = IsDialogMessageW(hwnd, &msg);
+                assert_eq!(GetFocus(), before, "Alt+{m} moved the focus");
+            }
+        });
+    }
+
+    /// A box (a combo, a text box or a slider) is named by the static title
+    /// right before it in z-order, and a button by its text or its assigned
+    /// name. On a page no two share a name, so a screen reader never says the
+    /// same thing for two controls (#781). The Models page holds the hidden
+    /// providers too: all three are checked.
+    #[test]
+    fn controls_are_named_by_the_title_before_them_and_no_name_repeats_on_a_page() {
+        use windows::Win32::UI::WindowsAndMessaging::GW_HWNDPREV;
+        with_window(Config::default(), |_hwnd, raw| {
+            let inner = unsafe { &*raw };
+            for page in Page::ALL {
+                let mut names: Vec<String> = Vec::new();
+                let mut boxes = 0;
+                for c in inner.children.iter().filter(|c| c.page == Some(page)) {
+                    let id = unsafe { GetDlgCtrlID(c.hwnd) };
+                    let class = unsafe { class_of(c.hwnd) };
+                    let name = match class.as_str() {
+                        "ComboBox" | "Edit" | "msctls_trackbar32" => {
+                            boxes += 1;
+                            let before = unsafe { GetWindow(c.hwnd, GW_HWNDPREV) }
+                                .unwrap_or_else(|_| panic!("id {id} has nothing before it"));
+                            assert_eq!(
+                                unsafe { class_of(before) },
+                                "Static",
+                                "id {id} on {page:?} is not named by a title"
+                            );
+                            let before_id = unsafe { GetDlgCtrlID(before) };
+                            assert!(
+                                before_id != ID_ROW_DESC && before_id != ID_ROW_SEPARATOR,
+                                "id {id} on {page:?} would be named by a description or a line"
+                            );
+                            let title = spoken(&get_text(before));
+                            assert!(!title.is_empty(), "id {id} on {page:?} has an empty title");
+                            title
+                        }
+                        "Button" => ACCESSIBLE_NAMES
+                            .iter()
+                            .find(|(i, _)| *i == id)
+                            .map(|(_, n)| n.to_string())
+                            .unwrap_or_else(|| spoken(&get_text(c.hwnd))),
+                        _ => continue,
+                    };
+                    assert!(
+                        !names.contains(&name),
+                        "{page:?}: two controls are named {name:?}"
+                    );
+                    names.push(name);
+                }
+                if page != Page::Actions {
+                    assert!(boxes > 0, "{page:?} was scanned and had no boxes");
+                }
+            }
+        });
+    }
+
+    /// The observable of #877: Narrator reads "OpenAI model" and then the combo.
+    /// The title is the static before the combo, so its text is the name.
+    #[test]
+    fn the_openai_model_combo_is_named_openai_model() {
+        use windows::Win32::UI::WindowsAndMessaging::GW_HWNDPREV;
+        with_window(Config::default(), |hwnd, _raw| {
+            for (id, want) in [
+                (ID_OPENAI_KEY, "OpenAI API key"),
+                (ID_OPENAI_MODEL, "OpenAI model"),
+                (ID_OPENAI_EFFORT, "OpenAI thinking time"),
+                (ID_ANTHROPIC_MODEL, "Anthropic model"),
+                (ID_GEMINI_MODEL, "Gemini model"),
+                (ID_OLLAMA_MODEL, "Ollama model"),
+            ] {
+                let control = get_dlg_item(hwnd, id).expect("control");
+                let before = unsafe { GetWindow(control, GW_HWNDPREV) }.expect("a title");
+                assert_eq!(spoken(&get_text(before)), want);
+            }
+        });
+    }
+
+    /// What the accessibility system reports for a control (MSAA, which UI
+    /// Automation reads through its proxy), or `None` when it has no name.
+    fn msaa_name(hwnd: HWND) -> Option<String> {
+        use windows::core::Interface;
+        use windows::Win32::System::Variant::VARIANT;
+        use windows::Win32::UI::Accessibility::{AccessibleObjectFromWindow, IAccessible};
+        const OBJID_CLIENT: u32 = 0xFFFF_FFFC;
+        unsafe {
+            let mut out: *mut c_void = std::ptr::null_mut();
+            AccessibleObjectFromWindow(hwnd, OBJID_CLIENT, &IAccessible::IID, &mut out).ok()?;
+            let acc = IAccessible::from_raw(out);
+            let name = acc.get_accName(&VARIANT::from(0i32)).ok()?;
+            Some(name.to_string())
+        }
+    }
+
+    /// What UI Automation (which Narrator uses) reports as the control's name.
+    fn uia_name(hwnd: HWND) -> Option<String> {
+        use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+        use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            );
+            let uia: IUIAutomation =
+                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+            let element = uia.ElementFromHandle(hwnd).ok()?;
+            Some(element.CurrentName().ok()?.to_string())
+        }
+    }
+
+    /// A window's names are taken back as it goes, so a recycled handle does
+    /// not carry "Show OpenAI key" into some other control.
+    #[test]
+    fn clearing_the_names_gives_the_button_its_own_text_back() {
+        with_window(Config::default(), |hwnd, raw| {
+            unsafe { show_page(&mut *raw, Page::Models) };
+            let button = get_dlg_item(hwnd, ID_OPENAI_SHOW_KEY).expect("button");
+            assert_eq!(msaa_name(button).as_deref(), Some("Show OpenAI key"));
+            clear_accessible_names(hwnd);
+            assert_eq!(msaa_name(button).as_deref(), Some("Show"));
+        });
+    }
+
+    /// #877: Narrator reads UI Automation, not MSAA. The long names must come
+    /// through that path too, or "Show" is all a screen reader says.
+    #[test]
+    fn ui_automation_reports_the_vendor_names() {
+        with_window(Config::default(), |hwnd, raw| {
+            unsafe {
+                show_page(&mut *raw, Page::Models);
+                reveal_providers(&mut *raw);
+            }
+            for (id, want) in [
+                (ID_OPENAI_SHOW_KEY, "Show OpenAI key"),
+                (ID_OPENAI_MODEL, "OpenAI model"),
+            ] {
+                let control = get_dlg_item(hwnd, id).expect("control");
+                let name = uia_name(control)
+                    .unwrap_or_else(|| panic!("UI Automation gave no name for {id}"));
+                assert_eq!(name, want, "control id {id}");
+            }
+        });
+    }
+
+    /// The readback: what Narrator would be told, asked of the real controls.
+    /// The window is hidden, so this is the system's answer for a control and
+    /// not a speech test; run by hand with Narrator for that.
+    #[test]
+    fn the_accessibility_system_reports_the_vendor_names() {
+        with_window(Config::default(), |hwnd, raw| {
+            // Show the Models page with every provider so the controls exist.
+            unsafe {
+                show_page(&mut *raw, Page::Models);
+                reveal_providers(&mut *raw);
+            }
+            let mut answered = 0;
+            for (id, want) in [
+                (ID_OPENAI_SHOW_KEY, "Show OpenAI key"),
+                (ID_ANTHROPIC_SHOW_KEY, "Show Anthropic key"),
+                (ID_GEMINI_SHOW_KEY, "Show Gemini key"),
+                (ID_CHANGE_PRIMARY, "Change Copilot key"),
+                (ID_CHANGE_SECONDARY, "Change shortcut for any keyboard"),
+                (ID_CHANGE_PAUSE, "Change pause shortcut"),
+                (ID_OPENAI_MODEL, "OpenAI model"),
+                (ID_ANTHROPIC_MODEL, "Anthropic model"),
+            ] {
+                let control = get_dlg_item(hwnd, id).expect("control");
+                let name = msaa_name(control)
+                    .unwrap_or_else(|| panic!("the accessibility system gave no name for {id}"));
+                answered += 1;
+                assert_eq!(name, want, "control id {id}");
+            }
+            assert_eq!(answered, 8);
+        });
+    }
+
+    /// Every title and description fits the room its row gives it, so nothing
+    /// is cut off at the row's edge. Measured with the real fonts at 100, 150
+    /// and 250 %, where the wrapped lines grow with the type but the rows grow
+    /// with the same scale. The two-line descriptions are named, so a text that
+    /// stops being measured cannot make the test pass.
+    #[test]
+    fn titles_and_descriptions_fit_their_rows() {
+        use windows::Win32::Graphics::Gdi::{
+            DrawTextW, GetDC, ReleaseDC, SelectObject, DT_CALCRECT, DT_LEFT, DT_WORDBREAK,
+        };
+        with_window(Config::default(), |hwnd, raw| {
+            let inner = unsafe { &*raw };
+            let dc = unsafe { GetDC(Some(hwnd)) };
+            for dpi in [96u32, 144, 240] {
+                let font = build_font(dpi);
+                let hint_font = unsafe { build_hint_font(font, dpi) };
+                assert!(!font.0.is_null() && !hint_font.0.is_null());
+                let mut checked = 0;
+                let mut long_ones = 0;
+                for c in &inner.children {
+                    if unsafe { class_of(c.hwnd) } != "Static" {
+                        continue;
+                    }
+                    let id = unsafe { GetDlgCtrlID(c.hwnd) };
+                    let text = get_text(c.hwnd);
+                    if text.is_empty() || id == ID_OLLAMA_STATUS || id == ID_PULL_STATUS {
+                        continue;
+                    }
+                    let used = if is_hint_id(id) { hint_font } else { font };
+                    let old = unsafe { SelectObject(dc, HGDIOBJ(used.0)) };
+                    let mut rect = windows::Win32::Foundation::RECT {
+                        left: 0,
+                        top: 0,
+                        right: to_px(c.w, dpi),
+                        bottom: 0,
+                    };
+                    let mut wide: Vec<u16> = text.encode_utf16().collect();
+                    unsafe {
+                        DrawTextW(
+                            dc,
+                            &mut wide,
+                            &mut rect,
+                            DT_CALCRECT | DT_LEFT | DT_WORDBREAK,
+                        );
+                        SelectObject(dc, old);
+                    }
+                    assert!(
+                        rect.bottom <= to_px(c.h, dpi),
+                        "{dpi} dpi: {text:?} needs {} px of {} in {} px width",
+                        rect.bottom,
+                        to_px(c.h, dpi),
+                        to_px(c.w, dpi)
+                    );
+                    if text == MODE_DESC || text == REDACT_HINT {
+                        long_ones += 1;
+                    }
+                    checked += 1;
+                }
+                unsafe {
+                    let _ = DeleteObject(HGDIOBJ(hint_font.0));
+                    let _ = DeleteObject(HGDIOBJ(font.0));
+                }
+                assert!(
+                    checked > 20,
+                    "{dpi} dpi: only {checked} texts were measured"
+                );
+                assert_eq!(long_ones, 2, "{dpi} dpi: Mode and Redact descriptions");
+            }
+            unsafe { ReleaseDC(Some(hwnd), dc) };
+        });
+    }
+    /// A hairline sits above every row but a page's first, and none is left
+    /// loose: each one is a 1 dp tall control made on a page, so it hides with
+    /// its page and, on Models, with its block.
+    #[test]
+    fn rows_are_separated_by_hairlines_and_the_first_row_has_none() {
+        with_window(Config::default(), |_hwnd, raw| {
+            let inner = unsafe { &*raw };
+            for page in [Page::General, Page::Models, Page::Privacy] {
+                let lines: Vec<&ChildLayout> = inner
+                    .children
+                    .iter()
+                    .filter(|c| c.page == Some(page))
+                    .filter(|c| unsafe { GetDlgCtrlID(c.hwnd) } == ID_ROW_SEPARATOR)
+                    .collect();
+                assert!(lines.len() >= 3, "{page:?} has {} hairlines", lines.len());
+                let top = inner
+                    .children
+                    .iter()
+                    .filter(|c| c.page == Some(page))
+                    .map(|c| c.y)
+                    .min()
+                    .unwrap();
+                for line in &lines {
+                    assert_eq!(line.anchor, Anchor::Hairline);
+                    assert_eq!(line.h, 1);
+                    assert!(line.y > top, "{page:?}: a hairline above the first row");
+                }
+            }
+        });
+    }
+
+    /// The hairline answers its colour request with its own brush (the border
+    /// token), through the body's real window procedure: a different brush
+    /// from the face, and the same one on the next ask (cached, not made per
+    /// paint).
+    #[test]
+    fn the_hairline_is_painted_with_a_cached_border_brush() {
+        use windows::Win32::UI::WindowsAndMessaging::WM_CTLCOLORSTATIC;
+        with_window(Config::default(), |_hwnd, raw| {
+            let inner = unsafe { &*raw };
+            let line = inner
+                .children
+                .iter()
+                .find(|c| unsafe { GetDlgCtrlID(c.hwnd) } == ID_ROW_SEPARATOR)
+                .expect("a hairline")
+                .hwnd;
+            let dc = unsafe { windows::Win32::Graphics::Gdi::GetDC(Some(inner.body)) };
+            let ask = || unsafe {
+                SendMessageW(
+                    inner.body,
+                    WM_CTLCOLORSTATIC,
+                    Some(WPARAM(dc.0 as usize)),
+                    Some(LPARAM(line.0 as isize)),
+                )
+                .0
+            };
+            let (a, b) = (ask(), ask());
+            unsafe { windows::Win32::Graphics::Gdi::ReleaseDC(Some(inner.body), dc) };
+            assert_ne!(a, 0, "the hairline got a brush");
+            assert_eq!(a, b, "the brush is cached, not made per ask");
+            assert_eq!(a, unsafe { edit_style() }.hairline_brush.0 as isize);
+        });
+    }
+
+    thread_local! {
+        /// Live region events the test hook has seen, as the window handles.
+        static LIVE_EVENTS: std::cell::RefCell<Vec<isize>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    unsafe extern "system" fn live_event_proc(
+        _hook: windows::Win32::UI::Accessibility::HWINEVENTHOOK,
+        _event: u32,
+        hwnd: HWND,
+        _id_object: i32,
+        _id_child: i32,
+        _thread: u32,
+        _time: u32,
+    ) {
+        LIVE_EVENTS.with(|e| e.borrow_mut().push(hwnd.0 as isize));
+    }
+
+    /// The observable of the live region: a message on the status line raises
+    /// `EVENT_OBJECT_LIVEREGIONCHANGED` on that control, which is what a
+    /// screen reader listens for. A real out-of-context event hook, pumped on
+    /// this thread, hears it; with the call missing it hears nothing.
+    #[test]
+    fn a_status_message_raises_a_live_region_event_on_the_status_line() {
+        use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, PeekMessageW, EVENT_OBJECT_LIVEREGIONCHANGED, PM_REMOVE,
+        };
+        with_window(Config::default(), |hwnd, raw| {
+            LIVE_EVENTS.with(|e| e.borrow_mut().clear());
+            let hook = unsafe {
+                SetWinEventHook(
+                    EVENT_OBJECT_LIVEREGIONCHANGED,
+                    EVENT_OBJECT_LIVEREGIONCHANGED,
+                    None,
+                    Some(live_event_proc),
+                    std::process::id(),
+                    windows::Win32::System::Threading::GetCurrentThreadId(),
+                    0, // WINEVENT_OUTOFCONTEXT
+                )
+            };
+            assert!(!hook.0.is_null(), "the event hook was installed");
+            set_status(unsafe { &mut *raw }, "Saved: Card corner", true);
+            let mut m = MSG::default();
+            let until = std::time::Instant::now() + Duration::from_secs(2);
+            while LIVE_EVENTS.with(|e| e.borrow().is_empty()) && std::time::Instant::now() < until {
+                while unsafe { PeekMessageW(&mut m, None, 0, 0, PM_REMOVE) }.as_bool() {
+                    unsafe { DispatchMessageW(&m) };
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            unsafe {
+                let _ = UnhookWinEvent(hook);
+            }
+            let line = get_dlg_item(hwnd, ID_VALIDATION_MESSAGE).expect("status line");
+            let heard = LIVE_EVENTS.with(|e| e.borrow().clone());
+            assert!(heard.contains(&(line.0 as isize)), "heard {heard:?}");
+            assert_eq!(get_text(line), "Saved: Card corner");
+        });
+    }
+
+    /// Narrator announces a live region change only for a control whose UIA
+    /// `LiveSetting` is set. Read back through real UI Automation (from a
+    /// second thread, as a screen reader is another process; this thread
+    /// pumps the window), both status lines say Polite. Without the annotation
+    /// the property reads 0 (Off) and this fails.
+    #[test]
+    fn the_status_lines_are_polite_uia_live_regions() {
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+        use windows::Win32::UI::Accessibility::UIA_LiveSettingPropertyId;
+        use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, PeekMessageW, PM_REMOVE};
+        with_window(Config::default(), |hwnd, _raw| {
+            let lines: Vec<isize> = LIVE_STATUS_IDS
+                .iter()
+                .map(|id| get_dlg_item(hwnd, *id).expect("status line").0 as isize)
+                .collect();
+            let reader = std::thread::spawn(move || unsafe {
+                let init = CoInitializeEx(None, COINIT_MULTITHREADED);
+                let automation = crate::inputs::uia_automation::create_automation();
+                let out: Vec<i32> = match automation {
+                    Ok(a) => lines
+                        .iter()
+                        .map(|h| {
+                            a.ElementFromHandle(HWND(*h as *mut c_void))
+                                .and_then(|e| e.GetCurrentPropertyValue(UIA_LiveSettingPropertyId))
+                                .ok()
+                                .and_then(|v| i32::try_from(&v).ok())
+                                .unwrap_or(-1)
+                        })
+                        .collect(),
+                    Err(_) => vec![-1; lines.len()],
+                };
+                if init.is_ok() {
+                    CoUninitialize();
+                }
+                out
+            });
+            let mut m = MSG::default();
+            while !reader.is_finished() {
+                while unsafe { PeekMessageW(&mut m, None, 0, 0, PM_REMOVE) }.as_bool() {
+                    unsafe { DispatchMessageW(&m) };
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let got = reader.join().expect("reader thread");
+            assert_eq!(
+                got,
+                vec![1, 1],
+                "LiveSetting of the two status lines (1 = Polite)"
+            );
         });
     }
 
@@ -9095,6 +12430,35 @@ mod tests {
             assert!(design_y(inner, ID_OPEN_CONFIG) > hint_y_one_vendor);
         });
     }
+    /// With the Ollama card hidden, the Models page ends where every other page
+    /// does: a row's padding and the body's under its lowest visible control.
+    #[test]
+    fn a_hidden_ollama_card_leaves_the_page_ending_where_other_pages_end() {
+        with_window(Config::default(), |hwnd, raw| {
+            let inner = unsafe { &mut *raw };
+            unsafe { show_page(inner, Page::Models) };
+            let lowest = inner
+                .children
+                .iter()
+                .filter(|c| c.page == Some(Page::Models))
+                .filter(|c| unsafe { IsWindowVisible(c.hwnd) }.as_bool())
+                // A combo's design height is its drop-down list: the box is a row.
+                .map(|c| {
+                    c.y + if unsafe { class_of(c.hwnd) } == "ComboBox" {
+                        ROW_H
+                    } else {
+                        c.h
+                    }
+                })
+                .max()
+                .expect("a visible control");
+            assert!(!shows(hwnd, ID_PULL_STATUS), "the card is hidden");
+            let content = inner.page_content_dp[Page::Models.index()] - inner.models_shrink_dp;
+            // The last row's own padding, then the body's: as every other page.
+            assert_eq!(content, lowest + ROW_PAD + BODY_PAD_BOTTOM);
+        });
+    }
+
     #[test]
     fn gemini_thinking_applies_only_to_the_3_line() {
         assert!(gemini_thinking_applies("gemini-3.8-flash"));
@@ -9521,67 +12885,12 @@ mod tests {
                     "two names for one thing: {t}"
                 );
             }
-            assert!(texts.iter().any(|t| t.starts_with("Hide the card after")));
-            assert!(texts
+            // The `&` marks a mnemonic (#877); the words are what is checked.
+            let words: Vec<String> = texts.iter().map(|t| t.replace('&', "")).collect();
+            assert!(words.iter().any(|t| t.starts_with("Hide the card after")));
+            assert!(words
                 .iter()
                 .any(|t| t.starts_with("Shortcut for any keyboard")));
-        });
-    }
-
-    /// #871 wired-to-nothing: Save in a real window hands the sink the config
-    /// the window opened with and the one it built, so the sink (the writer
-    /// thread in production) can send only what changed. The sink is the one
-    /// path out of the window, so if Save never called it nothing would be
-    /// saved.
-    #[test]
-    fn save_sends_only_the_touched_fields_to_the_sink() {
-        use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
-        let seen: std::rc::Rc<std::cell::RefCell<Vec<String>>> = Default::default();
-        let record = seen.clone();
-        with_window(Config::default(), |hwnd, raw| {
-            unsafe { &mut *raw }.save_sink = Some(Box::new(move |original, edited| {
-                let changes = crate::config_writer::diff(original, edited).unwrap();
-                record
-                    .borrow_mut()
-                    .extend(changes.iter().map(|c| c.path().join(".")));
-                Ok(())
-            }));
-            set_text(get_dlg_item(hwnd, ID_CARD_SECONDS).unwrap(), "42");
-            unsafe {
-                SendMessageW(
-                    hwnd,
-                    WM_COMMAND,
-                    Some(WPARAM(ID_SAVE as usize)),
-                    Some(LPARAM(0)),
-                );
-            }
-        });
-        assert_eq!(*seen.borrow(), vec!["ui.card_seconds"]);
-    }
-
-    /// #871: a sink that cannot take the edit keeps the window open and says
-    /// why inline (rule 7), and produces no result.
-    #[test]
-    fn a_sink_that_refuses_keeps_the_window_open_and_says_why() {
-        use windows::Win32::UI::WindowsAndMessaging::{IsWindow, SendMessageW};
-        with_window(Config::default(), |hwnd, raw| {
-            unsafe { &mut *raw }.save_sink =
-                Some(Box::new(|_, _| Err("the writer is not running".into())));
-            unsafe {
-                SendMessageW(
-                    hwnd,
-                    WM_COMMAND,
-                    Some(WPARAM(ID_SAVE as usize)),
-                    Some(LPARAM(0)),
-                );
-            }
-            assert!(
-                unsafe { IsWindow(Some(hwnd)) }.as_bool(),
-                "window must stay"
-            );
-            assert!(unsafe { &*raw }.result.is_none());
-            let msg = get_dlg_item(hwnd, ID_VALIDATION_MESSAGE).expect("message line");
-            assert_eq!(get_text(msg), "Could not save: the writer is not running");
         });
     }
 
@@ -9596,6 +12905,126 @@ mod tests {
         });
         assert_eq!(enter_command(ID_OPEN_CONFIG), ID_OPEN_CONFIG);
         assert!(!OPEN_CONFIG_FAILED.contains('\u{2014}'));
+    }
+
+    /// #1152 wired-to-nothing: the three buttons are real controls on the
+    /// Actions page, named for a screen reader, and Enter presses each.
+    #[test]
+    fn the_actions_page_has_its_three_buttons() {
+        with_window(Config::default(), |hwnd, raw| {
+            let inner = unsafe { &*raw };
+            for (id, text) in [
+                (ID_OPEN_ACTIONS, "Open actions file"),
+                (ID_IMPORT_ACTION, "Import action"),
+                (ID_EXPORT_ACTION, "Export action"),
+            ] {
+                let button = get_dlg_item(hwnd, id).expect("button exists");
+                assert_eq!(get_text(button), text);
+                assert_eq!(enter_command(id), id);
+                assert!(
+                    ACCESSIBLE_NAMES.iter().any(|(i, _)| *i == id),
+                    "{text} has no accessible name"
+                );
+                assert!(!is_shown(hwnd, id), "{text} shows on another page");
+            }
+            unsafe {
+                SendMessageW(inner.rail, LB_SETCURSEL, Some(WPARAM(3)), None);
+                SendMessageW(
+                    hwnd,
+                    WM_COMMAND,
+                    Some(WPARAM(ID_RAIL as usize | ((LBN_SELCHANGE as usize) << 16))),
+                    Some(LPARAM(inner.rail.0 as isize)),
+                );
+            }
+            for id in [ID_OPEN_ACTIONS, ID_IMPORT_ACTION, ID_EXPORT_ACTION] {
+                assert!(is_shown(hwnd, id));
+            }
+        });
+        assert!(!ACTIONS_NOTE.contains("tray"), "{ACTIONS_NOTE}");
+    }
+
+    /// #1152: the export list becomes a menu, or one plain line when there is
+    /// nothing to pick. Never a silent no-op (rule 7).
+    #[test]
+    fn the_export_list_becomes_a_menu_or_a_plain_line() {
+        let two = vec![
+            ("a".to_string(), "A & B".to_string()),
+            ("b".to_string(), "C".to_string()),
+        ];
+        assert_eq!(export_outcome(Ok(two.clone())), ExportOutcome::Menu(two));
+        assert_eq!(
+            export_outcome(Ok(Vec::new())),
+            ExportOutcome::Say(NO_ACTIONS_TO_EXPORT.to_string())
+        );
+        match export_outcome(Err("boom".to_string())) {
+            ExportOutcome::Say(line) => {
+                assert!(line.contains("boom"), "{line}");
+                assert!(!line.contains('\u{2014}'), "{line}");
+            }
+            other => panic!("{other:?}"),
+        }
+        for line in [NO_ACTIONS_TO_EXPORT, NO_ACTIONS_FILE, OPEN_ACTIONS_FAILED] {
+            assert!(!line.contains('\u{2014}'), "{line}");
+        }
+    }
+
+    /// #1152: a menu label with an ampersand shows it, not an underline.
+    #[test]
+    fn an_export_menu_label_shows_its_ampersands() {
+        assert_eq!(menu_label("A & B"), "A && B");
+        assert_eq!(menu_label("Plain"), "Plain");
+    }
+
+    /// #1152 wired-to-nothing: each button's click reaches the app's own
+    /// handler or a worker, the window answers the worker and the menu by
+    /// message, and the click itself does no file IO.
+    #[test]
+    fn the_actions_buttons_are_wired_to_the_apps_handlers() {
+        let src = include_str!("settings.rs").replace('\r', "");
+        let code = src.split("#[cfg(test)]\nmod tests {").next().unwrap();
+        for arm in [
+            "ID_IMPORT_ACTION if notify == BN_CLICKED => {",
+            "ID_OPEN_ACTIONS if notify == BN_CLICKED => start_actions_job(inner, ActionsJob::Open),",
+            "WM_SETTINGS_ACTIONS =>",
+            "msg == WM_EXPORT_MENU",
+            "crate::app::SettingsCommand::ImportAction",
+            "crate::app::post_export_pick(",
+        ] {
+            assert!(code.contains(arm), "no `{arm}`");
+        }
+        let click = code
+            .split("ID_EXPORT_ACTION if notify == BN_CLICKED")
+            .nth(1)
+            .expect("no export arm");
+        let click = click.split("ID_PULL_BUTTON").next().unwrap();
+        assert!(click.contains("ActionsJob::Export"), "{click}");
+        assert!(!click.contains("load_actions"), "IO in the click: {click}");
+    }
+
+    /// #1152: a worker whose answer could not be posted frees the page for the
+    /// next click instead of leaving it busy for good. (When the window is
+    /// gone nothing reads the flag.)
+    #[test]
+    fn a_failed_post_clears_the_actions_busy_flag() {
+        let src = include_str!("settings.rs").replace('\r', "");
+        let code = src.split("#[cfg(test)]\nmod tests {").next().unwrap();
+        let job = code
+            .split("fn start_actions_job(")
+            .nth(1)
+            .and_then(|s| s.split("\nfn take_actions(").next())
+            .expect("start_actions_job moved");
+        assert!(job.contains("if !posted {"), "{job}");
+        assert!(job.contains("busy.store(false"), "{job}");
+        assert!(job.contains(".is_ok()"), "{job}");
+    }
+
+    /// #1152: with no owner (as here) a click asks nobody and does not panic.
+    #[test]
+    fn clicking_import_in_a_window_with_no_owner_does_nothing() {
+        with_window(Config::default(), |hwnd, raw| {
+            handle_command(unsafe { &mut *raw }, ID_IMPORT_ACTION, BN_CLICKED);
+            assert!(get_dlg_item(hwnd, ID_IMPORT_ACTION).is_some());
+        });
     }
 
     /// #824: the hotkey hint is not the disabled grey. It is an enabled
@@ -9622,13 +13051,17 @@ mod tests {
                     windows::Win32::Graphics::Gdi::COLOR_3DFACE,
                 )
             };
-            let ink = hint_text_color(false, rgb(0, 0, 0));
+            let light =
+                crate::ui::theme::Tokens::for_theme(Theme::Light, &crate::ui::theme::HC_BLACK);
+            let ink = hint_text_color(Theme::Light, &light, rgb(0, 0, 0));
             let ratio = contrast_ratio(relative_luminance(ink), relative_luminance(face));
             assert!(ratio >= 4.5, "hint contrast {ratio:.2}:1 is under 4.5:1");
         }
         // High contrast uses the system's own text colour, never a grey.
         let hc = rgb(255, 255, 255);
-        assert_eq!(hint_text_color(true, hc), hc);
+        let hc_tokens =
+            crate::ui::theme::Tokens::for_theme(Theme::HighContrast, &crate::ui::theme::HC_BLACK);
+        assert_eq!(hint_text_color(Theme::HighContrast, &hc_tokens, hc), hc);
     }
 
     /// #972: every helper line is drawn as a hint (secondary text colour), and
@@ -9689,90 +13122,42 @@ mod tests {
         });
     }
 
-    /// #785: a group ends a small step below its last control, not a blank
-    /// band. Measured from each group box to the lowest visible control inside
-    /// it, in dp at the test window's DPI.
+    /// #877: the group boxes are gone: rows and hairlines instead. Two checks,
+    /// because a source scan alone passes while a box is still made by number
+    /// and a window scan alone passes while the constant is still declared:
+    /// no `BS_GROUPBOX` anywhere in this file outside tests, and no button in
+    /// the built window has that style.
     #[test]
-    fn groups_end_close_below_their_last_control() {
-        use windows::Win32::Foundation::RECT;
-        use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
-        with_window(Config::default(), |hwnd, raw| {
+    fn settings_has_no_group_box() {
+        let src = include_str!("settings.rs").replace('\r', "");
+        let code = src.split("#[cfg(test)]\nmod tests {").next().unwrap();
+        assert!(
+            code.contains("fn build_ui_recorded"),
+            "scanned the real code"
+        );
+        let needle = ["BS_", "GROUPBOX"].concat();
+        assert!(!code.contains(&needle), "{needle} is still in settings.rs");
+        with_window(Config::default(), |_hwnd, raw| {
             let inner = unsafe { &*raw };
-            let dpi = dpi_for(hwnd);
-            // The control's top and its closed height: a combo's window rect
-            // also holds its dropped list.
-            let rect = |h: HWND| {
-                let (mut r, mut c) = (RECT::default(), RECT::default());
-                unsafe {
-                    let _ = GetWindowRect(h, &mut r);
-                    let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(h, &mut c);
-                }
-                RECT {
-                    bottom: r.top + (c.bottom - c.top),
-                    ..r
-                }
-            };
-            let shown = |h: HWND| unsafe {
-                windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
-                    h,
-                    windows::Win32::UI::WindowsAndMessaging::GWL_STYLE,
-                ) as u32
-                    & WS_VISIBLE.0
-                    != 0
-            };
-            let groups: Vec<(String, RECT)> = inner
+            assert!(!inner.children.is_empty());
+            let boxes = inner
                 .children
                 .iter()
-                .filter(|c| unsafe { is_group_box(c.hwnd) })
-                .map(|c| (get_text(c.hwnd), rect(c.hwnd)))
-                .collect();
-            assert!(groups.len() >= 5, "found {} group boxes", groups.len());
-            let mut checked = 0;
-            for (name, page) in [
-                ("Providers", Page::Models),
-                ("Ollama", Page::Models),
-                ("Capture", Page::Privacy),
-            ] {
-                unsafe { show_page(&mut *raw, page) };
-                // Every provider shows, so both groups are at full height.
-                unsafe { reveal_providers(&mut *raw) };
-                // The group's rect is read with its page showing.
-                let groups: Vec<(String, RECT)> = inner
-                    .children
-                    .iter()
-                    .filter(|c| unsafe { is_group_box(c.hwnd) })
-                    .map(|c| (get_text(c.hwnd), rect(c.hwnd)))
-                    .collect();
-                let (_, g) = groups.iter().find(|(t, _)| t == name).expect(name);
-                let last = inner
-                    .children
-                    .iter()
-                    .filter(|c| unsafe { !is_group_box(c.hwnd) && shown(c.hwnd) })
-                    .map(|c| rect(c.hwnd))
-                    .filter(|r| r.top >= g.top && r.bottom <= g.bottom)
-                    .map(|r| r.bottom)
-                    .max()
-                    .expect("controls inside the group");
-                let slack = g.bottom - last;
-                assert!(
-                    slack <= to_px(16, dpi),
-                    "{name} group ends {slack} px below its last control"
-                );
-                checked += 1;
-            }
-            assert_eq!(checked, 3);
+                .filter(|c| unsafe { is_button_with_style(c.hwnd, 0x0007) })
+                .count();
+            assert_eq!(boxes, 0, "a group box is still built");
         });
     }
 
-    /// Whether `hwnd` is a group box (a button with `BS_GROUPBOX`).
-    unsafe fn is_group_box(hwnd: HWND) -> bool {
+    /// Whether `hwnd` is a button whose style (the low four bits) is `style`.
+    unsafe fn is_button_with_style(hwnd: HWND, style: i32) -> bool {
         use windows::Win32::UI::WindowsAndMessaging::{
             GetClassNameW, GetWindowLongPtrW, GWL_STYLE,
         };
         let mut name = [0u16; 16];
         let n = GetClassNameW(hwnd, &mut name) as usize;
         String::from_utf16_lossy(&name[..n]) == "Button"
-            && (GetWindowLongPtrW(hwnd, GWL_STYLE) as i32 & 0xF) == BS_GROUPBOX
+            && (GetWindowLongPtrW(hwnd, GWL_STYLE) as i32 & 0xF) == style
     }
 
     /// #935: a 1 px line sits on the first row of the footer, directly under
@@ -9802,10 +13187,38 @@ mod tests {
     #[test]
     fn footer_divider_colour_comes_from_the_tokens() {
         use crate::ui::theme::{HC_BLACK, HC_WHITE, LIGHT};
-        assert_eq!(footer_divider_color(false, &HC_BLACK), LIGHT.border);
+        assert_eq!(footer_divider_color(Theme::Light, &HC_BLACK), LIGHT.border);
+        assert_eq!(
+            footer_divider_color(Theme::Dark, &HC_BLACK),
+            crate::ui::theme::DARK.border
+        );
         for sys in [HC_BLACK, HC_WHITE] {
-            assert_eq!(footer_divider_color(true, &sys), sys.window_text);
+            assert_eq!(
+                footer_divider_color(Theme::HighContrast, &sys),
+                sys.window_text
+            );
         }
+    }
+
+    /// #582: a helper line is the dim text token in light and dark, and the
+    /// system's button text in high contrast.
+    #[test]
+    fn hint_text_colour_follows_the_theme() {
+        use crate::ui::theme::{Tokens, DARK, HC_BLACK, LIGHT};
+        let btn = 0x0012_3456;
+        let t = |theme| Tokens::for_theme(theme, &HC_BLACK);
+        assert_eq!(
+            hint_text_color(Theme::Light, &t(Theme::Light), btn),
+            LIGHT.text_dim
+        );
+        assert_eq!(
+            hint_text_color(Theme::Dark, &t(Theme::Dark), btn),
+            DARK.text_dim
+        );
+        assert_eq!(
+            hint_text_color(Theme::HighContrast, &t(Theme::HighContrast), btn),
+            btn
+        );
     }
 
     /// #934: a text box takes its fill, border and text from the theme tokens
@@ -9816,19 +13229,948 @@ mod tests {
         use crate::ui::theme::{rgb, HC_BLACK, HC_WHITE, LIGHT};
         let accent = rgb(0, 103, 192);
         let face = rgb(240, 240, 240);
-        let c = edit_colors(false, &HC_BLACK, accent, face);
+        let c = edit_colors(Theme::Light, &HC_BLACK, accent, face);
         assert_eq!(c.fill, LIGHT.control_fill);
         assert_eq!(c.border, LIGHT.border);
         assert_eq!(c.text, LIGHT.text);
         assert_eq!(c.focus_line, accent);
         assert_eq!(c.face, face);
+        // #582: dark is the dark tokens, with the control edge (not the
+        // decorative hairline) as the border.
+        let d = edit_colors(
+            Theme::Dark,
+            &HC_BLACK,
+            accent,
+            crate::ui::theme::DARK.surface,
+        );
+        assert_eq!(d.fill, crate::ui::theme::DARK.control_fill);
+        assert_eq!(d.border, crate::ui::theme::DARK.control_border);
+        assert_eq!(d.text, crate::ui::theme::DARK.text);
+        assert_eq!(d.face, crate::ui::theme::DARK.surface);
         for sys in [HC_BLACK, HC_WHITE] {
-            let c = edit_colors(true, &sys, accent, face);
+            let c = edit_colors(Theme::HighContrast, &sys, accent, face);
             assert_eq!(c.fill, sys.window);
             assert_eq!(c.border, sys.window_text);
             assert_eq!(c.text, sys.window_text);
             assert_eq!(c.focus_line, sys.highlight);
         }
+    }
+
+    /// #1109: the hovered look is a firmer border in a normal theme and the system
+    /// highlight border in high contrast.
+    #[test]
+    fn hover_colours_come_from_the_tokens() {
+        use crate::ui::theme::{rgb, HC_BLACK, HC_WHITE};
+        let accent = rgb(0, 103, 192);
+        let face = rgb(240, 240, 240);
+        let c = edit_colors(Theme::Light, &HC_BLACK, accent, face);
+        assert_ne!(
+            c.hover_border, c.border,
+            "a hovered box has a firmer border"
+        );
+        for sys in [HC_BLACK, HC_WHITE] {
+            let c = edit_colors(Theme::HighContrast, &sys, accent, face);
+            assert_eq!(c.hover_border, sys.highlight);
+        }
+        let hovered = frame_colors(&c, true);
+        assert_eq!(hovered.border, c.hover_border);
+        assert_eq!(frame_colors(&c, false).border, c.border);
+    }
+
+    /// Forces a theme for the test's thread and puts it back on drop, even if
+    /// the test panics.
+    struct Forced;
+    impl Forced {
+        fn new(theme: Theme) -> Forced {
+            force_theme(Some(theme));
+            Forced
+        }
+    }
+    impl Drop for Forced {
+        fn drop(&mut self) {
+            force_theme(None);
+        }
+    }
+
+    /// The colour of the pixel the window paints at (5, 5) when asked to erase
+    /// its background into a memory bitmap.
+    fn erased_face_pixel(hwnd: HWND) -> u32 {
+        use windows::Win32::Graphics::Gdi::{
+            CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, GetPixel, SelectObject,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::WM_ERASEBKGND;
+        unsafe {
+            let screen = GetDC(None);
+            let dc = CreateCompatibleDC(Some(screen));
+            let bitmap = CreateCompatibleBitmap(screen, 64, 64);
+            let old = SelectObject(dc, bitmap.into());
+            let answer = SendMessageW(hwnd, WM_ERASEBKGND, Some(WPARAM(dc.0 as usize)), None);
+            assert_eq!(answer.0, 1, "the erase is answered");
+            let pixel = GetPixel(dc, 5, 5).0;
+            SelectObject(dc, old);
+            let _ = DeleteObject(bitmap.into());
+            let _ = DeleteDC(dc);
+            ReleaseDC(None, screen);
+            pixel
+        }
+    }
+
+    /// What the window answers a label's colour request with: the brush's
+    /// colour and the text colour left on the DC.
+    fn label_answer(hwnd: HWND) -> (u32, u32) {
+        let status = get_dlg_item(hwnd, ID_VALIDATION_MESSAGE).expect("status line");
+        label_answer_for(hwnd, status)
+    }
+
+    /// The same, asked of `window` about `label` (the body answers for its own
+    /// labels).
+    fn label_answer_for(window: HWND, label: HWND) -> (u32, u32) {
+        use windows::Win32::Graphics::Gdi::{
+            CreateCompatibleDC, DeleteDC, GetObjectW, GetTextColor, LOGBRUSH,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::WM_CTLCOLORSTATIC;
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            let brush = SendMessageW(
+                window,
+                WM_CTLCOLORSTATIC,
+                Some(WPARAM(dc.0 as usize)),
+                Some(LPARAM(label.0 as isize)),
+            );
+            let mut logbrush = LOGBRUSH::default();
+            GetObjectW(
+                HGDIOBJ(brush.0 as *mut c_void),
+                std::mem::size_of::<LOGBRUSH>() as i32,
+                Some(&mut logbrush as *mut LOGBRUSH as *mut c_void),
+            );
+            let text = GetTextColor(dc).0;
+            let _ = DeleteDC(dc);
+            (logbrush.lbColor.0, text)
+        }
+    }
+
+    fn get_dlg_item_body(hwnd: HWND) -> HWND {
+        unsafe { GetDlgItem(Some(hwnd), ID_BODY) }.expect("body window")
+    }
+
+    /// A plain label under the body, with no id the body singles out.
+    fn body_test_label(body: HWND) -> HWND {
+        let class = wide_z("STATIC");
+        unsafe {
+            CreateWindowExW(
+                Default::default(),
+                PCWSTR(class.as_ptr()),
+                PCWSTR::null(),
+                WS_CHILD,
+                0,
+                0,
+                10,
+                10,
+                Some(body),
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("a body label")
+    }
+
+    /// Whether the title bar asks for the dark frame.
+    fn title_bar_is_dark(hwnd: HWND) -> bool {
+        use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+        let mut value = 0i32;
+        unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &mut value as *mut i32 as *mut c_void,
+                std::mem::size_of::<i32>() as u32,
+            )
+            .expect("read the title bar attribute");
+        }
+        value != 0
+    }
+
+    /// #582, wired-to-nothing check: with nothing wired, a dark window would
+    /// still erase to the system face and answer labels with the default
+    /// colours. It erases to the surface token, answers labels with the text
+    /// token on it, and asks DWM for the dark title bar. Light keeps the
+    /// system's answer, and a theme change while open switches between them.
+    #[test]
+    fn a_dark_window_paints_its_face_and_labels_from_the_tokens() {
+        use crate::ui::theme::{DARK, HC_BLACK};
+        use windows::Win32::Graphics::Gdi::{GetSysColor, COLOR_3DFACE};
+        use windows::Win32::UI::WindowsAndMessaging::WM_THEMECHANGED;
+        let system_face = unsafe { GetSysColor(COLOR_3DFACE) };
+        {
+            let _forced = Forced::new(Theme::Dark);
+            with_window(Config::default(), |hwnd, _raw| {
+                assert_eq!(erased_face_pixel(hwnd), DARK.surface);
+                assert_eq!(label_answer(hwnd), (DARK.surface, DARK.text));
+                assert!(title_bar_is_dark(hwnd));
+                // The body answers for its own face and labels too.
+                let body = get_dlg_item_body(hwnd);
+                let label = body_test_label(body);
+                assert_eq!(erased_face_pixel(body), DARK.surface);
+                assert_eq!(label_answer_for(body, label), (DARK.surface, DARK.text));
+                // Live re-theme: back to light, the same window.
+                force_theme(Some(Theme::Light));
+                unsafe { SendMessageW(hwnd, WM_THEMECHANGED, None, None) };
+                assert_eq!(erased_face_pixel(hwnd), system_face);
+                assert!(!title_bar_is_dark(hwnd));
+                assert_ne!(label_answer_for(body, label).0, DARK.surface);
+            });
+        }
+        {
+            let _forced = Forced::new(Theme::Light);
+            with_window(Config::default(), |hwnd, _raw| {
+                assert_eq!(erased_face_pixel(hwnd), system_face);
+                assert_eq!(label_answer(hwnd).0, system_face);
+                assert!(!title_bar_is_dark(hwnd));
+            });
+        }
+        {
+            // The gallery's high contrast is Windows' black theme.
+            let _forced = Forced::new(Theme::HighContrast);
+            with_window(Config::default(), |hwnd, _raw| {
+                assert_eq!(erased_face_pixel(hwnd), HC_BLACK.window);
+                assert_eq!(label_answer(hwnd), (HC_BLACK.window, HC_BLACK.window_text));
+            });
+        }
+    }
+
+    /// The brightness (0 to 255) of the body's scrollbar track, as a real
+    /// `PrintWindow` of the body captures it. The body is given a range far
+    /// taller than its view, so the bar is live; the pixel sits in the track
+    /// below the thumb, clear of the arrows.
+    fn body_scrollbar_brightness(hwnd: HWND) -> u32 {
+        let body = get_dlg_item_body(hwnd);
+        let mut wr = windows::Win32::Foundation::RECT::default();
+        unsafe {
+            let _ = GetWindowRect(body, &mut wr);
+            set_body_scroll(body, 20_000, 400, 0);
+        }
+        let (w, h) = (wr.right - wr.left, wr.bottom - wr.top);
+        let sb = scrollbar_width_px(96);
+        let px = printed_pixel(body, w - sb / 2, h - sb * 2);
+        let (r, g, b) = (px & 0xFF, (px >> 8) & 0xFF, (px >> 16) & 0xFF);
+        (r + g + b) / 3
+    }
+
+    /// #582 slice 5, wired-to-nothing check: with nothing wired, the body's
+    /// scrollbar track of a dark window would be the stock near-white strip
+    /// (MEASURED 2026-10-16: 240 stock, 29 themed). It must be dark in dark,
+    /// stock in light and in high contrast, and follow a theme change while
+    /// the window is open, both ways.
+    #[test]
+    fn a_dark_body_scrollbar_is_dark_and_light_and_high_contrast_stay_stock() {
+        use windows::Win32::UI::WindowsAndMessaging::WM_THEMECHANGED;
+        {
+            let _forced = Forced::new(Theme::Dark);
+            with_window(Config::default(), |hwnd, _raw| {
+                assert!(body_scrollbar_brightness(hwnd) < 100, "dark track");
+                force_theme(Some(Theme::Light));
+                unsafe { SendMessageW(hwnd, WM_THEMECHANGED, None, None) };
+                assert!(body_scrollbar_brightness(hwnd) > 200, "back to stock");
+                force_theme(Some(Theme::Dark));
+                unsafe { SendMessageW(hwnd, WM_THEMECHANGED, None, None) };
+                assert!(body_scrollbar_brightness(hwnd) < 100, "dark again");
+            });
+        }
+        for theme in [Theme::Light, Theme::HighContrast] {
+            let _forced = Forced::new(theme);
+            with_window(Config::default(), |hwnd, _raw| {
+                // High contrast black's own track is whatever the system
+                // draws; the claim is only that the dark theme was not applied.
+                if theme == Theme::Light {
+                    assert!(body_scrollbar_brightness(hwnd) > 200, "stock in light");
+                }
+            });
+        }
+    }
+
+    /// The Start with Windows checkbox, on the page Settings opens on.
+    fn autostart_checkbox(hwnd: HWND) -> HWND {
+        get_dlg_item(hwnd, ID_AUTOSTART).expect("the Start with Windows checkbox")
+    }
+
+    /// The pixel at (`x`, `y`) of `hwnd`, as `PrintWindow` captures it.
+    fn printed_pixel(hwnd: HWND, x: i32, y: i32) -> u32 {
+        printed_pixel_with(hwnd, x, y, 2)
+    }
+
+    /// [`printed_pixel`] with the `PrintWindow` flags given (1 is the
+    /// gallery's `PW_CLIENTONLY`).
+    fn printed_pixel_with(hwnd: HWND, x: i32, y: i32, flags: u32) -> u32 {
+        use windows::Win32::Graphics::Gdi::{
+            CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, GetPixel, SelectObject,
+        };
+        use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
+        unsafe {
+            let screen = GetDC(None);
+            let dc = CreateCompatibleDC(Some(screen));
+            // The bitmap is the size of the window, so a print never clips.
+            let mut wr = windows::Win32::Foundation::RECT::default();
+            let _ = GetWindowRect(hwnd, &mut wr);
+            let bitmap = CreateCompatibleBitmap(screen, wr.right - wr.left, wr.bottom - wr.top);
+            let old = SelectObject(dc, bitmap.into());
+            assert!(PrintWindow(hwnd, dc, PRINT_WINDOW_FLAGS(flags)).as_bool());
+            let pixel = GetPixel(dc, x, y).0;
+            SelectObject(dc, old);
+            let _ = DeleteObject(bitmap.into());
+            let _ = DeleteDC(dc);
+            ReleaseDC(None, screen);
+            pixel
+        }
+    }
+
+    /// #582 slice 2, wired-to-nothing check: with nothing wired, a dark
+    /// window's checkbox would be the stock one, a light box with a black
+    /// label. Captured with `PrintWindow`: the unchecked box's left edge is
+    /// the control border token, and a checked box's corner is the accent.
+    /// Light keeps the stock box, whose edge is not the token.
+    #[test]
+    fn a_dark_checkbox_is_drawn_from_the_tokens_and_light_stays_stock() {
+        use crate::ui::theme::DARK;
+        use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOWNA};
+        const BM_SETCHECK: u32 = 0x00F1;
+        let probe = |theme: Theme| {
+            let _forced = Forced::new(theme);
+            let mut seen = (0u32, 0u32, 0u32, 0u32);
+            with_window(Config::default(), |hwnd, _raw| {
+                let check = autostart_checkbox(hwnd);
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_SHOWNA);
+                    let _ = ShowWindow(check, SW_SHOWNA);
+                    SendMessageW(check, BM_SETCHECK, Some(WPARAM(0)), None);
+                }
+                let mut rc = windows::Win32::Foundation::RECT::default();
+                unsafe {
+                    let _ = GetClientRect(check, &mut rc);
+                }
+                let g = crate::ui::settings_buttons::check_geometry(
+                    rc.right - rc.left,
+                    rc.bottom - rc.top,
+                    96,
+                    0,
+                );
+                let mid = (g.box_rc.top + g.box_rc.bottom) / 2;
+                let edge = printed_pixel(check, g.box_rc.left, mid);
+                unsafe { SendMessageW(check, BM_SETCHECK, Some(WPARAM(1)), None) };
+                let corner = printed_pixel(check, g.box_rc.left + 8, g.box_rc.top + 2);
+                // Inside the 400 px capture, on the top row, clear of the label.
+                let face = printed_pixel(check, rc.right.min(390) - 2, 1);
+                seen = (
+                    edge,
+                    corner,
+                    face,
+                    unsafe { edit_style() }.colors.focus_line,
+                );
+            });
+            seen
+        };
+        let (edge, corner, face, accent) = probe(Theme::Dark);
+        // The edge is anti-aliased, so it is held to the 3:1 bar the token
+        // exists for, not to the token's exact value. The stock box edge
+        // (MEASURED 2026-10-17: 0xF0 on the face in dark, before this slice)
+        // would fail it.
+        let ratio = |a: u32, b: u32| {
+            use crate::ui::theme::{contrast_ratio, relative_luminance};
+            contrast_ratio(relative_luminance(a), relative_luminance(b))
+        };
+        assert!(
+            ratio(edge, DARK.surface) >= 3.0,
+            "the unchecked box edge is {edge:#08x}"
+        );
+        assert_eq!(face, DARK.surface, "the face behind the box");
+        assert_eq!(corner, accent, "a checked box is the accent");
+        let (light_edge, light_corner, light_face, _) = probe(Theme::Light);
+        assert_ne!(
+            light_edge, edge,
+            "light is the stock box, not the dark paint"
+        );
+        // And it is what stock drawing gives: the system face behind the box
+        // and a checked box that is not the dark accent paint.
+        let system_face = unsafe {
+            windows::Win32::Graphics::Gdi::GetSysColor(windows::Win32::Graphics::Gdi::COLOR_3DFACE)
+        };
+        assert_eq!(light_face, system_face, "the stock face behind the box");
+        assert_ne!(light_face, DARK.surface);
+        assert_ne!(light_corner, accent, "a stock checked box is not our fill");
+    }
+
+    /// #582 slice 2: a focused checkbox draws its 2 px frame in the text token
+    /// only while the keyboard cue is showing, as the stock one does. With the
+    /// cue hidden (the state after a mouse click) the same pixel is the face.
+    #[test]
+    fn a_dark_checkbox_shows_its_focus_frame_only_when_the_cue_is_visible() {
+        use crate::ui::theme::DARK;
+        use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+        use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOWNA};
+        const WM_UPDATEUISTATE: u32 = 0x0128;
+        let _forced = Forced::new(Theme::Dark);
+        with_window(Config::default(), |hwnd, _raw| {
+            let check = autostart_checkbox(hwnd);
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_SHOWNA);
+                let _ = ShowWindow(check, SW_SHOWNA);
+                let _ = SetFocus(Some(check));
+            }
+            let mut rc = windows::Win32::Foundation::RECT::default();
+            unsafe {
+                let _ = GetClientRect(check, &mut rc);
+            }
+            let mid = (rc.bottom - rc.top) / 2;
+            // UIS_SET (1) / UIS_CLEAR (2) in the low word, UISF_HIDEFOCUS (1)
+            // in the high word.
+            let ui = |action: usize| unsafe {
+                SendMessageW(
+                    check,
+                    WM_UPDATEUISTATE,
+                    Some(WPARAM(action | (1 << 16))),
+                    None,
+                )
+            };
+            ui(1);
+            assert_eq!(printed_pixel(check, 0, mid), DARK.surface, "cue hidden");
+            ui(2);
+            let frame = printed_pixel(check, 0, mid);
+            use crate::ui::theme::{contrast_ratio, relative_luminance};
+            let ratio = contrast_ratio(relative_luminance(frame), relative_luminance(DARK.surface));
+            assert!(ratio >= 3.0, "cue shown: the frame pixel is {frame:#08x}");
+        });
+    }
+
+    /// #1238, wired-to-nothing check: with nothing wired, the dark arrow button
+    /// would stay `control_fill` while the mouse is over it and while the list
+    /// is open. Read from a real `WM_PRINTCLIENT` of the combo. The held-down
+    /// state shares the dropped look (both are `STATE_SYSTEM_PRESSED`) and is
+    /// checked by eye only.
+    #[test]
+    fn the_dark_arrow_button_shows_hot_and_dropped() {
+        use crate::ui::card_buttons::blend;
+        use crate::ui::theme::DARK;
+        use windows::Win32::Graphics::Gdi::{
+            CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, GetPixel, ReleaseDC, SelectObject,
+        };
+        use windows::Win32::UI::Controls::COMBOBOXINFO;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            ShowWindow, CB_GETCOMBOBOXINFO, CB_SHOWDROPDOWN, SW_SHOWNA, WM_MOUSEMOVE,
+        };
+        const WM_MOUSELEAVE: u32 = 0x02A3;
+        let _forced = Forced::new(Theme::Dark);
+        with_window(Config::default(), |hwnd, _raw| {
+            let combo = get_dlg_item(hwnd, ID_CARD_CORNER).expect("the Card corner combo");
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_SHOWNA);
+                let _ = ShowWindow(combo, SW_SHOWNA);
+            }
+            let mut info = COMBOBOXINFO {
+                cbSize: std::mem::size_of::<COMBOBOXINFO>() as u32,
+                ..Default::default()
+            };
+            unsafe {
+                SendMessageW(
+                    combo,
+                    CB_GETCOMBOBOXINFO,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(&mut info as *mut COMBOBOXINFO as isize)),
+                );
+            }
+            let b = info.rcButton;
+            let pos = |x: i32, y: i32| LPARAM(((y as isize) << 16) | (x as isize & 0xFFFF));
+            let pixel = || unsafe {
+                let screen = GetDC(None);
+                let dc = CreateCompatibleDC(Some(screen));
+                let bmp = CreateCompatibleBitmap(screen, 400, 80);
+                let old = SelectObject(dc, HGDIOBJ(bmp.0));
+                SendMessageW(
+                    combo,
+                    windows::Win32::UI::WindowsAndMessaging::WM_PRINTCLIENT,
+                    Some(WPARAM(dc.0 as usize)),
+                    Some(LPARAM(0x4)),
+                );
+                let p = GetPixel(dc, b.left + 2, b.top + 3).0;
+                SelectObject(dc, old);
+                let _ = DeleteObject(HGDIOBJ(bmp.0));
+                let _ = DeleteDC(dc);
+                ReleaseDC(None, screen);
+                p
+            };
+            let mv = |x: i32, y: i32| unsafe {
+                SendMessageW(combo, WM_MOUSEMOVE, Some(WPARAM(0)), Some(pos(x, y)));
+            };
+            let (fill, ink) = (DARK.control_fill, DARK.text);
+            assert_eq!(pixel(), fill, "at rest");
+            // On the field: the combo is hovered, the button is not.
+            mv(5, 5);
+            assert_eq!(pixel(), fill, "mouse on the field, not the button");
+            mv((b.left + b.right) / 2, (b.top + b.bottom) / 2);
+            assert_eq!(
+                pixel(),
+                blend(fill, ink, crate::ui::card_buttons::SECONDARY_HOVER_PCT),
+                "mouse over the button"
+            );
+            mv(5, 5);
+            assert_eq!(pixel(), fill, "mouse back on the field");
+            mv((b.left + b.right) / 2, (b.top + b.bottom) / 2);
+            unsafe { SendMessageW(combo, WM_MOUSELEAVE, None, None) };
+            assert_eq!(pixel(), fill, "mouse left the combo");
+            unsafe {
+                SendMessageW(combo, CB_SHOWDROPDOWN, Some(WPARAM(1)), Some(LPARAM(0)));
+            }
+            assert_eq!(
+                pixel(),
+                blend(fill, ink, crate::ui::card_buttons::SECONDARY_PRESSED_PCT),
+                "list dropped open"
+            );
+            unsafe {
+                SendMessageW(combo, CB_SHOWDROPDOWN, Some(WPARAM(0)), Some(LPARAM(0)));
+            }
+            assert_eq!(pixel(), fill, "list closed again");
+        });
+    }
+
+    /// #1238 review: the hot arrow follows the hover. Light never tracks it, and
+    /// leaving combo A after combo B took the hover still clears A's arrow.
+    #[test]
+    fn the_hot_arrow_is_dark_only_and_clears_when_the_hover_moves_on() {
+        use windows::Win32::UI::Controls::COMBOBOXINFO;
+        use windows::Win32::UI::WindowsAndMessaging::{CB_GETCOMBOBOXINFO, WM_MOUSEMOVE};
+        const WM_MOUSELEAVE: u32 = 0x02A3;
+        let on_button = |combo: HWND| unsafe {
+            let mut info = COMBOBOXINFO {
+                cbSize: std::mem::size_of::<COMBOBOXINFO>() as u32,
+                ..Default::default()
+            };
+            SendMessageW(
+                combo,
+                CB_GETCOMBOBOXINFO,
+                Some(WPARAM(0)),
+                Some(LPARAM(&mut info as *mut COMBOBOXINFO as isize)),
+            );
+            let b = info.rcButton;
+            let (x, y) = ((b.left + b.right) / 2, (b.top + b.bottom) / 2);
+            LPARAM(((y as isize) << 16) | (x as isize & 0xFFFF))
+        };
+        {
+            let _forced = Forced::new(Theme::Light);
+            with_window(Config::default(), |hwnd, _raw| {
+                let a = get_dlg_item(hwnd, ID_CARD_CORNER).unwrap();
+                unsafe { SendMessageW(a, WM_MOUSEMOVE, Some(WPARAM(0)), Some(on_button(a))) };
+                assert_eq!(HOT_ARROW.get(), 0, "light does not track the arrow");
+            });
+        }
+        let _forced = Forced::new(Theme::Dark);
+        with_window(Config::default(), |hwnd, _raw| {
+            let a = get_dlg_item(hwnd, ID_CARD_CORNER).unwrap();
+            let b = get_dlg_item(hwnd, ID_MONITOR).unwrap();
+            let mv = |c: HWND, lp: LPARAM| unsafe {
+                SendMessageW(c, WM_MOUSEMOVE, Some(WPARAM(0)), Some(lp));
+            };
+            mv(a, on_button(a));
+            assert_eq!(HOT_ARROW.get(), a.0 as isize, "A's arrow is hot");
+            mv(b, LPARAM(0x0005_0005));
+            assert!(combo_is_hovered(b), "B took the hover");
+            unsafe { SendMessageW(a, WM_MOUSELEAVE, None, None) };
+            assert_eq!(HOT_ARROW.get(), 0, "A's arrow is cleared at its leave");
+        });
+    }
+
+    /// #582 slice 3, wired-to-nothing check: with nothing wired, a dark
+    /// window's combo would be the stock one, a white field beside a light
+    /// arrow button. Captured with `PrintWindow`: the field, the gap and the
+    /// button are the text box fill token, and the chevron is the text token.
+    /// Light keeps the system's white field.
+    #[test]
+    fn a_dark_combo_is_drawn_from_the_tokens_and_light_stays_stock() {
+        use crate::ui::theme::DARK;
+        use windows::Win32::Graphics::Gdi::{ClientToScreen, GetSysColor, COLOR_WINDOW};
+        use windows::Win32::UI::Controls::COMBOBOXINFO;
+        use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, CB_GETCOMBOBOXINFO, SW_SHOWNA};
+        let probe = |theme: Theme| {
+            let _forced = Forced::new(theme);
+            let mut seen = (0u32, 0u32, 0u32, 0u32);
+            with_window(Config::default(), |hwnd, _raw| {
+                let combo = get_dlg_item(hwnd, ID_CARD_CORNER).expect("the Card corner combo");
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_SHOWNA);
+                    let _ = ShowWindow(combo, SW_SHOWNA);
+                    // Paint for real first, so the print shows the combo's own paint.
+                    let _ = RedrawWindow(
+                        Some(hwnd),
+                        None,
+                        None,
+                        windows::Win32::Graphics::Gdi::RDW_ALLCHILDREN
+                            | windows::Win32::Graphics::Gdi::RDW_UPDATENOW
+                            | RDW_INVALIDATE,
+                    );
+                }
+                let mut info = COMBOBOXINFO {
+                    cbSize: std::mem::size_of::<COMBOBOXINFO>() as u32,
+                    ..Default::default()
+                };
+                let mut top = windows::Win32::Foundation::POINT::default();
+                let mut origin = windows::Win32::Foundation::POINT::default();
+                unsafe {
+                    SendMessageW(
+                        combo,
+                        CB_GETCOMBOBOXINFO,
+                        Some(WPARAM(0)),
+                        Some(LPARAM(&mut info as *mut COMBOBOXINFO as isize)),
+                    );
+                    let _ = ClientToScreen(hwnd, &mut top);
+                    let _ = ClientToScreen(combo, &mut origin);
+                }
+                // The combo's client coordinates to the printed window's (client only, as
+                // the gallery prints).
+                let (dx, dy) = (origin.x - top.x, origin.y - top.y);
+                let mid = (info.rcButton.top + info.rcButton.bottom) / 2;
+                let field = printed_pixel_with(hwnd, info.rcItem.right - 4 + dx, mid + dy, 1);
+                // The arrow is painted over the system's after its own paint, so
+                // it is read from a client print of the combo onto a memory DC.
+                let (button, chevron, gap) = unsafe {
+                    use windows::Win32::Graphics::Gdi::{
+                        CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, GetDC, GetPixel,
+                        ReleaseDC, SelectObject,
+                    };
+                    let screen = GetDC(None);
+                    let dc = CreateCompatibleDC(Some(screen));
+                    let bmp = CreateCompatibleBitmap(screen, 400, 80);
+                    let old = SelectObject(dc, HGDIOBJ(bmp.0));
+                    // The real route: a client print of the combo goes through
+                    // `combo_subclass`, which paints the arrow after the system.
+                    const PRF_CLIENT: isize = 0x4;
+                    SendMessageW(
+                        combo,
+                        windows::Win32::UI::WindowsAndMessaging::WM_PRINTCLIENT,
+                        Some(WPARAM(dc.0 as usize)),
+                        Some(LPARAM(PRF_CLIENT)),
+                    );
+                    let [_, vertex, _] =
+                        crate::ui::settings_combo::chevron_points(&info.rcButton, dpi_for(combo));
+                    let seen = (
+                        GetPixel(dc, info.rcButton.left + 2, info.rcButton.top + 3).0,
+                        GetPixel(dc, vertex.0, vertex.1).0,
+                        GetPixel(dc, info.rcButton.left - 1, mid - 5).0,
+                    );
+                    SelectObject(dc, old);
+                    let _ = DeleteObject(HGDIOBJ(bmp.0));
+                    let _ = DeleteDC(dc);
+                    ReleaseDC(None, screen);
+                    seen
+                };
+                seen = (field, button, chevron, gap);
+            });
+            seen
+        };
+        let (field, button, chevron, gap) = probe(Theme::Dark);
+        assert_eq!(field, DARK.control_fill, "the closed field");
+        assert_eq!(button, DARK.control_fill, "the arrow button");
+        assert_eq!(gap, DARK.control_fill, "no light gap before the button");
+        assert_eq!(chevron, DARK.text, "the chevron");
+        let (light_field, light_button, _, _) = probe(Theme::Light);
+        let window = unsafe { GetSysColor(COLOR_WINDOW) };
+        assert_eq!(light_field, window, "light keeps the system field");
+        assert_ne!(
+            light_button, DARK.control_fill,
+            "light keeps the system button"
+        );
+    }
+
+    /// #582 slice 4, wired-to-nothing check: with nothing wired, a dark
+    /// window's trackbar would be the stock one (a grey rail and a grey
+    /// thumb). The pixels come from a real `WM_PRINTCLIENT` of the trackbar,
+    /// which paints through its own `NM_CUSTOMDRAW` route to the body: the
+    /// filled rail and the thumb's dot are the accent, the rest of the rail is
+    /// the control border token and the thumb is the text token. Light keeps
+    /// the stock trackbar.
+    #[test]
+    fn a_dark_trackbar_is_drawn_from_the_tokens_and_light_stays_stock() {
+        use crate::ui::theme::DARK;
+        use windows::Win32::Graphics::Gdi::{
+            CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, GetPixel, ReleaseDC, SelectObject,
+        };
+        const TBM_GETTHUMBRECT: u32 = 0x0419;
+        const PRF_CLIENT: isize = 0x4;
+        let probe = |theme: Theme| {
+            let _forced = Forced::new(theme);
+            let mut seen = (0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
+            with_window(Config::default(), |hwnd, _raw| {
+                let track = get_dlg_item(hwnd, ID_TEXT_SCALE_TRACK).expect("the trackbar");
+                let mut rc = windows::Win32::Foundation::RECT::default();
+                let mut thumb = windows::Win32::Foundation::RECT::default();
+                unsafe {
+                    let _ = GetClientRect(track, &mut rc);
+                    SendMessageW(
+                        track,
+                        TBM_GETTHUMBRECT,
+                        None,
+                        Some(LPARAM(&mut thumb as *mut _ as isize)),
+                    );
+                }
+                let (disc, dot) = crate::ui::settings_trackbar::thumb_rects(
+                    &thumb,
+                    crate::ui::settings_trackbar::ThumbState::Normal,
+                );
+                let cy = (thumb.top + thumb.bottom) / 2;
+                seen = unsafe {
+                    let screen = GetDC(None);
+                    let dc = CreateCompatibleDC(Some(screen));
+                    let bmp = CreateCompatibleBitmap(screen, rc.right.max(400), rc.bottom.max(80));
+                    let old = SelectObject(dc, HGDIOBJ(bmp.0));
+                    SendMessageW(
+                        track,
+                        windows::Win32::UI::WindowsAndMessaging::WM_PRINTCLIENT,
+                        Some(WPARAM(dc.0 as usize)),
+                        Some(LPARAM(PRF_CLIENT)),
+                    );
+                    let seen = (
+                        GetPixel(dc, thumb.left - 12, cy).0,
+                        GetPixel(dc, rc.right - 12, cy).0,
+                        GetPixel(dc, (dot.left + dot.right) / 2, cy).0,
+                        GetPixel(dc, disc.left + 1, cy).0,
+                        GetPixel(dc, rc.right - 12, 1).0,
+                        // The end mark the system draws under the rail's left end.
+                        (cy + 6..rc.bottom)
+                            .flat_map(|y| (rc.left..rc.left + 12).map(move |x| (x, y)))
+                            .filter(|&(x, y)| GetPixel(dc, x, y).0 != DARK.surface)
+                            .count() as u32,
+                    );
+                    SelectObject(dc, old);
+                    let _ = DeleteObject(HGDIOBJ(bmp.0));
+                    let _ = DeleteDC(dc);
+                    ReleaseDC(None, screen);
+                    seen
+                };
+            });
+            seen
+        };
+        let accent = {
+            let _forced = Forced::new(Theme::Dark);
+            unsafe { edit_style() }.colors.focus_line
+        };
+        let (filled, rail, dot, disc, face, marks) = probe(Theme::Dark);
+        assert_eq!(filled, accent, "the rail before the thumb");
+        assert_eq!(rail, DARK.control_border, "the rail after the thumb");
+        assert_eq!(dot, accent, "the dot in the thumb");
+        assert_eq!(disc, DARK.text, "the thumb");
+        assert_eq!(face, DARK.surface, "the background behind the rail");
+        assert_eq!(marks, 0, "no stock end mark under the rail");
+        // Light keeps the stock trackbar: none of the four pixels is any colour
+        // the dark paint uses.
+        let (l_filled, l_rail, l_dot, l_disc, _, _) = probe(Theme::Light);
+        for (name, pixel) in [
+            ("rail before the thumb", l_filled),
+            ("rail after the thumb", l_rail),
+            ("dot", l_dot),
+            ("thumb", l_disc),
+        ] {
+            for token in [DARK.control_border, DARK.text, DARK.surface, accent] {
+                assert_ne!(pixel, token, "light {name} must stay stock");
+            }
+        }
+    }
+
+    /// #1240: the real trackbar sends the hot and pressed item states for its
+    /// thumb, so the dot swells under the mouse and shrinks while it is held.
+    /// Measured from a `WM_PRINTCLIENT` of the trackbar: the width of the
+    /// accent run across the thumb's middle row.
+    #[test]
+    fn the_dark_trackbar_dot_swells_when_hot_and_shrinks_when_pressed() {
+        use windows::Win32::Graphics::Gdi::{
+            CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, GetPixel, ReleaseDC, SelectObject,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            ShowWindow, SW_SHOWNA, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+        };
+        const TBM_GETTHUMBRECT: u32 = 0x0419;
+        const WM_MOUSELEAVE: u32 = 0x02A3;
+        let _forced = Forced::new(Theme::Dark);
+        with_window(Config::default(), |hwnd, _raw| {
+            let track = get_dlg_item(hwnd, ID_TEXT_SCALE_TRACK).expect("the trackbar");
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_SHOWNA);
+                let _ = ShowWindow(track, SW_SHOWNA);
+            }
+            let mut thumb = windows::Win32::Foundation::RECT::default();
+            unsafe {
+                SendMessageW(
+                    track,
+                    TBM_GETTHUMBRECT,
+                    None,
+                    Some(LPARAM(&mut thumb as *mut _ as isize)),
+                );
+            }
+            let (cx, cy) = (
+                (thumb.left + thumb.right) / 2,
+                (thumb.top + thumb.bottom) / 2,
+            );
+            let at = LPARAM(((cy as isize) << 16) | (cx as isize & 0xFFFF));
+            let dot_width = || unsafe {
+                let mut rc = windows::Win32::Foundation::RECT::default();
+                let _ = GetClientRect(track, &mut rc);
+                let screen = GetDC(None);
+                let dc = CreateCompatibleDC(Some(screen));
+                let bmp = CreateCompatibleBitmap(screen, rc.right.max(400), rc.bottom.max(80));
+                let old = SelectObject(dc, HGDIOBJ(bmp.0));
+                SendMessageW(
+                    track,
+                    windows::Win32::UI::WindowsAndMessaging::WM_PRINTCLIENT,
+                    Some(WPARAM(dc.0 as usize)),
+                    Some(LPARAM(0x4)),
+                );
+                let n = (thumb.left..thumb.right)
+                    .filter(|&x| GetPixel(dc, x, cy).0 != crate::ui::theme::DARK.text)
+                    .count() as i32;
+                SelectObject(dc, old);
+                let _ = DeleteObject(HGDIOBJ(bmp.0));
+                let _ = DeleteDC(dc);
+                ReleaseDC(None, screen);
+                n
+            };
+            let rest = dot_width();
+            unsafe { SendMessageW(track, WM_MOUSEMOVE, Some(WPARAM(0)), Some(at)) };
+            let hot = dot_width();
+            unsafe {
+                SendMessageW(track, WM_LBUTTONDOWN, Some(WPARAM(1)), Some(at));
+            }
+            let held = dot_width();
+            unsafe {
+                SendMessageW(track, WM_LBUTTONUP, Some(WPARAM(0)), Some(at));
+                SendMessageW(track, WM_MOUSELEAVE, None, None);
+            }
+            assert!(hot > rest, "hot dot {hot} swells past rest {rest}");
+            assert!(held < rest, "held dot {held} shrinks below rest {rest}");
+            assert_eq!(dot_width(), rest, "released, mouse gone");
+            // Moving off the thumb ends the hover too, without a leave message.
+            unsafe { SendMessageW(track, WM_MOUSEMOVE, Some(WPARAM(0)), Some(at)) };
+            assert!(dot_width() > rest, "hot again");
+            unsafe { SendMessageW(track, WM_MOUSEMOVE, Some(WPARAM(0)), Some(LPARAM(0))) };
+            assert_eq!(dot_width(), rest, "mouse moved off the thumb");
+            // Hiding or disabling it ends the hover, with no leave message.
+            for (msg, off) in [(WM_SHOWWINDOW, 0usize), (WM_ENABLE, 0)] {
+                unsafe { SendMessageW(track, WM_MOUSEMOVE, Some(WPARAM(0)), Some(at)) };
+                assert!(dot_width() > rest, "hot before {msg:#x}");
+                unsafe { SendMessageW(track, msg, Some(WPARAM(off)), Some(LPARAM(0))) };
+                assert!(
+                    !crate::ui::settings_trackbar::is_hot(track),
+                    "{msg:#x} ends it"
+                );
+            }
+            unsafe { SendMessageW(track, WM_MOUSEMOVE, Some(WPARAM(0)), Some(at)) };
+            unsafe { SendMessageW(track, WM_CAPTURECHANGED, None, None) };
+            assert!(!crate::ui::settings_trackbar::is_hot(track), "capture lost");
+        });
+    }
+
+    /// #1240 review: light never tracks the thumb.
+    #[test]
+    fn light_does_not_track_the_trackbar_thumb() {
+        use windows::Win32::UI::WindowsAndMessaging::WM_MOUSEMOVE;
+        let _forced = Forced::new(Theme::Light);
+        with_window(Config::default(), |hwnd, _raw| {
+            let track = get_dlg_item(hwnd, ID_TEXT_SCALE_TRACK).expect("the trackbar");
+            unsafe {
+                SendMessageW(
+                    track,
+                    WM_MOUSEMOVE,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(0x0008_0040)),
+                )
+            };
+            assert!(!crate::ui::settings_trackbar::is_hot(track));
+        });
+    }
+
+    /// #582 slice 2: the manifest took effect in the process that runs
+    /// Settings, because custom draw of buttons only exists in common
+    /// controls v6.
+    #[test]
+    fn a_settings_button_is_a_common_controls_v6_button() {
+        with_window(Config::default(), |hwnd, _raw| {
+            assert!(
+                crate::ui::settings_theme::button_is_common_controls_v6(autostart_checkbox(hwnd)),
+                "Settings runs classic controls: NM_CUSTOMDRAW never arrives for buttons"
+            );
+        });
+    }
+
+    /// #1109: the mouse over a combo hovers it, once: moving inside it again
+    /// repaints nothing, and leaving clears it. No timer is involved.
+    #[test]
+    fn a_combo_is_hovered_while_the_mouse_is_over_it() {
+        use windows::Win32::UI::WindowsAndMessaging::WM_MOUSEMOVE;
+        const WM_MOUSELEAVE: u32 = 0x02A3;
+        with_window(Config::default(), |hwnd, _raw| {
+            let combo = get_dlg_item(hwnd, ID_CARD_CORNER).unwrap();
+            let other = get_dlg_item(hwnd, ID_MONITOR).unwrap();
+            let send = |to: HWND, msg: u32| unsafe {
+                SendMessageW(to, msg, Some(WPARAM(0)), Some(LPARAM(0x0005_0005)));
+            };
+            let base = combo_hover_repaints();
+            assert!(!combo_is_hovered(combo));
+            send(combo, WM_MOUSEMOVE);
+            assert!(combo_is_hovered(combo));
+            assert!(!combo_is_hovered(other));
+            assert_eq!(combo_hover_repaints(), base + 1);
+            send(combo, WM_MOUSEMOVE);
+            assert_eq!(combo_hover_repaints(), base + 1, "no change, no repaint");
+            send(combo, WM_MOUSELEAVE);
+            assert!(!combo_is_hovered(combo));
+            assert_eq!(combo_hover_repaints(), base + 2);
+            send(combo, WM_MOUSELEAVE);
+            assert_eq!(combo_hover_repaints(), base + 2);
+        });
+    }
+
+    /// #1143: a combo that is disabled, hidden or opened does not keep the
+    /// hovered border, whether or not Windows still sends `WM_MOUSELEAVE`.
+    #[test]
+    fn a_combo_loses_the_hover_when_disabled_hidden_or_opened() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CBN_DROPDOWN, WM_CAPTURECHANGED, WM_ENABLE, WM_MOUSEMOVE, WM_SHOWWINDOW,
+        };
+        with_window(Config::default(), |hwnd, _raw| {
+            let combo = get_dlg_item(hwnd, ID_CARD_CORNER).unwrap();
+            let hover = || unsafe {
+                SendMessageW(
+                    combo,
+                    WM_MOUSEMOVE,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(0x0005_0005)),
+                );
+            };
+            let send = |msg: u32, w: usize| unsafe {
+                SendMessageW(combo, msg, Some(WPARAM(w)), Some(LPARAM(0)));
+            };
+            // Staying enabled or shown, or a capture change, are told apart.
+            hover();
+            assert!(combo_is_hovered(combo));
+            send(WM_ENABLE, 1);
+            send(WM_SHOWWINDOW, 1);
+            assert!(combo_is_hovered(combo), "enabled and shown keep the hover");
+            send(WM_ENABLE, 0);
+            assert!(!combo_is_hovered(combo), "disabled");
+            hover();
+            send(WM_SHOWWINDOW, 0);
+            assert!(!combo_is_hovered(combo), "hidden");
+            hover();
+            send(WM_CAPTURECHANGED, 0);
+            assert!(!combo_is_hovered(combo), "capture moved away");
+            hover();
+            assert!(combo_is_hovered(combo));
+            let id = ID_CARD_CORNER as usize;
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_COMMAND,
+                    Some(WPARAM(((CBN_DROPDOWN as usize) << 16) | id)),
+                    Some(LPARAM(combo.0 as isize)),
+                );
+            }
+            assert!(!combo_is_hovered(combo), "its list opened");
+        });
     }
 
     /// #934: the focus line is a bar along the bottom of the box, inside the
@@ -9922,6 +14264,9 @@ mod tests {
             disabled_fill: 0x0080_8080,
             disabled_border: 0x0000_8080,
             disabled_text: 0,
+            hover_border: 0x0000_0080,
+            item_hover: 0x00EE_EEEE,
+            item_text_hot: 0,
         };
         for dpi in [96u32, 240] {
             let (w, h) = (to_px(120, dpi), to_px(ROW_H, dpi));
@@ -9971,6 +14316,9 @@ mod tests {
             disabled_fill: 0x0080_8080,
             disabled_border: 0x0000_8080,
             disabled_text: 0,
+            hover_border: 0x0000_0080,
+            item_hover: 0x00EE_EEEE,
+            item_text_hot: 0,
         };
         let (w, h) = (to_px(120, 96), to_px(ROW_H, 96));
         let (screen, dc, bmp) = unsafe {
@@ -9998,11 +14346,21 @@ mod tests {
     fn disabled_edit_colours_come_from_the_tokens() {
         use crate::ui::theme::{rgb, HC_BLACK};
         let face = rgb(240, 240, 240);
-        let c = edit_colors(true, &HC_BLACK, rgb(0, 103, 192), face);
+        let c = edit_colors(
+            crate::ui::theme::Theme::HighContrast,
+            &HC_BLACK,
+            rgb(0, 103, 192),
+            face,
+        );
         assert_eq!(c.disabled_fill, HC_BLACK.window);
         assert_eq!(c.disabled_border, HC_BLACK.gray_text);
         assert_eq!(c.disabled_text, HC_BLACK.gray_text);
-        let c = edit_colors(false, &HC_BLACK, rgb(0, 103, 192), face);
+        let c = edit_colors(
+            crate::ui::theme::Theme::Light,
+            &HC_BLACK,
+            rgb(0, 103, 192),
+            face,
+        );
         assert_ne!(c.disabled_fill, c.fill);
         assert_ne!(c.disabled_text, c.text);
     }
@@ -10358,19 +14716,9 @@ mod tests {
             assert_eq!(get_text(status), "Pulling manifest...");
             assert!(unsafe { &*raw }.pull_cancel.is_some());
 
-            // Save does not cancel the pull; it says why.
-            unsafe {
-                SendMessageW(
-                    hwnd,
-                    WM_COMMAND,
-                    Some(WPARAM(ID_SAVE as usize)),
-                    Some(LPARAM(0)),
-                );
-            }
-            let msg = get_dlg_item(hwnd, ID_VALIDATION_MESSAGE).unwrap();
-            assert_eq!(get_text(msg), "A pull is running. Stop it first.");
+            // A change in another box does not stop the pull.
+            commit_field(unsafe { &mut *raw }, Field::CardSeconds);
             assert!(!cancel.load(Ordering::SeqCst));
-            assert!(unsafe { &*raw }.result.is_none());
         });
     }
 
@@ -10532,81 +14880,131 @@ mod tests {
         assert_eq!(parse_max_edge_or("bogus", 1568), 1568);
     }
 
-    // -- find_invalid_numeric_field (#344) ---------------------------------
-
-    fn raw_with_numbers(max_edge_text: &str, card_seconds_text: &str) -> RawForm {
-        let mut raw = raw_from(&Config::default());
-        raw.max_edge_text = max_edge_text.to_string();
-        raw.card_seconds_text = card_seconds_text.to_string();
-        raw
-    }
-
-    #[test]
-    fn find_invalid_numeric_field_accepts_valid_values() {
-        assert_eq!(
-            find_invalid_numeric_field(&raw_with_numbers("2048", "30")),
-            None
-        );
-    }
-
-    #[test]
-    fn find_invalid_numeric_field_treats_blank_fields_as_fine() {
-        // Blank is "leave the original value alone" (build_config's existing
-        // fallback contract), not an error.
-        assert_eq!(find_invalid_numeric_field(&raw_with_numbers("", "")), None);
-    }
-
-    #[test]
-    fn find_invalid_numeric_field_catches_letters_in_card_seconds() {
-        // #344's exact repro: typing "2ooo" into Auto-dismiss.
-        assert_eq!(
-            find_invalid_numeric_field(&raw_with_numbers("2048", "2ooo")),
-            Some(InvalidField::CardSeconds)
-        );
-    }
-
-    #[test]
-    fn find_invalid_numeric_field_catches_letters_in_max_edge() {
-        assert_eq!(
-            find_invalid_numeric_field(&raw_with_numbers("wide", "30")),
-            Some(InvalidField::MaxEdge)
-        );
-    }
-
-    #[test]
-    fn find_invalid_numeric_field_catches_a_typed_zero_max_edge() {
-        // Zero max edge is silently rejected by `build_config`'s fallback;
-        // Save must not pretend that succeeded.
-        assert_eq!(
-            find_invalid_numeric_field(&raw_with_numbers("0", "30")),
-            Some(InvalidField::MaxEdge)
-        );
-    }
-
-    #[test]
-    fn find_invalid_numeric_field_catches_a_negative_card_seconds() {
-        assert_eq!(
-            find_invalid_numeric_field(&raw_with_numbers("2048", "-5")),
-            Some(InvalidField::CardSeconds)
-        );
-    }
-
-    #[test]
-    fn find_invalid_numeric_field_reports_max_edge_before_card_seconds() {
-        assert_eq!(
-            find_invalid_numeric_field(&raw_with_numbers("bogus", "also bogus")),
-            Some(InvalidField::MaxEdge)
-        );
-    }
-
-    #[test]
-    fn invalid_field_messages_have_no_em_dash() {
-        for field in [InvalidField::MaxEdge, InvalidField::CardSeconds] {
-            assert!(!field.message().contains('\u{2014}'));
-        }
-    }
-
     // -- clamp_text_scale --------------------------------------------------
+
+    /// #828 (d): the "Checking Ollama" cue cycles one, two, three dots and
+    /// the third frame is the static text the window is built with.
+    #[test]
+    fn checking_frames_cycle_dots_and_end_on_the_static_text() {
+        assert_eq!(checking_text(0), "Checking Ollama.");
+        assert_eq!(checking_text(1), "Checking Ollama..");
+        assert_eq!(checking_text(2), OLLAMA_CHECKING_TEXT);
+        assert_eq!(checking_text(3), checking_text(0));
+        assert_eq!(checking_text(usize::MAX), checking_text(usize::MAX % 3));
+        assert!(is_checking_text(&checking_text(1)));
+        assert!(!is_checking_text("Fixing: stopping Ollama"));
+        assert!(!is_checking_text("Ollama is installed but not running"));
+    }
+
+    /// #828 (d) wired-to-nothing check: a timer message moves the real
+    /// window's Ollama status to the next frame, and the probe's result
+    /// stops the animation for good (nothing ticks once the check is done).
+    #[test]
+    fn the_checking_cue_animates_then_stops_on_the_result() {
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        let h = unsafe { GetModuleHandleW(None) }.expect("GetModuleHandleW");
+        let instance = HINSTANCE(h.0);
+        ensure_test_class(instance);
+        ensure_common_controls();
+        let raw = Box::into_raw(Box::new(SettingsInner::new(Config::default())));
+        let class_name = wide_z(TEST_CLASS_NAME);
+        let title = wide_z("Wingman settings (checking cue test)");
+        let hwnd = unsafe {
+            CreateWindowExW(
+                windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE(0),
+                PCWSTR(class_name.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                WS_CAPTION | WS_SYSMENU,
+                0,
+                0,
+                to_px(WIN_W_DP, 96),
+                to_px(WIN_H_DP, 96),
+                None,
+                None,
+                Some(instance),
+                Some(raw as *const c_void),
+            )
+        }
+        .expect("CreateWindowExW");
+        struct Guard(HWND, *mut SettingsInner);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = DestroyWindow(self.0);
+                    drop(Box::from_raw(self.1));
+                }
+            }
+        }
+        let _guard = Guard(hwnd, raw);
+        let font = build_font(96);
+        let client_h_dp = client_size(hwnd).1;
+        let built = build_ui_recorded(hwnd, instance, 96, font, &Config::default(), client_h_dp);
+        {
+            let inner = unsafe { &mut *raw };
+            inner.hwnd = hwnd;
+            inner.font = font;
+            inner.adopt(built);
+            start_checking_animation(inner, true);
+            assert!(inner.checking_frame.is_some(), "the cue is running");
+        }
+        let status = get_dlg_item(hwnd, ID_OLLAMA_STATUS).expect("status label");
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_TIMER,
+                Some(WPARAM(CHECK_TIMER_ID)),
+                Some(LPARAM(0)),
+            );
+        }
+        assert_eq!(get_text(status), checking_text(0));
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_TIMER,
+                Some(WPARAM(CHECK_TIMER_ID)),
+                Some(LPARAM(0)),
+            );
+        }
+        assert_eq!(get_text(status), checking_text(1));
+
+        // The result arrives: the text is the result, and a late tick
+        // changes nothing.
+        let inner = unsafe { &mut *raw };
+        if let Ok(mut g) = inner.ollama_status.lock() {
+            *g = Some(OllamaSection {
+                text: "Ollama is installed but not running.".to_string(),
+                link: None,
+                fix: false,
+            });
+        }
+        unsafe {
+            SendMessageW(hwnd, WM_OLLAMA_STATUS, None, None);
+            SendMessageW(
+                hwnd,
+                WM_TIMER,
+                Some(WPARAM(CHECK_TIMER_ID)),
+                Some(LPARAM(0)),
+            );
+        }
+        assert!(inner.checking_frame.is_none(), "the cue stopped");
+        assert_eq!(get_text(status), "Ollama is installed but not running.");
+    }
+
+    /// #828: the slider's value reads as a percent, like the rest of Windows.
+    #[test]
+    fn text_scale_label_is_a_percent() {
+        assert_eq!(text_scale_label(1.0), "100%");
+        assert_eq!(text_scale_label(1.25), "125%");
+        assert_eq!(text_scale_label(0.5), "50%");
+        assert_eq!(text_scale_label(9.0), "200%");
+        assert_eq!(text_scale_label(f32::NAN), "100%");
+    }
+
+    /// #828: a Windows title is "Settings" in title case.
+    #[test]
+    fn window_title_is_title_case() {
+        assert_eq!(SETTINGS_TITLE, "Wingman Settings");
+    }
 
     #[test]
     fn clamp_text_scale_within_range_is_unchanged() {
@@ -11225,7 +15623,6 @@ mod tests {
                 };
                 assert!(!posted.as_bool(), "a command was posted for {key:?}");
                 assert!(unsafe { IsWindow(Some(hwnd)) }.as_bool());
-                assert!(inner.result.is_none());
                 unsafe {
                     SendMessageW(combo, CB_SHOWDROPDOWN, Some(WPARAM(0)), None);
                 }
@@ -11272,11 +15669,12 @@ mod tests {
 
     #[test]
     fn an_autostart_failure_message_is_plain_and_has_no_dash() {
-        let m = autostart_failure_message();
+        let m = commit::failed_line(Field::Autostart.label(), AUTOSTART_FAILED);
         assert!(
-            !m.is_empty() && m.len() <= 45 && !m.contains('\u{2014}'),
+            !AUTOSTART_FAILED.is_empty() && !m.contains('\u{2014}'),
             "{m}"
         );
+        assert!(m.starts_with("Not saved: Start with Windows."), "{m}");
     }
 
     #[test]
@@ -11474,6 +15872,9 @@ mod tests {
             card_corner: card_corner_label(original.ui.card_corner).to_string(),
             card_monitor: card_monitor_display(&original.ui.card_monitor, 2),
             redact: original.capture.redact,
+            key_mode: key_mode_label(original.hotkeys.key_mode_value()).to_string(),
+            double_press_text: original.hotkeys.double_press_ms.to_string(),
+            click_away_dismiss: original.options.click_away_dismiss,
         }
     }
 
@@ -11863,6 +16264,14 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_provider_combo_reads_as_no_selection() {
+        assert_eq!(provider_choice_from(None), usize::MAX);
+        assert_eq!(provider_choice_from(Some(-1)), usize::MAX);
+        assert_eq!(provider_choice_from(Some(0)), 0);
+        assert_eq!(provider_choice_from(Some(2)), 2);
+    }
+
+    #[test]
     fn build_config_applies_edited_fields() {
         let original = Config::default();
         let mut raw = raw_from(&original);
@@ -11992,13 +16401,14 @@ mod tests {
     /// Draws a combo's selected item through the real `draw_combo_item` into
     /// a white bitmap and returns the first column with ink, and the width.
     fn first_ink_column(dpi: u32, disabled: bool) -> (i32, i32) {
-        let (first, w, _) = probe_combo(dpi, if disabled { ODS_DISABLED } else { 0 });
+        let (first, w, _, _) = probe_combo(dpi, if disabled { ODS_DISABLED } else { 0 });
         (first, w)
     }
 
     /// [`first_ink_column`] for any item state; also returns the item's
-    /// background colour (its top-left pixel as a `COLORREF`).
-    fn probe_combo(dpi: u32, state: u32) -> (i32, i32, u32) {
+    /// colour at its middle right (clear of the text, as a `COLORREF`) and
+    /// at its top-left pixel.
+    fn probe_combo(dpi: u32, state: u32) -> (i32, i32, u32, u32) {
         use windows::Win32::Foundation::RECT;
         use windows::Win32::Graphics::Gdi::{
             CreateCompatibleDC, CreateDIBSection, DeleteDC, GdiFlush, SelectObject, BITMAPINFO,
@@ -12040,7 +16450,7 @@ mod tests {
         }
         let (w, h) = (300i32, 24i32);
         let mut first = -1;
-        let back;
+        let (back, corner);
         unsafe {
             let dc = CreateCompatibleDC(None);
             let bmi = BITMAPINFO {
@@ -12080,7 +16490,12 @@ mod tests {
             let _ = GdiFlush();
             let px = std::slice::from_raw_parts(pixels as *const u8, (w * h * 4) as usize);
             let bg = [px[0], px[1], px[2]];
-            back = u32::from(px[2]) | u32::from(px[1]) << 8 | u32::from(px[0]) << 16;
+            let at = |x: i32, y: i32| {
+                let i = ((y * w + x) * 4) as usize;
+                u32::from(px[i + 2]) | u32::from(px[i + 1]) << 8 | u32::from(px[i]) << 16
+            };
+            corner = at(0, 0);
+            back = at(w - 24, h / 2);
             'cols: for x in 0..w {
                 for y in 0..h {
                     let i = ((y * w + x) * 4) as usize;
@@ -12095,7 +16510,7 @@ mod tests {
             let _ = DeleteDC(dc);
             let _ = DestroyWindow(combo);
         }
-        (first, w, back)
+        (first, w, back, corner)
     }
 
     #[test]
@@ -12105,14 +16520,107 @@ mod tests {
         let highlight = unsafe { GetSysColor(COLOR_HIGHLIGHT) } & 0x00FF_FFFF;
         assert_ne!(window, highlight, "the check needs two different colours");
         // The closed field, focused: the combo hands us ODS_SELECTED with it.
-        let (_, _, field) = probe_combo(96, ODS_COMBOBOXEDIT | ODS_SELECTED | ODS_FOCUS);
+        let (_, _, field, _) = probe_combo(96, ODS_COMBOBOXEDIT | ODS_SELECTED | ODS_FOCUS);
         assert_eq!(field, window, "a focused field stays on the window colour");
-        // A list item under the pointer or cursor still highlights.
-        let (_, _, item) = probe_combo(96, ODS_SELECTED);
-        assert_eq!(item, highlight, "a selected list item highlights");
+        // A list item under the pointer or cursor still highlights, in the
+        // theme's own hover fill and not the system's bright blue (#1169).
+        let (_, _, item, _) = probe_combo(96, ODS_SELECTED);
+        let hover = unsafe { edit_style() }.colors.item_hover;
+        assert_eq!(item, hover, "a selected list item takes the hover fill");
+        assert_ne!(item, highlight, "and not the system highlight");
+    }
+
+    #[test]
+    fn a_list_item_is_a_rounded_pill_on_the_list_fill() {
+        use crate::ui::theme::{CONTROL_RADIUS_DP, MENU_EDGE_PAD_DP};
+        if crate::ui::card_buttons::system_high_contrast().is_some() {
+            return; // high contrast fills the whole row, square
+        }
+        let colors = unsafe { edit_style() }.colors;
+        for dpi in [96u32, 144, 240] {
+            let (_, _, idle, corner) = probe_combo(dpi, 0);
+            assert_eq!(idle, colors.fill, "an idle item is the list fill at {dpi}");
+            let (_, _, hot, hot_corner) = probe_combo(dpi, ODS_SELECTED);
+            assert_eq!(hot, colors.item_hover, "pill fill at {dpi}");
+            assert_eq!(corner, colors.fill);
+            assert_eq!(
+                hot_corner, colors.fill,
+                "the pill is inset from the row at {dpi}"
+            );
+            assert!(to_px(MENU_EDGE_PAD_DP, dpi) > 0 && to_px(CONTROL_RADIUS_DP, dpi) > 0);
+        }
+    }
+
+    /// High contrast: the hovered row is the system Highlight with
+    /// HighlightText on it, whatever the tokens say.
+    #[test]
+    fn high_contrast_list_rows_use_the_system_highlight() {
+        use crate::ui::theme::{rgb, HC_BLACK, HC_WHITE};
+        for sys in [HC_BLACK, HC_WHITE] {
+            let c = edit_colors(
+                crate::ui::theme::Theme::HighContrast,
+                &sys,
+                rgb(0, 103, 192),
+                sys.window,
+            );
+            assert_eq!(c.item_hover, sys.highlight);
+            assert_eq!(c.item_text_hot, sys.highlight_text);
+        }
+    }
+
+    /// Every combo's drop list is the one the frame and fill are given to.
+    /// Debug builds only on purpose: it needs `GalleryWindow`, which release
+    /// builds do not contain.
+    #[cfg(debug_assertions)]
+    /// #1246: the gallery's scrolled state really moves the body: with every
+    /// provider shown, scrolling to the end leaves a position above zero.
+    #[test]
+    fn scroll_to_end_moves_a_body_that_overflows() {
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        let h = unsafe { GetModuleHandleW(None) }.expect("GetModuleHandleW");
+        let mut w = GalleryWindow::open(HINSTANCE(h.0), Some(96)).expect("open");
+        w.show_page(Page::Models);
+        w.reveal_providers();
+        assert_eq!(w.scroll_pos(), 0, "starts at the top");
+        w.scroll_to_end();
+        assert!(w.scroll_pos() > 0, "the body must have scrolled");
+    }
+
+    #[test]
+    fn a_settings_combo_list_gets_the_list_subclass() {
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::Controls::COMBOBOXINFO;
+        use windows::Win32::UI::Shell::GetWindowSubclass;
+        use windows::Win32::UI::WindowsAndMessaging::CB_GETCOMBOBOXINFO;
+        let h = unsafe { GetModuleHandleW(None) }.expect("GetModuleHandleW");
+        let w = GalleryWindow::open(HINSTANCE(h.0), Some(96)).expect("open");
+        let combo = get_dlg_item(w.hwnd(), ID_ACTIVE_PROVIDER).expect("combo");
+        let mut info = COMBOBOXINFO {
+            cbSize: std::mem::size_of::<COMBOBOXINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe {
+            SendMessageW(
+                combo,
+                CB_GETCOMBOBOXINFO,
+                Some(WPARAM(0)),
+                Some(LPARAM(&mut info as *mut COMBOBOXINFO as isize)),
+            );
+            assert!(!info.hwndList.is_invalid(), "the combo has a list window");
+            let mut data = 0usize;
+            let found = GetWindowSubclass(
+                info.hwndList,
+                Some(combo_list_subclass),
+                COMBO_LIST_SUBCLASS_ID,
+                Some(&mut data),
+            );
+            assert!(found.as_bool(), "the list is subclassed");
+        }
+        drop(w);
     }
 
     /// The combo is a real Settings combo, and the body window really draws it.
+    #[cfg(debug_assertions)]
     #[test]
     fn a_settings_combo_is_owner_drawn_and_the_body_draws_it() {
         use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC};
@@ -12296,7 +16804,7 @@ mod tests {
     #[test]
     fn collapsed_toggle_row_sits_inside_the_group_and_above_the_footer() {
         let c = footer_layout(CONTENT_TOP_DP, WIN_H_DP, false);
-        assert!(c.reset_btn_y >= c.prompt_top + GROUP_LABEL_TOP);
+        assert!(c.reset_btn_y >= c.prompt_top + PROMPT_HEAD_H);
         assert!(c.reset_btn_y + BTN_H <= c.prompt_bottom);
         assert!(c.content_h() <= WIN_H_DP - FOOTER_H_DP);
     }
@@ -12329,14 +16837,23 @@ mod tests {
     }
 
     #[test]
-    fn enter_presses_the_focused_button_and_saves_elsewhere() {
+    fn enter_presses_the_focused_button_and_applies_the_box_elsewhere() {
         assert_eq!(enter_command(ID_PROMPT_TOGGLE), ID_PROMPT_TOGGLE);
         assert_eq!(enter_command(ID_RESET_PROMPT), ID_RESET_PROMPT);
-        assert_eq!(enter_command(ID_CANCEL), ID_CANCEL);
+        assert_eq!(enter_command(ID_UNDO), ID_UNDO);
         assert_eq!(enter_command(ID_OLLAMA_LINK), ID_OLLAMA_LINK);
-        assert_eq!(enter_command(ID_SAVE), ID_SAVE);
-        assert_eq!(enter_command(ID_CARD_SECONDS), ID_SAVE);
-        assert_eq!(enter_command(0), ID_SAVE);
+        // Every other push button too: Enter on a button presses it.
+        for button in [
+            ID_ADD_PROVIDER,
+            ID_OPENAI_SHOW_KEY,
+            ID_ANTHROPIC_SHOW_KEY,
+            ID_GEMINI_SHOW_KEY,
+        ] {
+            assert_eq!(enter_command(button), button);
+        }
+        assert_eq!(enter_command(ID_CARD_SECONDS), ID_APPLY_FOCUSED);
+        assert_eq!(enter_command(ID_OPENAI_KEY), ID_APPLY_FOCUSED);
+        assert_eq!(enter_command(0), ID_APPLY_FOCUSED);
     }
 
     #[test]
@@ -12549,8 +17066,8 @@ mod tests {
         set_text(prompt_edit, "hello from a test");
         assert_eq!(get_text(prompt_edit), "hello from a test");
 
-        assert!(get_dlg_item(hwnd, ID_SAVE).is_some());
-        assert!(get_dlg_item(hwnd, ID_CANCEL).is_some());
+        assert!(get_dlg_item(hwnd, ID_UNDO).is_some());
+        assert!(get_dlg_item(hwnd, ID_VALIDATION_MESSAGE).is_some());
 
         // Pasting a full-length API key must not be truncated.
         //
@@ -12796,7 +17313,7 @@ mod tests {
         let h = unsafe { GetModuleHandleW(None) }.expect("GetModuleHandleW");
         let instance = HINSTANCE(h.0);
         let save_w = |w: &GalleryWindow| {
-            let save = get_dlg_item(w.hwnd(), ID_SAVE).expect("Save button");
+            let save = get_dlg_item(w.hwnd(), ID_UNDO).expect("Undo button");
             client_size(save).0
         };
         let small = GalleryWindow::open(instance, Some(96)).expect("open at 96");
@@ -12916,6 +17433,19 @@ mod tests {
         assert_eq!(child_rect_px(&c, &l, &l, 144), (24, 60, 150, 33));
     }
 
+    /// #877: a hairline is one physical pixel thick at every scale, where a
+    /// 1 dp rect would be two pixels at 150 %.
+    #[test]
+    fn a_hairline_is_one_pixel_at_every_scale() {
+        let l = prompt_footer_layout(700, 918);
+        let c = child(16, 40, 588, 1, Anchor::Hairline);
+        for dpi in [96u32, 144, 192, 240] {
+            let (x, y, w, h) = child_rect_px(&c, &l, &l, dpi);
+            assert_eq!(h, 1, "{dpi} dpi");
+            assert_eq!((x, y, w), (to_px(16, dpi), to_px(40, dpi), to_px(588, dpi)));
+        }
+    }
+
     #[test]
     fn child_rect_px_moves_the_footer_with_a_shorter_window() {
         let old = prompt_footer_layout(700, 918);
@@ -12927,22 +17457,11 @@ mod tests {
     }
 
     #[test]
-    fn child_rect_px_stretches_the_prompt_group_edit_and_reset_row() {
+    fn child_rect_px_stretches_the_prompt_edit_and_moves_the_reset_row() {
         let old = prompt_footer_layout(700, 918);
         let new = prompt_footer_layout(700, 1000);
-        let group = child(
-            16,
-            old.prompt_top,
-            588,
-            old.prompt_bottom - old.prompt_top,
-            Anchor::PromptGroup,
-        );
         let edit = child(32, 720, 556, old.prompt_edit_h, Anchor::PromptEdit);
         let reset = child(32, old.reset_btn_y, 200, 28, Anchor::ResetBtn);
-        assert_eq!(
-            child_rect_px(&group, &old, &new, 96).3,
-            new.prompt_bottom - new.prompt_top
-        );
         assert_eq!(child_rect_px(&edit, &old, &new, 96).3, new.prompt_edit_h);
         assert_eq!(child_rect_px(&reset, &old, &new, 96).1, new.reset_btn_y);
     }
@@ -13030,7 +17549,7 @@ mod tests {
         let child_count = unsafe { &*raw }.children.len();
         assert_children_split_between_footer_and_body(hwnd, raw, child_count);
 
-        let save = get_dlg_item(hwnd, ID_SAVE).expect("Save button");
+        let save = get_dlg_item(hwnd, ID_UNDO).expect("Undo button");
         assert_eq!(client_size(save), (BTN_W, BTN_H));
         let font_96 = font_height_of(save);
 
@@ -13178,7 +17697,7 @@ mod tests {
             "content {} must overflow the {view_px}px view",
             si.nMax + 1
         );
-        let save = get_dlg_item(hwnd, ID_SAVE).expect("Save");
+        let save = get_dlg_item(hwnd, ID_UNDO).expect("Undo");
         let save_y = top_in_parent_px(hwnd, save);
         assert!(save_y >= view_px, "Save {save_y} overlaps the body");
         assert!(save_y + to_px(BTN_H, 96) <= client_h_px, "Save is cut off");
@@ -13301,7 +17820,7 @@ mod tests {
         let prompt = get_dlg_item(hwnd, ID_PROMPT_EDIT).expect("prompt edit");
         let reset = get_dlg_item(hwnd, ID_RESET_PROMPT).expect("reset button");
         let toggle = get_dlg_item(hwnd, ID_PROMPT_TOGGLE).expect("toggle button");
-        let save = get_dlg_item(hwnd, ID_SAVE).expect("save");
+        let save = get_dlg_item(hwnd, ID_UNDO).expect("undo");
         let visible = |w: HWND| unsafe { IsWindowVisible(w) }.as_bool();
         let click = || unsafe {
             SendMessageW(
@@ -13359,7 +17878,7 @@ mod tests {
             .iter()
             .filter(|c| c.anchor == Anchor::Footer)
             .count();
-        assert!(footer >= 3, "Save, Cancel and the validation line");
+        assert!(footer >= 2, "Undo and the status line");
         assert!(!inner.body.0.is_null(), "no scrolling body");
         // The footer, the body, the rail and the rail's name (#872).
         assert_eq!(direct_child_count(hwnd), footer + 3);
@@ -13473,7 +17992,7 @@ mod tests {
         pt.x
     }
 
-    /// #625: Cancel's right edge lines up with the group boxes' (one margin
+    /// #625: Undo's right edge lines up with the rows' (one margin
     /// before the scrollbar column), and the client is exactly as wide as the
     /// design says. The window used to be too narrow by its frame width and
     /// the footer was pushed over the scrollbar column, so Cancel sat a few
@@ -13483,14 +18002,14 @@ mod tests {
         let win = open_layout_window();
         let (client_w, _) = client_size(win.0);
         assert_eq!(client_w, window_width_px(96), "client width");
-        let cancel = get_dlg_item(win.0, ID_CANCEL).expect("Cancel");
+        let cancel = get_dlg_item(win.0, ID_UNDO).expect("Undo");
         let right = right_in_parent_px(win.0, cancel);
         assert_eq!(
             client_w - right,
             to_px(MARGIN, 96) + scrollbar_width_px(96),
             "Cancel margin"
         );
-        // The group boxes end one margin before the scrollbar column.
+        // The rows end one margin before the scrollbar column.
         let group_right = to_px(WIN_W_DP - MARGIN, 96);
         assert_eq!(right, group_right, "footer edge vs group edge");
     }
@@ -13524,9 +18043,20 @@ mod tests {
             "label is {label_w}px wide, its text needs {}px",
             size.cx
         );
-        // The edit starts right of the label, not under it.
+        // The edit sits in the label's row, to its right, not under it. The
+        // row is two lines tall (the title and a note), so the box is centred
+        // in it and only overlaps the title's own height.
+        let (label_top, edit_top) = (
+            top_in_parent_px(body, label),
+            top_in_parent_px(body, seconds),
+        );
+        let label_h = {
+            let mut r = windows::Win32::Foundation::RECT::default();
+            unsafe { GetClientRect(label, &mut r) }.expect("label rect");
+            r.bottom - r.top
+        };
         assert!(
-            top_in_parent_px(body, label) == top_in_parent_px(body, seconds),
+            edit_top >= label_top && edit_top < label_top + label_h,
             "same row"
         );
     }
@@ -13655,6 +18185,23 @@ mod tests {
             .then_some(m)
     }
 
+    /// Removes every queued message of `id` posted to `to`.
+    fn drain_posted(to: HWND, id: u32) {
+        while take_posted(to, id).is_some() {}
+    }
+
+    /// Takes the newest message of `id` posted to `to`, and drops the older
+    /// ones. A real activation change of the hidden window can post an earlier
+    /// "left" (count 0) of its own before the close's, so a test that reads the
+    /// close's count reads the last one.
+    fn take_last_posted(to: HWND, id: u32) -> Option<MSG> {
+        let mut last = None;
+        while let Some(m) = take_posted(to, id) {
+            last = Some(m);
+        }
+        last
+    }
+
     /// Opens a real, hidden Settings window the way `open` does, on the tests'
     /// class, and runs `body` with it. Always closes it.
     fn with_open_window(body: impl FnOnce(HWND, HWND)) {
@@ -13706,34 +18253,1340 @@ mod tests {
         });
     }
 
-    /// #871 wired-to-nothing: Save in the real window posts the changed fields
-    /// (and only those) to the owner as `WM_APP_SETTINGS_SAVE`, then closes. If the
-    /// sink were not the production one, or the post were dropped, nothing would
-    /// reach the writer and no card would ever say "Settings saved".
+    // -- instant apply (#875) ------------------------------------------------
+
+    /// What a commit handed the sink: the field's name and the keys it patches.
+    type Sent = std::rc::Rc<std::cell::RefCell<Vec<(String, Vec<String>)>>>;
+
+    /// Gives the window a sink that records, and takes the commit as done.
+    fn record_sink(raw: *mut SettingsInner) -> Sent {
+        let seen: Sent = Default::default();
+        let record = seen.clone();
+        unsafe { &mut *raw }.save_sink = Some(Box::new(move |label, changes, _before, _with| {
+            record.borrow_mut().push((
+                label.to_string(),
+                changes.iter().map(|c| c.path().join(".")).collect(),
+            ));
+            Ok(())
+        }));
+        seen
+    }
+
+    /// Picks `text` in the list `id`, the way the list tells its window.
+    fn pick(hwnd: HWND, id: i32, text: &str) {
+        let combo = get_dlg_item(hwnd, id).expect("combo");
+        combo_select(combo, text);
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_COMMAND,
+                Some(WPARAM(id as usize | ((CBN_SELCHANGE as usize) << 16))),
+                Some(LPARAM(combo.0 as isize)),
+            );
+        }
+    }
+
+    /// The box `id` loses the focus, the way the box tells its window.
+    fn leave(hwnd: HWND, id: i32) {
+        let edit = get_dlg_item(hwnd, id).expect("box");
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_COMMAND,
+                Some(WPARAM(id as usize | ((EN_KILLFOCUS as usize) << 16))),
+                Some(LPARAM(edit.0 as isize)),
+            );
+        }
+    }
+
+    /// The app's answer for the write of `label`.
+    fn answer(hwnd: HWND, label: &str, result: Result<(), String>) -> bool {
+        let answer = WriteAnswer {
+            label,
+            result: &result,
+        };
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_SETTINGS_WRITE_RESULT,
+                None,
+                Some(LPARAM(&answer as *const WriteAnswer as isize)),
+            )
+            .0 != 0
+        }
+    }
+
+    fn status(hwnd: HWND) -> String {
+        get_text(get_dlg_item(hwnd, ID_VALIDATION_MESSAGE).expect("status line"))
+    }
+
+    /// The observable of slice 5: picking a card corner sends that one field,
+    /// under its name, and the window's picture of what is applied moves on. If
+    /// the commit arm were not wired the sink would hear nothing.
     #[test]
-    fn save_posts_only_the_changed_fields_to_the_owner_and_closes() {
-        use windows::Win32::UI::WindowsAndMessaging::{IsWindow, SendMessageW};
-        with_open_window(|hwnd, owner| {
+    fn a_card_corner_pick_sends_only_that_field_to_the_sink() {
+        with_window(Config::default(), |hwnd, raw| {
+            let seen = record_sink(raw);
+            // A box with text typed and not applied is not this pick's business.
             set_text(get_dlg_item(hwnd, ID_CARD_SECONDS).unwrap(), "42");
+            pick(hwnd, ID_CARD_CORNER, "Top left");
+            assert_eq!(
+                *seen.borrow(),
+                vec![(
+                    "Card corner".to_string(),
+                    vec!["ui.card_corner".to_string()]
+                )]
+            );
+            let inner = unsafe { &*raw };
+            assert_eq!(inner.original.ui.card_corner, CardCorner::TopLeft);
+            assert_eq!(inner.tracker.writes_in_flight(), 1);
+            assert!(inner.tracker.undo.is_some());
+            assert!(!inner.undo_shown, "Undo waits for the write to be saved");
+        });
+    }
+
+    /// Every list, checkbox and box applies on its own trigger, and a keystroke
+    /// never does.
+    #[test]
+    fn each_control_applies_on_its_own_trigger_and_never_per_keystroke() {
+        use windows::Win32::UI::WindowsAndMessaging::CBN_SELCHANGE;
+        const EN_CHANGE: u32 = 0x0300;
+        assert_eq!(
+            commit_trigger(ID_CARD_CORNER, CBN_SELCHANGE),
+            Some(Field::CardCorner)
+        );
+        assert_eq!(
+            commit_trigger(ID_ACTIVE_PROVIDER, CBN_SELCHANGE),
+            Some(Field::ActiveProvider)
+        );
+        assert_eq!(commit_trigger(ID_REDACT, BN_CLICKED), Some(Field::Redact));
+        assert_eq!(
+            commit_trigger(ID_AUTOSTART, BN_CLICKED),
+            Some(Field::Autostart)
+        );
+        assert_eq!(
+            commit_trigger(ID_CARD_SECONDS, EN_KILLFOCUS),
+            Some(Field::CardSeconds)
+        );
+        assert_eq!(
+            commit_trigger(ID_OPENAI_KEY, EN_KILLFOCUS),
+            Some(Field::OpenAiKey)
+        );
+        assert_eq!(
+            commit_trigger(ID_PROMPT_EDIT, EN_KILLFOCUS),
+            Some(Field::Prompt)
+        );
+        // Typing is not a trigger.
+        assert_eq!(commit_trigger(ID_CARD_SECONDS, EN_CHANGE), None);
+        assert_eq!(commit_trigger(ID_PROMPT_EDIT, EN_CHANGE), None);
+        // The slider applies on release (WM_HSCROLL), the shortcuts when a chord
+        // is learned, Mode through the tray's own handler.
+        assert_eq!(commit_trigger(ID_TEXT_SCALE_TRACK, 0), None);
+        assert_eq!(commit_trigger(ID_CHANGE_PRIMARY, BN_CLICKED), None);
+        assert_eq!(commit_trigger(ID_MODE, CBN_SELCHANGE), None);
+        // A list does not apply on a click, a checkbox does not on a focus change.
+        assert_eq!(commit_trigger(ID_CARD_CORNER, BN_CLICKED), None);
+        assert_eq!(commit_trigger(ID_REDACT, EN_KILLFOCUS), None);
+    }
+
+    /// Every field has a control in the window, and the control maps back to it
+    /// (the shortcuts have a Change button that starts a capture instead).
+    #[test]
+    fn every_field_has_a_control_that_maps_back_to_it() {
+        with_window(Config::default(), |hwnd, _raw| {
+            for field in Field::ALL {
+                let id = control_of_field(field);
+                assert!(
+                    get_dlg_item(hwnd, id).is_some(),
+                    "{field:?}: no control {id}"
+                );
+                if trigger_of(field) == Trigger::Capture {
+                    assert_eq!(field_of_control(id), None, "{field:?}");
+                } else {
+                    assert_eq!(field_of_control(id), Some(field), "{field:?}");
+                }
+            }
+        });
+    }
+
+    /// A number box applies when it is left, and what is applied is what was
+    /// typed.
+    #[test]
+    fn leaving_a_number_box_applies_it() {
+        with_window(Config::default(), |hwnd, raw| {
+            let seen = record_sink(raw);
+            set_text(get_dlg_item(hwnd, ID_CARD_SECONDS).unwrap(), " 42 ");
+            leave(hwnd, ID_CARD_SECONDS);
+            assert_eq!(
+                *seen.borrow(),
+                vec![(
+                    "Hide card after".to_string(),
+                    vec!["ui.card_seconds".to_string()]
+                )]
+            );
+            assert_eq!(unsafe { &*raw }.original.ui.card_seconds, 42);
+            // The box shows the number as it parsed.
+            assert_eq!(get_text(get_dlg_item(hwnd, ID_CARD_SECONDS).unwrap()), "42");
+            // Leaving it again with nothing new sends nothing.
+            leave(hwnd, ID_CARD_SECONDS);
+            assert_eq!(seen.borrow().len(), 1);
+        });
+    }
+
+    /// A number that does not parse is never written: the row says so, the text
+    /// stays for fixing.
+    #[test]
+    fn a_bad_number_is_not_sent_and_the_row_says_error() {
+        with_window(Config::default(), |hwnd, raw| {
+            let seen = record_sink(raw);
+            let field = get_dlg_item(hwnd, ID_CARD_SECONDS).unwrap();
+            set_text(field, "2ooo");
+            leave(hwnd, ID_CARD_SECONDS);
+            assert!(seen.borrow().is_empty(), "a bad number was sent");
+            assert_eq!(get_text(field), "2ooo", "the text stays for fixing");
+            let line = status(hwnd);
+            assert!(line.starts_with("Error: Hide card after."), "{line}");
+            assert!(!line.contains('\u{2014}'), "{line}");
+            assert_eq!(unsafe { &*raw }.tracker.writes_in_flight(), 0);
+        });
+    }
+
+    /// #393, the observable: picking a key mode in the window sends exactly
+    /// `hotkeys.key_mode` to the writer, under its row's name, and the window's
+    /// picture of what is applied holds the mode the key reads. Wired to
+    /// nothing, the sink would hear nothing.
+    #[test]
+    fn picking_a_key_mode_sends_only_hotkeys_key_mode() {
+        use crate::keypress::KeyMode;
+        for (label, mode) in [
+            ("Always closes the card", KeyMode::Close),
+            ("Always picks an option", KeyMode::Pick),
+        ] {
+            with_window(Config::default(), |hwnd, raw| {
+                let seen = record_sink(raw);
+                set_text(get_dlg_item(hwnd, ID_DOUBLE_PRESS).unwrap(), "450");
+                pick(hwnd, ID_KEY_MODE, label);
+                assert_eq!(
+                    *seen.borrow(),
+                    vec![(
+                        "Wingman key on a card".to_string(),
+                        vec!["hotkeys.key_mode".to_string()]
+                    )]
+                );
+                let inner = unsafe { &*raw };
+                assert_eq!(inner.original.hotkeys.key_mode_value(), mode);
+                assert_eq!(inner.original.hotkeys.double_press_ms, 300);
+            });
+        }
+    }
+
+    /// The press time applies when the box is left, an out of range number is a
+    /// row error that sends nothing, and a blank box keeps the applied value.
+    #[test]
+    fn the_press_time_box_applies_on_leave_and_refuses_out_of_range() {
+        with_window(Config::default(), |hwnd, raw| {
+            let seen = record_sink(raw);
+            let field = get_dlg_item(hwnd, ID_DOUBLE_PRESS).unwrap();
+            set_text(field, " 450 ");
+            leave(hwnd, ID_DOUBLE_PRESS);
+            assert_eq!(
+                *seen.borrow(),
+                vec![(
+                    "Double press time".to_string(),
+                    vec!["hotkeys.double_press_ms".to_string()]
+                )]
+            );
+            assert_eq!(unsafe { &*raw }.original.hotkeys.double_press_ms, 450);
+            set_text(field, "50");
+            leave(hwnd, ID_DOUBLE_PRESS);
+            assert_eq!(seen.borrow().len(), 1, "an out of range time was sent");
+            assert_eq!(get_text(field), "50", "the text stays for fixing");
+            let line = status(hwnd);
+            assert!(line.starts_with("Error: Double press time."), "{line}");
+            assert!(!line.contains('\u{2014}'), "{line}");
+            set_text(field, "");
+            leave(hwnd, ID_DOUBLE_PRESS);
+            assert_eq!(seen.borrow().len(), 1, "a blank box wrote something");
+            assert_eq!(unsafe { &*raw }.original.hotkeys.double_press_ms, 450);
+        });
+    }
+
+    /// A press time written by hand outside the honoured range is not touched by
+    /// changing any other row, and the box shows it as written.
+    #[test]
+    fn a_hand_edited_press_time_and_key_mode_survive_another_rows_change() {
+        let mut cfg = Config::default();
+        cfg.hotkeys.double_press_ms = 5000;
+        cfg.hotkeys.key_mode = "PICK ".to_string();
+        with_window(cfg, |hwnd, raw| {
+            let seen = record_sink(raw);
+            assert_eq!(
+                get_text(get_dlg_item(hwnd, ID_DOUBLE_PRESS).unwrap()),
+                "5000"
+            );
+            pick(hwnd, ID_CARD_CORNER, "Top left");
+            assert_eq!(seen.borrow().len(), 1);
+            assert_eq!(seen.borrow()[0].1, vec!["ui.card_corner".to_string()]);
+            let inner = unsafe { &*raw };
+            assert_eq!(inner.original.hotkeys.double_press_ms, 5000);
+            assert_eq!(inner.original.hotkeys.key_mode, "PICK ");
+        });
+    }
+
+    /// The click-away checkbox applies on a click and sends only its own key.
+    #[test]
+    fn the_click_away_checkbox_sends_options_click_away_dismiss() {
+        with_window(Config::default(), |hwnd, raw| {
+            let seen = record_sink(raw);
+            let box_ = get_dlg_item(hwnd, ID_CLICK_AWAY).unwrap();
+            assert!(checkbox_checked(hwnd, ID_CLICK_AWAY), "on by default");
+            set_checkbox(box_, false);
             unsafe {
                 SendMessageW(
                     hwnd,
                     WM_COMMAND,
-                    Some(WPARAM(ID_SAVE as usize)),
+                    Some(WPARAM(
+                        ID_CLICK_AWAY as usize | ((BN_CLICKED as usize) << 16),
+                    )),
+                    Some(LPARAM(box_.0 as isize)),
+                );
+            }
+            assert_eq!(
+                *seen.borrow(),
+                vec![(
+                    "Click away closes the card".to_string(),
+                    vec!["options.click_away_dismiss".to_string()]
+                )]
+            );
+            assert!(!unsafe { &*raw }.original.options.click_away_dismiss);
+        });
+        assert_eq!(
+            commit_trigger(ID_CLICK_AWAY, BN_CLICKED),
+            Some(Field::ClickAway)
+        );
+    }
+
+    #[test]
+    fn build_config_keeps_a_hand_written_key_mode_until_one_is_picked() {
+        use crate::keypress::KeyMode;
+        let mut original = Config::default();
+        original.hotkeys.key_mode = "PICK ".to_string();
+        let raw = raw_from(&original);
+        assert_eq!(build_config(&original, &raw).hotkeys.key_mode, "PICK ");
+        let mut raw = raw_from(&original);
+        raw.key_mode = key_mode_label(KeyMode::Close).to_string();
+        let picked = build_config(&original, &raw);
+        assert_eq!(picked.hotkeys.key_mode_value(), KeyMode::Close);
+        let mut raw = raw_from(&original);
+        raw.key_mode = String::new();
+        assert_eq!(build_config(&original, &raw).hotkeys.key_mode, "PICK ");
+        for mode in [KeyMode::Dynamic, KeyMode::Pick, KeyMode::Close] {
+            assert_eq!(label_to_key_mode(key_mode_label(mode)), Some(mode));
+        }
+        assert_eq!(KEY_MODE_LABELS.len(), 3);
+    }
+
+    /// A value `KeyMode::parse` does not know ("nope") survives as written when
+    /// another row changes, until a mode is picked. ("PICK " is not such a
+    /// value: parse trims and ignores case, so it reads as Pick.)
+    #[test]
+    fn build_config_keeps_an_unknown_key_mode_when_another_row_changes() {
+        let mut original = Config::default();
+        original.hotkeys.key_mode = "nope".to_string();
+        let mut raw = raw_from(&original);
+        raw.double_press_text = "300".to_string();
+        let built = build_config(&original, &raw);
+        assert_eq!(built.hotkeys.double_press_ms, 300);
+        assert_eq!(built.hotkeys.key_mode, "nope");
+    }
+
+    #[test]
+    fn build_config_applies_the_press_time_and_click_away() {
+        let original = Config::default();
+        let mut raw = raw_from(&original);
+        raw.double_press_text = "420".to_string();
+        raw.click_away_dismiss = false;
+        let cfg = build_config(&original, &raw);
+        assert_eq!(cfg.hotkeys.double_press_ms, 420);
+        assert!(!cfg.options.click_away_dismiss);
+        raw.double_press_text = "abc".to_string();
+        assert_eq!(build_config(&original, &raw).hotkeys.double_press_ms, 300);
+    }
+
+    /// A sink that cannot take the change puts the control back and says why
+    /// (rule 7: never a dialog, never a silent no-op).
+    #[test]
+    fn a_sink_that_refuses_puts_the_control_back_and_says_why() {
+        use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+        with_window(Config::default(), |hwnd, raw| {
+            unsafe { &mut *raw }.save_sink = Some(Box::new(|_, _, _, _| {
+                Err("The writer is not running.".into())
+            }));
+            let default_seconds = Config::default().ui.card_seconds.to_string();
+            let field = get_dlg_item(hwnd, ID_CARD_SECONDS).unwrap();
+            set_text(field, "42");
+            leave(hwnd, ID_CARD_SECONDS);
+            assert!(unsafe { IsWindow(Some(hwnd)) }.as_bool());
+            assert_eq!(get_text(field), default_seconds, "back to what is applied");
+            let line = status(hwnd);
+            assert!(line.starts_with("Not saved: Hide card after."), "{line}");
+            assert!(line.contains("The writer is not running."), "{line}");
+            assert_eq!(unsafe { &*raw }.tracker.failed_count(), 1);
+        });
+    }
+
+    /// The writer's answer: saved shows "Saved: Card corner" with Undo; a failure
+    /// puts the value back and says why.
+    #[test]
+    fn a_write_answer_shows_saved_with_undo_and_a_failure_puts_the_value_back() {
+        with_window(Config::default(), |hwnd, raw| {
+            record_sink(raw);
+            pick(hwnd, ID_CARD_CORNER, "Top left");
+            assert!(answer(hwnd, "Card corner", Ok(())));
+            assert_eq!(status(hwnd), "Saved: Card corner");
+            assert!(is_shown(hwnd, ID_UNDO), "Undo comes with the saved line");
+            assert_eq!(unsafe { &*raw }.tracker.writes_in_flight(), 0);
+
+            // The next change hides Undo until its own answer arrives.
+            set_text(get_dlg_item(hwnd, ID_CARD_SECONDS).unwrap(), "42");
+            leave(hwnd, ID_CARD_SECONDS);
+            assert!(!is_shown(hwnd, ID_UNDO));
+            assert!(answer(
+                hwnd,
+                "Hide card after",
+                Err("The disk is full.".into())
+            ));
+            let line = status(hwnd);
+            assert!(line.starts_with("Not saved: Hide card after."), "{line}");
+            assert!(line.contains("The disk is full."), "{line}");
+            let seconds = Config::default().ui.card_seconds.to_string();
+            assert_eq!(
+                get_text(get_dlg_item(hwnd, ID_CARD_SECONDS).unwrap()),
+                seconds
+            );
+            let inner = unsafe { &*raw };
+            assert_eq!(
+                inner.original.ui.card_seconds,
+                Config::default().ui.card_seconds
+            );
+            assert_eq!(inner.tracker.failed_count(), 1);
+            assert!(!is_shown(hwnd, ID_UNDO), "a failed row has nothing to undo");
+            // The corner that did save stays.
+            assert_eq!(inner.original.ui.card_corner, CardCorner::TopLeft);
+            // An answer nobody asked for is left for the app to say.
+            assert!(!answer(hwnd, "Card corner", Ok(())));
+            assert!(!answer(hwnd, "Not a field", Ok(())));
+        });
+    }
+
+    /// Undo sends the old value through the same sink and shows it at once.
+    #[test]
+    fn undo_sends_the_old_value_and_shows_it() {
+        with_window(Config::default(), |hwnd, raw| {
+            let seen = record_sink(raw);
+            pick(hwnd, ID_CARD_CORNER, "Top left");
+            assert!(answer(hwnd, "Card corner", Ok(())));
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_COMMAND,
+                    Some(WPARAM(ID_UNDO as usize | ((BN_CLICKED as usize) << 16))),
                     Some(LPARAM(0)),
                 );
             }
+            assert_eq!(seen.borrow().len(), 2, "the old value was sent");
+            assert_eq!(seen.borrow()[1].1, vec!["ui.card_corner".to_string()]);
+            let corner = get_dlg_item(hwnd, ID_CARD_CORNER).unwrap();
+            assert_eq!(get_text(corner), card_corner_label(CardCorner::BottomRight));
+            assert!(!is_shown(hwnd, ID_UNDO));
+            assert_eq!(
+                unsafe { &*raw }.original.ui.card_corner,
+                CardCorner::BottomRight
+            );
+            assert!(answer(hwnd, "Card corner", Ok(())));
+            assert_eq!(status(hwnd), "Undone: Card corner");
+            assert!(!is_shown(hwnd, ID_UNDO), "no undoing an undo");
+        });
+    }
+
+    /// Esc with text typed and not applied puts the applied text back and keeps
+    /// the window; with nothing pending it closes.
+    #[test]
+    fn esc_puts_back_pending_text_and_closes_only_when_nothing_is_pending() {
+        with_open_window(|hwnd, _owner| {
+            let inner =
+                unsafe { &mut *(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SettingsInner) };
+            let field = get_dlg_item(hwnd, ID_CARD_SECONDS).unwrap();
+            let applied = Config::default().ui.card_seconds.to_string();
+            set_text(field, "99");
+            escape_with(inner, field);
+            assert_eq!(get_text(field), applied);
+            assert!(take_posted(hwnd, WM_CLOSE).is_none(), "it kept the window");
+            // Nothing pending now: Esc closes.
+            escape_with(inner, field);
+            assert!(
+                take_posted(hwnd, WM_CLOSE).is_some(),
+                "it closed the window"
+            );
+            // A list is never "pending".
+            let combo = get_dlg_item(hwnd, ID_CARD_CORNER).unwrap();
+            escape_with(inner, combo);
+            assert!(take_posted(hwnd, WM_CLOSE).is_some());
+        });
+    }
+
+    /// A window closed with a row still failed tells the owner how many, so one
+    /// card says so; one closed with none says zero.
+    #[test]
+    fn closing_with_a_failed_row_tells_the_owner_how_many() {
+        with_open_window(|hwnd, owner| {
+            let inner =
+                unsafe { &mut *(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SettingsInner) };
+            inner.tracker.fail(Field::CardCorner, "disk full");
+            inner.tracker.fail(Field::Redact, "disk full");
+            drain_posted(owner, crate::app::WM_APP_SETTINGS_LEFT);
+            close_now();
+            let left = take_last_posted(owner, crate::app::WM_APP_SETTINGS_LEFT)
+                .expect("closing tells the owner");
+            assert_eq!(left.wParam.0, 2);
+        });
+        with_open_window(|_hwnd, owner| {
+            drain_posted(owner, crate::app::WM_APP_SETTINGS_LEFT);
+            close_now();
+            let left = take_last_posted(owner, crate::app::WM_APP_SETTINGS_LEFT).unwrap();
+            assert_eq!(left.wParam.0, 0);
+        });
+    }
+
+    /// The owner window receives the field's change from the real sink: one
+    /// field, its name, and the config with it. The window stays open.
+    #[test]
+    fn a_pick_posts_one_field_to_the_owner_and_the_window_stays() {
+        use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+        with_open_window(|hwnd, owner| {
+            pick(hwnd, ID_CARD_CORNER, "Top right");
             let posted = take_posted(owner, crate::app::WM_APP_SETTINGS_SAVE)
-                .expect("Save must post the save to the owner window");
+                .expect("the change must be posted to the owner window");
             let save = unsafe { *Box::from_raw(posted.lParam.0 as *mut crate::app::SettingsSave) };
             let paths: Vec<String> = save.changes.iter().map(|c| c.path().join(".")).collect();
-            assert_eq!(paths, vec!["ui.card_seconds"]);
-            assert_eq!(save.edited.ui.card_seconds, 42);
+            assert_eq!(save.label, "Card corner");
+            assert_eq!(paths, vec!["ui.card_corner"]);
+            assert_eq!(save.edited.ui.card_corner, CardCorner::TopRight);
+            assert_eq!(save.original.ui.card_corner, CardCorner::BottomRight);
             assert!(
-                !unsafe { IsWindow(Some(hwnd)) }.as_bool(),
-                "Save closes the window"
+                unsafe { IsWindow(Some(hwnd)) }.as_bool(),
+                "no Save closes it"
             );
         });
+    }
+
+    /// The slice's done condition without the app in the middle: what the window
+    /// posts for a card corner, written the way the writer thread writes it onto a
+    /// file that has a comment, an unknown key and a hand edit, changes that one
+    /// key and nothing else. A test-only path (rule 9).
+    #[test]
+    fn a_card_corner_pick_changes_one_key_of_the_file_and_leaves_the_rest() {
+        let path = std::env::temp_dir().join(format!(
+            "wingman-settings-instant-{}.toml",
+            std::process::id()
+        ));
+        std::fs::write(
+            &path,
+            "# my notes\nmystery = 1\n\n[ui]\ncard_seconds = 11 # hand edit\ncard_corner = \"bottom_right\"\n",
+        )
+        .unwrap();
+        with_open_window(|hwnd, owner| {
+            pick(hwnd, ID_CARD_CORNER, "Top right");
+            let posted = take_posted(owner, crate::app::WM_APP_SETTINGS_SAVE).expect("posted");
+            let save = unsafe { *Box::from_raw(posted.lParam.0 as *mut crate::app::SettingsSave) };
+            crate::config_writer::write_changes(&path, &save.changes).expect("written");
+        });
+        let after = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(after.contains("card_corner = \"top_right\""), "{after}");
+        assert!(
+            after.contains("# my notes") && after.contains("mystery = 1"),
+            "{after}"
+        );
+        assert!(after.contains("card_seconds = 11 # hand edit"), "{after}");
+    }
+
+    /// A number that does not parse is a failed row, not only a status line: the
+    /// next commit rewrites the status line, and closing must still say that the
+    /// value was dropped. Through the real arms: leave the box, commit another
+    /// field, close.
+    #[test]
+    fn an_invalid_number_survives_the_next_commit_and_is_counted_on_close() {
+        with_open_window(|hwnd, owner| {
+            set_text(get_dlg_item(hwnd, ID_CARD_SECONDS).unwrap(), "2ooo");
+            leave(hwnd, ID_CARD_SECONDS);
+            assert!(status(hwnd).starts_with("Error"), "{}", status(hwnd));
+            pick(hwnd, ID_CARD_CORNER, "Top left");
+            assert!(answer(hwnd, "Card corner", Ok(())));
+            assert!(!status(hwnd).starts_with("Error"), "the status moved on");
+            drain_posted(owner, crate::app::WM_APP_SETTINGS_LEFT);
+            close_now();
+            let left = take_last_posted(owner, crate::app::WM_APP_SETTINGS_LEFT)
+                .expect("closing tells the owner");
+            assert_eq!(left.wParam.0, 1, "the dropped number must be counted");
+        });
+    }
+
+    /// Fixing the number (or putting the applied one back) clears the row.
+    #[test]
+    fn a_good_commit_of_the_field_clears_its_failed_row() {
+        with_window(Config::default(), |hwnd, raw| {
+            record_sink(raw);
+            let seconds = get_dlg_item(hwnd, ID_CARD_SECONDS).unwrap();
+            set_text(seconds, "2ooo");
+            leave(hwnd, ID_CARD_SECONDS);
+            assert_eq!(unsafe { &*raw }.tracker.failed_count(), 1);
+            set_text(seconds, "9");
+            leave(hwnd, ID_CARD_SECONDS);
+            assert_eq!(unsafe { &*raw }.tracker.failed_count(), 0);
+            // The applied value typed back is also a fix.
+            set_text(seconds, "2ooo");
+            leave(hwnd, ID_CARD_SECONDS);
+            assert_eq!(unsafe { &*raw }.tracker.failed_count(), 1);
+            set_text(seconds, "9");
+            leave(hwnd, ID_CARD_SECONDS);
+            assert_eq!(unsafe { &*raw }.tracker.failed_count(), 0);
+        });
+    }
+
+    /// Two writes of one field are waiting and the older one fails: the window
+    /// keeps the newer value instead of going back past it.
+    #[test]
+    fn an_older_failed_write_leaves_the_newer_value_showing() {
+        with_window(Config::default(), |hwnd, raw| {
+            record_sink(raw);
+            pick(hwnd, ID_CARD_CORNER, "Top left");
+            pick(hwnd, ID_CARD_CORNER, "Top right");
+            assert!(answer(hwnd, "Card corner", Err("disk full".to_string())));
+            let inner = unsafe { &*raw };
+            assert_eq!(inner.original.ui.card_corner, CardCorner::TopRight);
+            assert_eq!(
+                get_text(get_dlg_item(hwnd, ID_CARD_CORNER).unwrap()),
+                card_corner_label(CardCorner::TopRight)
+            );
+            assert!(answer(hwnd, "Card corner", Ok(())));
+            assert_eq!(
+                unsafe { &*raw }.tracker.failed_count(),
+                0,
+                "the newer write saved, so the row is fine"
+            );
+            assert_eq!(
+                unsafe { &*raw }.original.ui.card_corner,
+                CardCorner::TopRight
+            );
+        });
+    }
+
+    /// A key box applies on Enter or when the focus moves to another control of
+    /// Settings, never because the window was deactivated (alt-tab): a half-typed
+    /// key would be stored and the old one lost.
+    #[test]
+    fn a_key_box_is_not_applied_when_the_window_is_deactivated() {
+        use windows::Win32::UI::WindowsAndMessaging::WM_ACTIVATE;
+        with_window(Config::default(), |hwnd, raw| {
+            let seen = record_sink(raw);
+            let key = get_dlg_item(hwnd, ID_OPENAI_KEY).unwrap();
+            set_text(key, "sk-half-typed");
+            unsafe {
+                SendMessageW(hwnd, WM_ACTIVATE, Some(WPARAM(0)), Some(LPARAM(0)));
+            }
+            leave(hwnd, ID_OPENAI_KEY);
+            assert!(seen.borrow().is_empty(), "alt-tab stored a key");
+            assert_eq!(get_text(key), "sk-half-typed", "the text stays for later");
+            assert_eq!(unsafe { &*raw }.tracker.failed_count(), 0);
+            // Back in the window, leaving the box for another control applies it.
+            unsafe {
+                SendMessageW(hwnd, WM_ACTIVATE, Some(WPARAM(1)), Some(LPARAM(0)));
+            }
+            leave(hwnd, ID_OPENAI_KEY);
+            settle_key_check(hwnd);
+            assert_eq!(seen.borrow().len(), 1, "moving inside Settings applies it");
+        });
+    }
+
+    /// A key of the wrong shape for its vendor is not stored: the row errors
+    /// and the text stays for fixing.
+    #[test]
+    fn a_key_that_does_not_fit_its_vendor_is_not_stored() {
+        with_window(Config::default(), |hwnd, raw| {
+            let seen = record_sink(raw);
+            let key = get_dlg_item(hwnd, ID_ANTHROPIC_KEY).unwrap();
+            set_text(key, "sk-this-is-an-openai-key");
+            leave(hwnd, ID_ANTHROPIC_KEY);
+            assert!(seen.borrow().is_empty(), "a wrong key was stored");
+            assert!(status(hwnd).starts_with("Error"), "{}", status(hwnd));
+            assert_eq!(unsafe { &*raw }.tracker.failed_count(), 1);
+            assert_eq!(get_text(key), "sk-this-is-an-openai-key");
+            set_text(key, "sk-ant-right-one");
+            leave(hwnd, ID_ANTHROPIC_KEY);
+            settle_key_check(hwnd);
+            assert_eq!(seen.borrow().len(), 1);
+            assert_eq!(unsafe { &*raw }.tracker.failed_count(), 0);
+        });
+    }
+
+    // -- typed key check (#876) ----------------------------------------------
+
+    use crate::provider::model_list::{KeyCheck, Vendor};
+    use std::sync::atomic::AtomicUsize;
+
+    static ONCE_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static OFFLINE_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static SHAPE_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    fn accepts(_: Vendor, _: &str) -> KeyCheck {
+        KeyCheck::Accepted(vec!["gpt-5".to_string()], true)
+    }
+    fn accepts_and_counts(_: Vendor, _: &str) -> KeyCheck {
+        ONCE_CALLS.fetch_add(1, Ordering::SeqCst);
+        KeyCheck::Accepted(vec!["claude-x".to_string()], true)
+    }
+    fn accepts_first_page(_: Vendor, _: &str) -> KeyCheck {
+        KeyCheck::Accepted(vec!["page-one".to_string()], false)
+    }
+    fn rejects(_: Vendor, _: &str) -> KeyCheck {
+        KeyCheck::Rejected
+    }
+    fn unsure(_: Vendor, _: &str) -> KeyCheck {
+        KeyCheck::Unchecked
+    }
+    fn counts_offline(_: Vendor, _: &str) -> KeyCheck {
+        OFFLINE_CALLS.fetch_add(1, Ordering::SeqCst);
+        KeyCheck::Unchecked
+    }
+    fn counts_shape(_: Vendor, _: &str) -> KeyCheck {
+        SHAPE_CALLS.fetch_add(1, Ordering::SeqCst);
+        KeyCheck::Unchecked
+    }
+    fn auto() -> crate::mode::Mode {
+        crate::mode::Mode::Auto
+    }
+    fn offline() -> crate::mode::Mode {
+        crate::mode::Mode::Offline
+    }
+
+    fn with_vendor(
+        raw: *mut SettingsInner,
+        check: fn(Vendor, &str) -> KeyCheck,
+        mode: fn() -> crate::mode::Mode,
+    ) {
+        unsafe { &mut *raw }.key_seams = KeySeams {
+            check,
+            mode,
+            fetch_all: KeySeams::REAL.fetch_all,
+            spawn: spawn_key_check_thread,
+            late_card: KeySeams::REAL.late_card,
+        };
+    }
+
+    /// #1140: a check that read only the first page of a longer list leaves the
+    /// dropdown with the full list, not that page, and the key as not yet fetched.
+    #[test]
+    fn a_first_page_check_ends_with_the_full_list() {
+        with_window(Config::default(), |hwnd, raw| {
+            record_sink(raw);
+            with_vendor(raw, accepts_first_page, auto);
+            unsafe { &mut *raw }.key_seams.fetch_all =
+                |_, _| Ok(vec!["page-one".to_string(), "page-two".to_string()]);
+            set_text(get_dlg_item(hwnd, ID_OPENAI_KEY).unwrap(), "sk-a-whole-key");
+            leave(hwnd, ID_OPENAI_KEY);
+            settle_key_check(hwnd);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let got = unsafe { &*raw }.cloud_models.lock().unwrap()[0].clone();
+                if got.as_ref().is_some_and(|l| l.len() == 2) {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "no full list: {got:?}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        });
+    }
+
+    /// #1140: a worker thread that cannot start must not leave the row on
+    /// "Checking key..." for good: it settles as a check that could not finish.
+    #[test]
+    fn a_key_check_whose_thread_cannot_start_does_not_hang_the_row() {
+        with_window(Config::default(), |hwnd, raw| {
+            let seen = record_sink(raw);
+            with_vendor(raw, accepts, auto);
+            unsafe { &mut *raw }.key_seams.spawn =
+                |_| Err(std::io::Error::other("no threads left"));
+            set_text(get_dlg_item(hwnd, ID_OPENAI_KEY).unwrap(), "sk-a-whole-key");
+            leave(hwnd, ID_OPENAI_KEY);
+            assert!(!unsafe { &*raw }.key_checks.is_pending(0));
+            assert_eq!(seen.borrow().len(), 1, "the key is saved unchecked");
+            assert!(answer(hwnd, "OpenAI key", Ok(())));
+            assert!(status(hwnd).contains("Could not check"), "{}", status(hwnd));
+        });
+    }
+
+    /// Delivers the check worker's answer, the way the message loop would. Fails
+    /// the test if none comes.
+    fn settle_key_check(hwnd: HWND) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Some(m) = take_posted(hwnd, WM_KEY_CHECKED) {
+                unsafe { SendMessageW(hwnd, WM_KEY_CHECKED, Some(m.wParam), Some(m.lParam)) };
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "no answer came");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// The observable of slice 6: a well-shaped key is asked of its vendor before
+    /// it is written. The row says "Checking key..." and nothing is stored until
+    /// the answer; a good answer stores it and the status line says saved. If the
+    /// check were wired to nothing the sink would hear the key at once.
+    #[test]
+    fn a_good_key_is_stored_only_after_its_vendor_accepts_it() {
+        with_window(Config::default(), |hwnd, raw| {
+            let seen = record_sink(raw);
+            with_vendor(raw, accepts, auto);
+            let key = get_dlg_item(hwnd, ID_OPENAI_KEY).unwrap();
+            set_text(key, "sk-a-whole-key");
+            leave(hwnd, ID_OPENAI_KEY);
+            assert!(
+                seen.borrow().is_empty(),
+                "stored before the vendor answered"
+            );
+            assert_eq!(status(hwnd), "Checking key...");
+            assert!(unsafe { &*raw }.key_checks.is_pending(0));
+            settle_key_check(hwnd);
+            assert_eq!(seen.borrow().len(), 1, "an accepted key is stored");
+            assert!(!unsafe { &*raw }.key_checks.is_pending(0));
+            assert!(answer(hwnd, "OpenAI key", Ok(())));
+            assert_eq!(status(hwnd), "Saved: OpenAI key");
+            assert!(!status(hwnd).contains("sk-a-whole-key"));
+            // The key is the applied one now: no second check for the same text.
+            assert_eq!(get_text(key), key_field_display("sk-a-whole-key"));
+        });
+    }
+
+    /// A refused key is not stored: the row errors in plain words and the text
+    /// stays typed so it can be corrected. Typing again starts a fresh check.
+    #[test]
+    fn a_key_the_vendor_refuses_is_not_stored_and_stays_typed() {
+        with_window(Config::default(), |hwnd, raw| {
+            let seen = record_sink(raw);
+            with_vendor(raw, rejects, auto);
+            let key = get_dlg_item(hwnd, ID_OPENAI_KEY).unwrap();
+            set_text(key, "sk-a-wrong-key");
+            leave(hwnd, ID_OPENAI_KEY);
+            settle_key_check(hwnd);
+            assert!(seen.borrow().is_empty(), "a refused key was stored");
+            assert_eq!(
+                status(hwnd),
+                "Error: OpenAI key. OpenAI did not accept that key. Check it and try again."
+            );
+            assert_eq!(unsafe { &*raw }.tracker.failed_count(), 1);
+            assert_eq!(get_text(key), "sk-a-wrong-key", "the text stays for fixing");
+            assert!(!status(hwnd).contains("sk-a-wrong-key"));
+            // A corrected key is a fresh attempt: the old refusal no longer stands.
+            with_vendor(raw, accepts, auto);
+            set_text(key, "sk-a-right-key");
+            leave(hwnd, ID_OPENAI_KEY);
+            assert_eq!(unsafe { &*raw }.tracker.failed_count(), 0);
+            settle_key_check(hwnd);
+            assert_eq!(seen.borrow().len(), 1);
+        });
+    }
+
+    /// A check that could not finish does not hold the key back: it is written
+    /// and the status line says it was not checked.
+    #[test]
+    fn a_key_that_could_not_be_checked_is_saved_with_a_note() {
+        with_window(Config::default(), |hwnd, raw| {
+            let seen = record_sink(raw);
+            with_vendor(raw, unsure, auto);
+            set_text(get_dlg_item(hwnd, ID_GEMINI_KEY).unwrap(), "AIzaWholeKey");
+            leave(hwnd, ID_GEMINI_KEY);
+            settle_key_check(hwnd);
+            assert_eq!(seen.borrow().len(), 1);
+            assert!(answer(hwnd, "Gemini key", Ok(())));
+            assert_eq!(status(hwnd), "Saved. Could not check it right now.");
+        });
+    }
+
+    /// The note goes with its own write: a failed write shows the failure, and the
+    /// next key saved says plain "Saved".
+    #[test]
+    fn the_unchecked_note_is_not_kept_for_a_later_write() {
+        with_window(Config::default(), |hwnd, raw| {
+            record_sink(raw);
+            with_vendor(raw, unsure, auto);
+            let key = get_dlg_item(hwnd, ID_OPENAI_KEY).unwrap();
+            set_text(key, "sk-first-key");
+            leave(hwnd, ID_OPENAI_KEY);
+            settle_key_check(hwnd);
+            assert!(answer(hwnd, "OpenAI key", Err("Disk full.".to_string())));
+            assert!(
+                status(hwnd).starts_with("Not saved: OpenAI key."),
+                "{}",
+                status(hwnd)
+            );
+            with_vendor(raw, accepts, auto);
+            set_text(key, "sk-second-key");
+            leave(hwnd, ID_OPENAI_KEY);
+            settle_key_check(hwnd);
+            assert!(answer(hwnd, "OpenAI key", Ok(())));
+            assert_eq!(status(hwnd), "Saved: OpenAI key");
+        });
+    }
+
+    /// Offline keeps every request on this computer: the key is shape-checked and
+    /// saved, no vendor is asked, and the status line says why.
+    #[test]
+    fn in_offline_mode_a_key_is_saved_without_asking_its_vendor() {
+        with_window(Config::default(), |hwnd, raw| {
+            let seen = record_sink(raw);
+            with_vendor(raw, counts_offline, offline);
+            let before = OFFLINE_CALLS.load(Ordering::SeqCst);
+            set_text(get_dlg_item(hwnd, ID_OPENAI_KEY).unwrap(), "sk-offline-key");
+            leave(hwnd, ID_OPENAI_KEY);
+            assert_eq!(seen.borrow().len(), 1, "saved at once");
+            assert!(!unsafe { &*raw }.key_checks.is_pending(0));
+            assert!(answer(hwnd, "OpenAI key", Ok(())));
+            assert_eq!(status(hwnd), "Saved. Not checked in Offline mode.");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert_eq!(
+                OFFLINE_CALLS.load(Ordering::SeqCst),
+                before,
+                "a request was made"
+            );
+            assert!(take_posted(hwnd, WM_KEY_CHECKED).is_none());
+        });
+    }
+
+    /// A key of the wrong shape never leaves the PC: it is refused before any
+    /// request, as before.
+    #[test]
+    fn a_wrong_shaped_key_is_never_sent_to_a_vendor() {
+        with_window(Config::default(), |hwnd, raw| {
+            let seen = record_sink(raw);
+            with_vendor(raw, counts_shape, auto);
+            let before = SHAPE_CALLS.load(Ordering::SeqCst);
+            set_text(
+                get_dlg_item(hwnd, ID_OPENAI_KEY).unwrap(),
+                "AIza-a-gemini-key",
+            );
+            leave(hwnd, ID_OPENAI_KEY);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(seen.borrow().is_empty());
+            assert!(status(hwnd).starts_with("Error"), "{}", status(hwnd));
+            assert_eq!(
+                SHAPE_CALLS.load(Ordering::SeqCst),
+                before,
+                "the key was sent"
+            );
+        });
+    }
+
+    /// An answer for a key the user has typed over since is ignored: nothing is
+    /// stored for it, and "Checking key..." does not stay up.
+    #[test]
+    fn an_answer_for_a_key_typed_over_since_is_ignored() {
+        with_window(Config::default(), |hwnd, raw| {
+            let seen = record_sink(raw);
+            with_vendor(raw, accepts, auto);
+            let key = get_dlg_item(hwnd, ID_OPENAI_KEY).unwrap();
+            set_text(key, "sk-first-draft");
+            leave(hwnd, ID_OPENAI_KEY);
+            set_text(key, "sk-second-draft");
+            settle_key_check(hwnd);
+            assert!(seen.borrow().is_empty(), "the stale answer stored a key");
+            assert_ne!(status(hwnd), "Checking key...");
+            assert_eq!(unsafe { &*raw }.tracker.failed_count(), 0);
+            assert_eq!(get_text(key), "sk-second-draft");
+            // The new text commits and checks on its own.
+            leave(hwnd, ID_OPENAI_KEY);
+            settle_key_check(hwnd);
+            assert_eq!(seen.borrow().len(), 1);
+        });
+    }
+
+    /// Enter after leaving the box does not send the same key out twice.
+    #[test]
+    fn the_same_key_is_asked_of_its_vendor_once() {
+        with_window(Config::default(), |hwnd, raw| {
+            record_sink(raw);
+            with_vendor(raw, accepts_and_counts, auto);
+            let before = ONCE_CALLS.load(Ordering::SeqCst);
+            set_text(
+                get_dlg_item(hwnd, ID_ANTHROPIC_KEY).unwrap(),
+                "sk-ant-one-key",
+            );
+            leave(hwnd, ID_ANTHROPIC_KEY);
+            leave(hwnd, ID_ANTHROPIC_KEY);
+            settle_key_check(hwnd);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert_eq!(ONCE_CALLS.load(Ordering::SeqCst) - before, 1);
+            assert!(
+                take_posted(hwnd, WM_KEY_CHECKED).is_none(),
+                "a second answer"
+            );
+        });
+    }
+
+    /// Esc puts the applied text back, which also ends a row that failed for the
+    /// text that was there.
+    #[test]
+    fn esc_after_a_bad_entry_clears_the_failed_row() {
+        with_window(Config::default(), |hwnd, raw| {
+            record_sink(raw);
+            let inner = unsafe { &mut *raw };
+            let seconds = get_dlg_item(hwnd, ID_CARD_SECONDS).unwrap();
+            set_text(seconds, "2ooo");
+            leave(hwnd, ID_CARD_SECONDS);
+            assert_eq!(inner.tracker.failed_count(), 1);
+            escape_with(inner, seconds);
+            assert_eq!(inner.tracker.failed_count(), 0, "a false unsaved count");
+            assert!(!status(hwnd).starts_with("Error"), "{}", status(hwnd));
+        });
+    }
+
+    /// A key typed, then the window deactivated, then closed: one that does not
+    /// fit its vendor is counted as not saved, one still being checked is saved
+    /// unchecked (#1130). Never silently dropped.
+    #[test]
+    fn closing_while_inactive_does_not_drop_a_typed_key() {
+        use windows::Win32::UI::WindowsAndMessaging::WM_ACTIVATE;
+        let away = |hwnd: HWND, key: &str| unsafe {
+            set_text(get_dlg_item(hwnd, ID_OPENAI_KEY).unwrap(), key);
+            SendMessageW(hwnd, WM_ACTIVATE, Some(WPARAM(0)), Some(LPARAM(0)));
+            leave(hwnd, ID_OPENAI_KEY);
+        };
+        with_open_window(|hwnd, owner| {
+            away(hwnd, "not-a-key");
+            // Drain the activation message so the left count is the close's.
+            drain_posted(owner, crate::app::WM_APP_SETTINGS_LEFT);
+            // The close button: `WM_CLOSE`, not a bare destroy.
+            unsafe { SendMessageW(hwnd, WM_CLOSE, None, None) };
+            let left = take_last_posted(owner, crate::app::WM_APP_SETTINGS_LEFT)
+                .expect("closing tells the owner");
+            assert_eq!(left.wParam.0, 1, "a key that does not fit is counted");
+        });
+        with_open_window(|hwnd, owner| {
+            // The check is held until after the close, so the close finds it
+            // still out (a check that answers at once is the window's, not the
+            // close's, and a loop-less test never delivers its answer).
+            let release = gate_check(hwnd, "sk-a-whole-key");
+            away(hwnd, "sk-a-whole-key");
+            drain_posted(owner, crate::app::WM_APP_SETTINGS_LEFT);
+            unsafe { SendMessageW(hwnd, WM_CLOSE, None, None) };
+            let _ = release.send(());
+            // #1130: the key was still being checked, so closing saves it
+            // unchecked (only a refusal blocks a key) instead of losing it.
+            assert!(take_posted(owner, crate::app::WM_APP_SETTINGS_SAVE).is_some());
+            let left = take_last_posted(owner, crate::app::WM_APP_SETTINGS_LEFT)
+                .expect("closing tells the owner");
+            assert_eq!(left.wParam.0, 0, "a saved key is not counted as lost");
+        });
+    }
+
+    // -- a key still being checked when the window closes (#1130) ------------
+
+    static GATES: std::sync::Mutex<
+        Option<std::collections::HashMap<String, std::sync::mpsc::Receiver<()>>>,
+    > = std::sync::Mutex::new(None);
+
+    thread_local! {
+        /// One receiver per key-check worker this test's thread started; each
+        /// gets a message when its worker has run to the end.
+        static SPAWNED: std::cell::RefCell<Vec<std::sync::mpsc::Receiver<()>>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// The real worker thread, plus a signal when the whole job has finished
+    /// (verdict posted, late card queued or not): this test's own checks, never
+    /// another test's.
+    fn tracked_spawn(job: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+        let (done, finished) = std::sync::mpsc::channel();
+        SPAWNED.with(|s| s.borrow_mut().push(finished));
+        spawn_key_check_thread(Box::new(move || {
+            job();
+            let _ = done.send(());
+        }))
+    }
+
+    /// A vendor stub that holds each key's answer until the test releases it:
+    /// a key with "bad" in it is refused, any other is "could not check".
+    fn gated_check(_: Vendor, key: &str) -> KeyCheck {
+        let gate = GATES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .and_then(|g| g.remove(key));
+        if let Some(rx) = gate {
+            // Only a stuck test reaches this bound: every test releases its gate.
+            let _ = rx.recv_timeout(std::time::Duration::from_secs(120));
+        }
+        if key.contains("bad") {
+            KeyCheck::Rejected
+        } else {
+            KeyCheck::Unchecked
+        }
+    }
+
+    /// Puts the gated vendor behind the window (real late-card post, real
+    /// owner) and holds `key`'s answer. Send on the result to release it.
+    fn gate_check(hwnd: HWND, key: &str) -> std::sync::mpsc::Sender<()> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        GATES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(Default::default)
+            .insert(key.to_string(), rx);
+        let inner = unsafe { &mut *(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SettingsInner) };
+        inner.key_seams = KeySeams {
+            check: gated_check,
+            mode: auto,
+            fetch_all: KeySeams::REAL.fetch_all,
+            spawn: tracked_spawn,
+            late_card: crate::app::post_late_key_refusal,
+        };
+        tx
+    }
+
+    fn type_key(hwnd: HWND, id: i32, key: &str) {
+        set_text(get_dlg_item(hwnd, id).unwrap(), key);
+        leave(hwnd, id);
+    }
+
+    /// Waits until the `n` checks this test started have run to the end,
+    /// including what the worker does with its verdict. The bound only fails a
+    /// worker that never ends; it is not what makes a test pass.
+    fn wait_checks(n: usize) {
+        let finished: Vec<_> = SPAWNED.with(|s| s.borrow_mut().drain(..).collect());
+        assert_eq!(finished.len(), n, "checks started by this test");
+        for rx in finished {
+            rx.recv_timeout(std::time::Duration::from_secs(120))
+                .expect("a check never ended");
+        }
+    }
+
+    fn queued(headline_start: &str) -> usize {
+        crate::app::queued_shell_open_titles()
+            .iter()
+            .filter(|t| t.starts_with(headline_start))
+            .count()
+    }
+
+    /// The worker glue, end to end: a key still being checked at close is saved
+    /// unchecked and the window does not count it as lost; when the vendor then
+    /// refuses it, exactly one failure is queued for the app and the app is told
+    /// once (`WM_APP_SHELL_OPEN_DONE`). Wired to nothing, either nothing would be
+    /// saved or no card would come.
+    #[test]
+    fn a_key_refused_after_the_window_closed_saved_it_is_one_card() {
+        with_open_window(|hwnd, owner| {
+            let _queue = crate::test_locks::lock_shell_queue();
+            let release = gate_check(hwnd, "sk-bad-whole-key");
+            drain_posted(owner, crate::app::WM_APP_SHELL_OPEN_DONE);
+            while queued("OpenAI did not accept the key") > 0 {
+                crate::app::retract_shell_open_failure(&commit::late_refusal_card(0).0);
+            }
+            type_key(hwnd, ID_OPENAI_KEY, "sk-bad-whole-key");
+            drain_posted(owner, crate::app::WM_APP_SETTINGS_SAVE);
+            drain_posted(owner, crate::app::WM_APP_SETTINGS_LEFT);
+            unsafe { SendMessageW(hwnd, WM_CLOSE, None, None) };
+            assert!(take_posted(owner, crate::app::WM_APP_SETTINGS_SAVE).is_some());
+            let left = take_last_posted(owner, crate::app::WM_APP_SETTINGS_LEFT).unwrap();
+            assert_eq!(left.wParam.0, 0);
+            assert_eq!(queued("OpenAI did not accept the key"), 0, "too early");
+            let _ = release.send(());
+            wait_checks(1);
+            assert_eq!(queued("OpenAI did not accept the key"), 1);
+            assert!(take_posted(owner, crate::app::WM_APP_SHELL_OPEN_DONE).is_some());
+            assert!(take_posted(owner, crate::app::WM_APP_SHELL_OPEN_DONE).is_none());
+            crate::app::retract_shell_open_failure(&commit::late_refusal_card(0).0);
+        });
+    }
+
+    /// Key A is out for checking, key B replaces it, the window closes: B is
+    /// saved, and A's refusal (A is not what was saved) raises no card.
+    #[test]
+    fn a_replaced_keys_refusal_is_not_a_late_card() {
+        with_open_window(|hwnd, owner| {
+            let _queue = crate::test_locks::lock_shell_queue();
+            let a = "sk-ant-bad-key";
+            let b = "sk-ant-ok-key";
+            let release_a = gate_check(hwnd, a);
+            let release_b = gate_check(hwnd, b);
+            drain_posted(owner, crate::app::WM_APP_SHELL_OPEN_DONE);
+            type_key(hwnd, ID_ANTHROPIC_KEY, a);
+            type_key(hwnd, ID_ANTHROPIC_KEY, b);
+            drain_posted(owner, crate::app::WM_APP_SETTINGS_SAVE);
+            unsafe { SendMessageW(hwnd, WM_CLOSE, None, None) };
+            assert!(take_posted(owner, crate::app::WM_APP_SETTINGS_SAVE).is_some());
+            let _ = release_a.send(());
+            let _ = release_b.send(());
+            wait_checks(2);
+            assert_eq!(queued("Anthropic did not accept the key"), 0);
+            assert!(take_posted(owner, crate::app::WM_APP_SHELL_OPEN_DONE).is_none());
+        });
+    }
+
+    /// A plain destroy (not the close button) with a check out: nothing saved
+    /// it, so it is counted as unsaved, not dropped silently.
+    #[test]
+    fn a_plain_destroy_with_a_key_check_out_counts_the_key_as_unsaved() {
+        with_open_window(|hwnd, owner| {
+            let release = gate_check(hwnd, "sk-ok-whole-key");
+            type_key(hwnd, ID_OPENAI_KEY, "sk-ok-whole-key");
+            drain_posted(owner, crate::app::WM_APP_SETTINGS_SAVE);
+            drain_posted(owner, crate::app::WM_APP_SETTINGS_LEFT);
+            close_now();
+            assert!(take_posted(owner, crate::app::WM_APP_SETTINGS_SAVE).is_none());
+            let left = take_last_posted(owner, crate::app::WM_APP_SETTINGS_LEFT).unwrap();
+            assert_eq!(left.wParam.0, 1, "the unsaved key is counted");
+            let _ = release.send(());
+        });
+    }
+
+    /// A hand edit shows in every row that is not being typed in, and the row
+    /// being typed in keeps its text.
+    #[test]
+    fn a_hand_edit_shows_in_untouched_rows_but_not_in_the_row_being_typed() {
+        with_window(Config::default(), |hwnd, raw| {
+            let inner = unsafe { &mut *raw };
+            let mut fresh = Config::default();
+            fresh.ui.card_corner = CardCorner::TopRight;
+            fresh.ui.card_seconds = 99;
+            fresh.capture.redact = !Config::default().capture.redact;
+            set_text(get_dlg_item(hwnd, ID_CARD_SECONDS).unwrap(), "5");
+            adopt_file(inner, &fresh);
+            assert_eq!(
+                get_text(get_dlg_item(hwnd, ID_CARD_CORNER).unwrap()),
+                card_corner_label(CardCorner::TopRight)
+            );
+            assert_eq!(
+                checkbox_checked(hwnd, ID_REDACT),
+                fresh.capture.redact,
+                "the checkbox follows the file"
+            );
+            assert_eq!(
+                get_text(get_dlg_item(hwnd, ID_CARD_SECONDS).unwrap()),
+                "5",
+                "typed text is not overwritten"
+            );
+            assert_eq!(inner.original.ui.card_corner, CardCorner::TopRight);
+            assert_eq!(inner.baseline.ui.card_seconds, 99);
+            // Nothing was sent: a refresh never writes.
+            assert_eq!(inner.tracker.writes_in_flight(), 0);
+        });
+    }
+
+    /// While a write is in flight the file is about to change, so what was read
+    /// is not shown.
+    #[test]
+    fn a_re_read_during_a_write_waits_for_the_next_activation() {
+        with_window(Config::default(), |hwnd, raw| {
+            record_sink(raw);
+            pick(hwnd, ID_CARD_CORNER, "Top left");
+            let inner = unsafe { &mut *raw };
+            let mut fresh = Config::default();
+            fresh.ui.card_corner = CardCorner::BottomLeft;
+            *inner.refresh_slot.lock().unwrap() = Some(Refreshed {
+                mtime: None,
+                config: Some(fresh),
+            });
+            take_refresh(inner);
+            assert_eq!(
+                get_text(get_dlg_item(hwnd, ID_CARD_CORNER).unwrap()),
+                card_corner_label(CardCorner::TopLeft)
+            );
+            assert!(inner.file_mtime.is_none(), "the time is not taken");
+        });
+    }
+
+    /// Showing a field puts the control at that value, for every field that has
+    /// a plain control: what a failed write, Undo and a hand edit rely on.
+    #[test]
+    fn show_field_puts_every_plain_control_at_the_value() {
+        use crate::ui::settings_commit::tests::changed;
+        with_window(Config::default(), |_hwnd, raw| {
+            let inner = unsafe { &mut *raw };
+            let base = Config::default();
+            for field in Field::ALL {
+                if field.key_vendor().is_some()
+                    || matches!(field, Field::Autostart | Field::ActiveProvider)
+                {
+                    continue;
+                }
+                let target = changed(field, &base);
+                show_field(inner, field, &target);
+                // The form the commit reads: the staged chords, and the key
+                // mode and press time from their own rows (#393).
+                let form = finalize_config(inner, &read_raw_form(inner));
+                assert!(
+                    !commit::differs(field, &form, &target),
+                    "{field:?} was not shown"
+                );
+            }
+        });
+    }
+
+    /// The old Save and Cancel are gone, the commit arms are wired, and nothing
+    /// that reads or writes the file runs on the window's thread.
+    #[test]
+    fn the_window_has_no_save_and_cancel_and_applies_through_its_arms() {
+        let src = include_str!("settings.rs").replace('\r', "");
+        let code = src.split("#[cfg(test)]\nmod tests {").next().unwrap();
+        assert!(code.contains("fn commit_field("), "the module moved");
+        assert!(!code.contains("ID_SAVE") && !code.contains("ID_CANCEL"));
+        assert!(!code.contains("\"Save\"") && !code.contains("\"Cancel\""));
+        // The arms that apply: the window procedure ends where `handle_command`
+        // starts, so a call elsewhere in the file cannot satisfy the check.
+        let start = code.find("unsafe extern \"system\" fn wndproc").unwrap();
+        let end = code.find("\nfn handle_command(").unwrap();
+        assert!(
+            start < end,
+            "the module was reordered: slice the function by hand"
+        );
+        let wndproc = &code[start..end];
+        assert!(wndproc.len() > 500, "the slice is not the window procedure");
+        for arm in [
+            "commit_focused(inner);",
+            "commit_field(inner, Field::TextScale)",
+            "WM_SETTINGS_WRITE_RESULT =>",
+            "WM_SETTINGS_REFRESH =>",
+            "start_refresh(inner);",
+        ] {
+            assert!(wndproc.contains(arm), "wndproc has no `{arm}`");
+        }
+        assert!(
+            wndproc.contains("TB_ENDTRACK") && wndproc.contains("WM_HSCROLL =>"),
+            "the slider applies on release"
+        );
+        let command_end = code[end..].find("\nfn commit_focused(").unwrap() + end;
+        let command = &code[end..command_end];
+        assert!(command.contains("commit_trigger(id, notify)"));
+        assert!(command.contains("ID_UNDO if notify == BN_CLICKED"));
+        assert!(command.contains("ID_APPLY_FOCUSED => commit_focused(inner)"));
+        // No timer but the one a pending shortcut needs and the "Checking
+        // Ollama" cue (#828, stopped by the result), and no polling.
+        assert_eq!(code.matches("SetTimer(").count(), 2, "a timer was added");
+        assert!(code.contains("fn stop_checking_animation("));
+        // The commit path never touches the file.
+        let a = code.find("fn commit_field(").unwrap();
+        let b = code.find("fn commit_autostart(").unwrap();
+        let commit_src = &code[a..b];
+        for banned in ["std::fs", "save_to", "Config::save", "write_changes"] {
+            assert!(!commit_src.contains(banned), "commit_field uses {banned}");
+        }
+        // The re-read is on a worker, not in the window procedure.
+        let refresh = &code[code.find("fn start_refresh(").unwrap()..];
+        assert!(refresh.contains("thread::Builder::new()"));
     }
 
     /// #871 finding 7: Windows destroys a window whose creation fails after
@@ -13824,8 +19677,8 @@ mod tests {
                 ..Default::default()
             };
             assert!(pre_dispatch(&esc), "Esc in a Settings control is ours");
-            let cancel = take_posted(hwnd, WM_COMMAND).expect("Esc posts Cancel");
-            assert_eq!(cancel.wParam.0 & 0xFFFF, ID_CANCEL as usize);
+            let escape = take_posted(hwnd, WM_COMMAND).expect("Esc posts its command");
+            assert_eq!(escape.wParam.0 & 0xFFFF, ID_ESCAPE as usize);
 
             let foreign = MSG {
                 hwnd: owner,
@@ -13838,8 +19691,11 @@ mod tests {
                 "another window's key passes through"
             );
 
-            // Delivering the Cancel closes it, with no loop of ours involved.
-            unsafe { DispatchMessageW(&cancel) };
+            // Delivering the command asks the window to close (nothing is typed
+            // in a box), and delivering that closes it, with no loop of ours.
+            unsafe { DispatchMessageW(&escape) };
+            let close = take_posted(hwnd, WM_CLOSE).expect("Esc asks the window to close");
+            unsafe { DispatchMessageW(&close) };
             assert!(!unsafe { IsWindow(Some(hwnd)) }.as_bool());
         });
     }
@@ -14078,7 +19934,7 @@ mod tests {
             assert!(get_dlg_item(hwnd, id).is_some(), "Change button {id}");
         }
         let primary = get_dlg_item(hwnd, ID_PRIMARY_LABEL).expect("primary label");
-        assert!(get_text(primary).starts_with("Copilot key: "));
+        assert!(get_text(primary).starts_with("Copilot &key: "));
         let status = get_dlg_item(hwnd, ID_HOTKEY_STATUS).expect("status line");
         assert!(
             !get_text(status).contains("tray menu"),
@@ -14094,7 +19950,7 @@ mod tests {
         set_hotkey_labels(hwnd, &staged);
         assert_eq!(
             get_text(primary),
-            format!("Copilot key: {}", chord_to_string(&staged.primary))
+            format!("Copilot &key: {}", chord_to_string(&staged.primary))
         );
         assert!(get_text(primary).contains("W"));
 
@@ -14298,12 +20154,261 @@ mod tests {
     fn the_pause_shortcut_label_shows_the_staged_chord_or_not_set() {
         let mut hk = Config::default().hotkeys;
         hk.pause = None;
-        assert_eq!(pause_label(&hk.pause), "Pause shortcut: not set");
+        assert_eq!(pause_label(&hk.pause), "Pause s&hortcut: not set");
         let c = chord(b'P' as u32, true, false, true, false);
         hk.pause = Some(c);
         assert_eq!(
             pause_label(&hk.pause),
-            format!("Pause shortcut: {}", chord_to_string(&c))
+            format!("Pause s&hortcut: {}", chord_to_string(&c))
         );
+    }
+
+    // ---- #1105: no registry or file work on the window's thread ----
+
+    thread_local! {
+        static FAKE_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static FAKE_SET_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static FAKE_SETS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    fn fake_is_enabled() -> bool {
+        FAKE_ON.with(|c| c.get())
+    }
+    fn fake_set_enabled(on: bool) -> anyhow::Result<()> {
+        FAKE_SETS.with(|c| c.set(c.get() + 1));
+        if FAKE_SET_FAILS.with(|c| c.get()) {
+            anyhow::bail!("denied");
+        }
+        FAKE_ON.with(|c| c.set(on));
+        Ok(())
+    }
+    fn fake_seams(on: bool, fails: bool) -> AutostartSeams {
+        FAKE_ON.with(|c| c.set(on));
+        FAKE_SET_FAILS.with(|c| c.set(fails));
+        FAKE_SETS.with(|c| c.set(0));
+        AutostartSeams {
+            is_enabled: fake_is_enabled,
+            set_enabled: fake_set_enabled,
+        }
+    }
+
+    fn ans(was: bool, now: bool, failed: bool, changed: bool) -> AutostartAnswer {
+        AutostartAnswer {
+            was,
+            now,
+            failed,
+            changed,
+        }
+    }
+
+    #[test]
+    fn the_autostart_worker_reads_only_when_asked_to_read() {
+        let a = run_autostart(AutostartJob::Read, fake_seams(true, false));
+        assert!(a.now && !a.failed && !a.changed);
+        assert_eq!(FAKE_SETS.with(|c| c.get()), 0, "a read wrote");
+    }
+
+    #[test]
+    fn the_autostart_worker_skips_a_write_that_changes_nothing() {
+        let a = run_autostart(AutostartJob::Set(true), fake_seams(true, false));
+        assert!(a.now && !a.failed && !a.changed);
+        assert_eq!(FAKE_SETS.with(|c| c.get()), 0);
+    }
+
+    #[test]
+    fn the_autostart_worker_reports_a_change_and_the_new_state() {
+        let a = run_autostart(AutostartJob::Set(true), fake_seams(false, false));
+        assert!(!a.was && a.now && a.changed && !a.failed);
+        let a = run_autostart(AutostartJob::Undo(false), fake_seams(true, false));
+        assert!(a.was && !a.now && a.changed && !a.failed);
+    }
+
+    #[test]
+    fn a_refused_autostart_write_reports_the_real_state_for_the_checkbox() {
+        let a = run_autostart(AutostartJob::Set(true), fake_seams(false, true));
+        assert!(a.failed && !a.changed);
+        assert!(!a.now, "the box must go back to what the registry holds");
+    }
+
+    #[test]
+    fn the_autostart_answer_decides_the_status_line() {
+        let ok = ans(false, true, false, true);
+        let bad = ans(false, false, true, false);
+        let same = ans(true, true, false, false);
+        let set = AutostartJob::Set(true);
+        assert_eq!(
+            autostart_verdict(set, &ok),
+            AutostartVerdict::Saved { was: false }
+        );
+        assert_eq!(
+            autostart_verdict(AutostartJob::Undo(false), &ok),
+            AutostartVerdict::Undone
+        );
+        assert_eq!(autostart_verdict(set, &bad), AutostartVerdict::Failed);
+        assert_eq!(
+            autostart_verdict(AutostartJob::Undo(true), &bad),
+            AutostartVerdict::Failed
+        );
+        assert_eq!(autostart_verdict(set, &same), AutostartVerdict::Quiet);
+        assert_eq!(
+            autostart_verdict(AutostartJob::Read, &ok),
+            AutostartVerdict::Quiet
+        );
+        assert_eq!(
+            autostart_verdict(AutostartJob::Read, &bad),
+            AutostartVerdict::Quiet
+        );
+    }
+
+    #[test]
+    fn only_a_click_is_queued_behind_a_running_autostart_job() {
+        assert!(queued_when_busy(AutostartJob::Set(true)));
+        assert!(
+            !queued_when_busy(AutostartJob::Read),
+            "a read would commit the placeholder"
+        );
+        assert!(!queued_when_busy(AutostartJob::Undo(true)));
+    }
+
+    #[test]
+    fn a_coalesced_read_does_not_ask_for_a_second_job() {
+        with_window(Config::default(), |_hwnd, raw| {
+            let inner = unsafe { &mut *raw };
+            inner.autostart_busy = true;
+            start_autostart(inner, AutostartJob::Read);
+            assert!(!inner.autostart_again);
+            start_autostart(inner, AutostartJob::Set(true));
+            assert!(inner.autostart_again);
+        });
+    }
+
+    #[test]
+    fn the_open_time_read_replaces_the_baseline_only_when_it_applies() {
+        with_window(Config::default(), |_hwnd, raw| {
+            let inner = unsafe { &mut *raw };
+            let mut file = Config::default();
+            file.ui.card_seconds = 77;
+            let mtime = Some(std::time::SystemTime::UNIX_EPOCH);
+            *inner.open_slot.lock().unwrap() = Some(Opened {
+                baseline: Some(file.clone()),
+                mtime,
+            });
+            inner.wrote = true;
+            take_open_read(inner);
+            assert_ne!(inner.baseline.ui.card_seconds, 77, "a write came first");
+            assert!(inner.file_mtime.is_none());
+            inner.wrote = false;
+            *inner.open_slot.lock().unwrap() = Some(Opened {
+                baseline: Some(file),
+                mtime,
+            });
+            take_open_read(inner);
+            assert_eq!(inner.baseline.ui.card_seconds, 77);
+            assert_eq!(inner.file_mtime, mtime);
+        });
+    }
+
+    #[test]
+    fn the_open_time_read_is_taken_only_while_it_is_still_true() {
+        assert!(open_read_applies(false, 0, false, false));
+        assert!(
+            !open_read_applies(true, 0, false, false),
+            "a write has moved the baseline"
+        );
+        assert!(!open_read_applies(false, 1, false, false));
+        assert!(
+            !open_read_applies(false, 0, true, false),
+            "a refresh already read the file"
+        );
+        assert!(!open_read_applies(false, 0, false, true), "closing");
+    }
+
+    #[test]
+    fn a_finished_autostart_job_updates_the_box_status_and_undo() {
+        with_window(Config::default(), |hwnd, raw| {
+            let inner = unsafe { &mut *raw };
+            let box_ = get_dlg_item(hwnd, ID_AUTOSTART).unwrap();
+            set_checkbox(box_, true);
+            inner.autostart_busy = true;
+            *inner.autostart_slot.lock().unwrap() = Some(AutostartDone {
+                job: AutostartJob::Set(true),
+                answer: ans(false, false, true, false),
+            });
+            take_autostart(inner);
+            assert!(
+                !checkbox_checked(hwnd, ID_AUTOSTART),
+                "a failure reverts the box"
+            );
+            assert!(!inner.autostart_busy);
+            assert!(status_is(
+                hwnd,
+                &commit::failed_line(Field::Autostart.label(), AUTOSTART_FAILED)
+            ));
+            inner.autostart_busy = true;
+            *inner.autostart_slot.lock().unwrap() = Some(AutostartDone {
+                job: AutostartJob::Set(true),
+                answer: ans(false, true, false, true),
+            });
+            take_autostart(inner);
+            assert!(checkbox_checked(hwnd, ID_AUTOSTART));
+            assert!(inner.tracker.undo.is_some(), "a saved change offers Undo");
+        });
+    }
+
+    /// Only a worker, or a seam a worker calls, touches the registry or the file.
+    #[test]
+    fn nothing_on_the_ui_thread_touches_the_registry_or_the_file() {
+        let src = include_str!("settings.rs").replace('\r', "");
+        let code = src.split("#[cfg(test)]\nmod tests {").next().unwrap();
+        let lines: Vec<&str> = code.lines().collect();
+        let allowed = [
+            "fn start_refresh(",
+            "fn read_file_config(",
+            "fn start_open_read(",
+            "fn start_autostart(",
+            "const REAL: AutostartSeams",
+        ];
+        let mut found = 0;
+        for (i, line) in lines.iter().enumerate() {
+            if line.trim_start().starts_with("//") {
+                continue;
+            }
+            for banned in [
+                "crate::autostart::",
+                "file_baseline(",
+                "file_mtime(",
+                "read_to_string(",
+                "std::fs::",
+            ] {
+                if !line.contains(banned) {
+                    continue;
+                }
+                found += 1;
+                let owner = lines[..=i]
+                    .iter()
+                    .rev()
+                    .find(|l| {
+                        let t = l.trim_start();
+                        t.starts_with("fn ")
+                            || t.starts_with("pub fn ")
+                            || t.starts_with("unsafe fn ")
+                            || t.starts_with("const REAL")
+                    })
+                    .copied()
+                    .unwrap_or("");
+                assert!(
+                    allowed.iter().any(|a| owner.contains(a)),
+                    "`{banned}` on line {} is in `{}`, which runs on the window's thread",
+                    i + 1,
+                    owner.trim()
+                );
+            }
+        }
+        assert!(
+            found >= 4,
+            "the scan found only {found} candidates: it checks nothing"
+        );
+        for arm in ["WM_SETTINGS_AUTOSTART =>", "WM_SETTINGS_OPENED =>"] {
+            assert!(code.contains(arm), "no `{arm}` arm");
+        }
     }
 }

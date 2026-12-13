@@ -26,8 +26,8 @@ use anyhow::{anyhow, Context, Result};
 use serde_json::Value;
 
 use crate::connectors::{
-    cleanup_stale_ics_files, escape_text, fold_line, generate_uid, sanitize_filename, temp_dir_for,
-    Opener, ShellOpener,
+    cleanup_stale_ics_files, escape_text, fold_line, generate_uid, is_hidden_format,
+    sanitize_filename, temp_dir_for, Opener, ShellOpener,
 };
 use crate::ui::confirm::Confirmed;
 
@@ -176,22 +176,6 @@ fn split_name(name: &str, org: &str) -> (String, String, String, String) {
     }
 }
 
-/// True for the format characters that reorder or hide text (bidi overrides,
-/// isolates, marks and zero-width or invisible operators). The joiners ZWJ
-/// and ZWNJ are not in it: scripts need them.
-fn is_hidden_format(c: char) -> bool {
-    matches!(
-        c,
-        '\u{200b}'
-            | '\u{200e}'
-            | '\u{200f}'
-            | '\u{061c}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{2069}'
-    )
-}
-
 /// The vCard 3.0 text for `contact`, CRLF line endings, folded. `uid` is the
 /// card's `UID`.
 pub fn render_vcard(contact: &Contact, uid: &str) -> String {
@@ -321,7 +305,7 @@ impl<O: Opener> Executor for ContactAddExecutor<O> {
         // Same honesty as the calendar: undo can only remove the file this
         // wrote, not a contact the address book made from it.
         let summary = format!(
-            "Saved \"{who}\" as a contact card at {}{opened_note}. Undo removes this file; removing the contact from your address book is a manual step.",
+            "Saved \"{who}\" as a contact card at {}{opened_note}. The undo only removes this file; removing the contact from your address book is a manual step.",
             path.display()
         );
         Ok(Undo::recording(summary, move || {
@@ -694,6 +678,12 @@ mod tests {
         assert!(undo.summary.contains("Jane Q. Smith"), "{}", undo.summary);
         assert!(!undo.summary.contains('\u{2014}'));
         assert!(undo.is_restorable());
+        assert!(
+            undo.summary_with_hint().contains(super::super::UNDO_HINT)
+                && !undo.summary.contains("tray menu"),
+            "{}",
+            undo.summary
+        );
 
         undo.undo().unwrap();
         assert!(!path.exists(), "undo removes the file");

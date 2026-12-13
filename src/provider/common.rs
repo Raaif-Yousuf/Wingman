@@ -187,6 +187,7 @@ pub(crate) struct RawResponse {
 /// reached the vendor -- and, for a billed completion API, was almost
 /// certainly already processed/charged -- so a failure reading the body
 /// after that point must never be treated the same as "never connected".
+#[derive(Debug)]
 pub(crate) enum TransportError {
     /// DNS, connect, TLS, or send failed -- no response was ever received.
     /// Safe to retry per [`RetryPolicy`].
@@ -197,21 +198,60 @@ pub(crate) enum TransportError {
     /// fresh attempt -- it surfaces immediately, naming the status that was
     /// received, so the card is honest about what's known to have happened.
     BodyReadFailed { status: u16, error: String },
-    /// #727: the request timed out somewhere after the connection was made,
-    /// so the vendor may have received it and may already have billed it.
+    /// #727, #1267: the request failed somewhere after the connection was
+    /// made (a timeout, reset, early EOF or protocol error), so the vendor may have received it and may already have billed it.
     /// Never retried: a second send could be a second charge.
     TimedOut(String),
 }
 
-/// #727: true when this send failure proves nothing reached the vendor, so a
-/// retry cannot bill twice. Only a DNS or connect timeout qualifies; any
-/// other timeout (global, send, waiting for the response) may have come
-/// after the request was delivered. Non-timeout failures (refused, TLS,
-/// unknown host) happen before the body is sent and stay retryable.
+/// #727, #1267: true only when this send failure proves nothing reached the
+/// vendor, so a retry cannot bill twice. An allow-list: a DNS or connect
+/// timeout, an unknown host, a failed connect or TLS setup, a proxy connect
+/// failure, and an `Io` error whose kind can only come from connecting
+/// (refused, address unavailable; the `HostUnreachable` kinds need Rust 1.83
+/// and `rust-version` is 1.80, so they stay non-retried). Everything else is not retried: a reset, a broken
+/// pipe, an early EOF, a protocol error or any other timeout can happen after
+/// the body was written.
 fn is_provably_unsent(e: &ureq::Error) -> bool {
+    use std::io::ErrorKind;
     match e {
         ureq::Error::Timeout(t) => matches!(t, ureq::Timeout::Resolve | ureq::Timeout::Connect),
-        _ => true,
+        ureq::Error::HostNotFound
+        | ureq::Error::ConnectionFailed
+        | ureq::Error::ConnectProxyFailed(_)
+        | ureq::Error::Tls(_)
+        | ureq::Error::TlsRequired => true,
+        ureq::Error::Io(io) => matches!(
+            io.kind(),
+            ErrorKind::ConnectionRefused | ErrorKind::AddrNotAvailable
+        ),
+        _ => false,
+    }
+}
+
+/// #1157: the HTTP agent for one request. `ureq` 3 reads `HTTPS_PROXY`,
+/// `HTTP_PROXY` and `ALL_PROXY` by default and has no loopback bypass, so a
+/// local Ollama call (prompt plus screenshot) would go to the proxy unless
+/// `NO_PROXY` happened to list it. A loopback address never uses a proxy; any
+/// other address keeps the environment's proxy settings.
+pub(crate) fn agent_for(url: &str) -> ureq::Agent {
+    agent_with_base(url, ureq::Agent::config_builder())
+}
+
+/// [`agent_for`] over a given base config (the seam the tests use to put a proxy
+/// in place without touching the process environment).
+fn agent_with_base(
+    url: &str,
+    base: ureq::config::ConfigBuilder<ureq::typestate::AgentScope>,
+) -> ureq::Agent {
+    // #1265: never follow a redirect. ureq keeps custom headers (the API
+    // key) on a redirect, and the guards only saw the first URL. A 3xx comes
+    // back as a plain response and `http_error` turns it into a card.
+    let base = base.max_redirects(0).max_redirects_will_error(false);
+    if crate::usage::is_loopback_url(url) {
+        ureq::Agent::new_with_config(base.proxy(None).build())
+    } else {
+        ureq::Agent::new_with_config(base.build())
     }
 }
 
@@ -238,7 +278,7 @@ impl Transport for UreqTransport {
         timeout: Duration,
     ) -> std::result::Result<RawResponse, TransportError> {
         crate::ui_thread::blocking_call("post_json");
-        let mut builder = ureq::post(url);
+        let mut builder = agent_for(url).post(url);
         for (name, value) in headers {
             builder = builder.header(*name, *value);
         }
@@ -575,6 +615,37 @@ pub(crate) fn failure_kind(status: u16, body: &str) -> Option<&'static str> {
     }
 }
 
+/// The status of a non-2xx answer, kept on the error so a caller can tell a
+/// refused key (401) from a vendor having a bad day (#876). It shows the same
+/// text the wrapped error did.
+#[derive(Debug)]
+pub(crate) struct HttpStatus {
+    pub status: u16,
+    text: String,
+}
+
+impl HttpStatus {
+    pub(crate) fn wrap(error: anyhow::Error, status: u16) -> anyhow::Error {
+        // A decline stops the chain and is recognised by its own type (#942):
+        // it stays what it is.
+        if error.downcast_ref::<super::Declined>().is_some() {
+            return error;
+        }
+        anyhow::Error::new(HttpStatus {
+            status,
+            text: format!("{error:#}"),
+        })
+    }
+}
+
+impl std::fmt::Display for HttpStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for HttpStatus {}
+
 /// The truncated-body error text shared by every non-2xx branch except 429
 /// (which gets its own message naming the retry delay, see
 /// `rate_limited_error`).
@@ -587,11 +658,58 @@ pub(crate) fn http_error(tag: &str, status: u16, body: &str) -> anyhow::Error {
             return super::blocked_error(tag, code);
         }
     }
+    if (300..400).contains(&status) {
+        return anyhow!(
+            "{tag}: HTTP {status}: the endpoint redirected. Wingman does not follow redirects, so check the base URL"
+        );
+    }
     let truncated = redact_and_truncate(body);
     match failure_kind(status, body) {
         Some(kind) => anyhow!("{tag}: HTTP {status} ({kind}): {truncated}"),
         None => anyhow!("{tag}: HTTP {status}: {truncated}"),
     }
+}
+
+/// #1285: the error a 2xx body carries in place of a completion, if any.
+///
+/// Some gateways answer 200 with `{"error":{...}}`, Anthropic and Gemini put
+/// the same shape in their error bodies, and the Responses API reports a
+/// `status: "failed"` run through its `error` object. Only a non-empty object
+/// or string counts: `"error": null` (a normal Responses success) and any
+/// other shape are not an error. The text goes through [`http_error`], so it
+/// is redacted, cut by chars and kind-tagged like a non-2xx answer; the status
+/// is `error.code` when numeric (a number or numeric string in 400..=599),
+/// else a `(200)` marker that says the reply was an HTTP 200. A stringly
+/// `insufficient_quota` code is read as the 429 it names. No retry: this runs
+/// after the transport returned, so there is no `Retry-After` and the vendor's
+/// answer is final; the fallback chain still moves to the next provider. Pure.
+pub(crate) fn error_in_ok_body(tag: &str, value: &Value) -> Option<anyhow::Error> {
+    let error = value.get("error")?;
+    // Re-wrapped under `error` so `failure_kind` reads it like a real body.
+    let text = match error {
+        Value::Object(o) if !o.is_empty() => json!({ "error": error }).to_string(),
+        Value::String(s) if !s.trim().is_empty() => {
+            json!({ "error": { "message": s } }).to_string()
+        }
+        _ => return None,
+    };
+    let code = error.get("code");
+    let from_code = code
+        .and_then(|c| match c {
+            Value::Number(n) => n.as_u64(),
+            Value::String(s) => s.trim().parse::<u64>().ok(),
+            _ => None,
+        })
+        .filter(|c| (400..=599).contains(c))
+        .map(|c| c as u16);
+    let status = from_code.or_else(|| failure_kind(429, &text).map(|_| 429));
+    Some(match status {
+        Some(status) => HttpStatus::wrap(http_error(tag, status, &text), status),
+        None => anyhow!(
+            "{tag}: HTTP 200 with an error: {}",
+            redact_and_truncate(&text)
+        ),
+    })
 }
 
 /// #253: the one place network-derived text becomes user-facing text.
@@ -741,16 +859,20 @@ pub(crate) fn post_json_with(
             // as a fresh attempt; surfaces immediately, naming the status
             // that was received so the card is honest about what's known.
             Err(TransportError::BodyReadFailed { status, error }) => {
+                count_unconfirmed(tag, url, body);
                 return Err(anyhow!(
-                    "{tag}: HTTP {status} received, then failed reading the response body: {}",
+                    "{tag}: HTTP {status} received, then failed reading the response body{}: {}",
+                    billed_note(tag, url),
                     redact_detail(&error)
                 ));
             }
             // #727: the request may have arrived and been billed; a second
             // send could charge again, so this surfaces as a card at once.
             Err(TransportError::TimedOut(e)) => {
+                count_unconfirmed(tag, url, body);
                 return Err(anyhow!(
-                    "{tag}: the request timed out and was not sent again, in case it was already processed: {}",
+                    "{tag}: the connection failed after the request may have been sent, so it was not sent again{}: {}",
+                    billed_note(tag, url),
                     redact_detail(&e)
                 ));
             }
@@ -820,6 +942,30 @@ pub(crate) fn post_json_with(
     }
 }
 
+/// #1284: counts a request that failed after it may have been sent, once.
+fn count_unconfirmed(tag: &str, url: &str, request: &Value) {
+    let model = egress::model_from(url, request);
+    crate::usage::record_unconfirmed(tag, url, model.as_deref());
+}
+
+/// #1284: the egress row's note that the failed request was counted.
+fn egress_counted_note(tag: &str, url: &str) -> &'static str {
+    if crate::usage::can_be_billed(tag, url) {
+        " (counted as one unpriced request)"
+    } else {
+        ""
+    }
+}
+
+/// #1284: the card text for a paid request that failed after it was sent.
+fn billed_note(tag: &str, url: &str) -> &'static str {
+    if crate::usage::can_be_billed(tag, url) {
+        " (it may have been billed and was counted in today's spend)"
+    } else {
+        ""
+    }
+}
+
 /// #487: what a successful response cost, for its egress row.
 fn success_cost(tag: &str, url: &str, request: &Value, response: &str) -> Option<f64> {
     let model = egress::model_from(url, request);
@@ -881,7 +1027,10 @@ fn log_attempt(
             bytes_sent,
             0,
             egress::Outcome::Failure,
-            Some(&format!("timed out: {e}")),
+            Some(&format!(
+                "failed after send: {e}{}",
+                egress_counted_note(tag, url)
+            )),
         ),
         Err(TransportError::BodyReadFailed { status, error }) => egress::build_entry(
             tag,
@@ -891,7 +1040,10 @@ fn log_attempt(
             bytes_sent,
             0,
             egress::Outcome::Failure,
-            Some(&format!("HTTP {status} then body read failed: {error}")),
+            Some(&format!(
+                "HTTP {status} then body read failed: {error}{}",
+                egress_counted_note(tag, url)
+            )),
         ),
     };
     record_entry(entry, redactions);
@@ -1031,7 +1183,8 @@ pub(crate) fn get_text_with_timeout(url: &str, timeout: Duration, tag: &str) -> 
     crate::ui_thread::blocking_call(tag);
     offline_guard(url)?;
 
-    let response = ureq::get(url)
+    let response = agent_for(url)
+        .get(url)
         .config()
         .http_status_as_error(false)
         .timeout_global(Some(timeout))
@@ -1094,7 +1247,10 @@ pub(crate) fn get_json_with_headers(
     // `e` was redacted by `get_with_headers_raw` already.
     let resp = result.map_err(|e| anyhow!("{tag}: transport error: {}", e))?;
     if !(200..300).contains(&resp.status) {
-        return Err(http_error(tag, resp.status, &resp.body));
+        return Err(HttpStatus::wrap(
+            http_error(tag, resp.status, &resp.body),
+            resp.status,
+        ));
     }
     Ok(resp.body)
 }
@@ -1107,7 +1263,7 @@ fn get_with_headers_raw(
     timeout: Duration,
 ) -> std::result::Result<RawResponse, String> {
     crate::ui_thread::blocking_call("get_with_headers");
-    let mut builder = ureq::get(url);
+    let mut builder = agent_for(url).get(url);
     for (name, value) in headers {
         builder = builder.header(*name, *value);
     }
@@ -1310,7 +1466,8 @@ fn post_json_read_body_ureq<T>(
     tag: &str,
     read: impl FnOnce(&mut dyn std::io::Read) -> Result<T>,
 ) -> Result<T> {
-    let mut response = ureq::post(url)
+    let mut response = agent_for(url)
+        .post(url)
         .config()
         .http_status_as_error(false)
         .timeout_connect(Some(connect_timeout))
@@ -1451,7 +1608,7 @@ pub(crate) fn post_json_with_connect_timeout(
         return Err(call_deadline_error(tag));
     };
 
-    let mut builder = ureq::post(url);
+    let mut builder = agent_for(url).post(url);
     for (name, value) in headers {
         builder = builder.header(*name, *value);
     }
@@ -2113,7 +2270,7 @@ mod tests {
             .filter_map(|&i| {
                 let end = code[i..].find("\n}\n").map_or(code.len(), |e| i + e + 3);
                 let f = &code[i..end];
-                (f.contains("ureq::post(") || f.contains("TcpStream::connect")).then_some(f)
+                (f.contains(".post(url)") || f.contains("TcpStream::connect")).then_some(f)
             })
             .collect();
         assert!(
@@ -2344,8 +2501,99 @@ mod tests {
         assert_eq!(transport.call_count(), 1);
         assert!(sleeper.recorded().is_empty());
         let text = err.to_string();
-        assert!(text.contains("timed out"), "{text}");
+        assert!(text.contains("not sent again"), "{text}");
+        assert!(text.contains("timeout: global"), "{text}");
         assert!(!text.contains('\u{2014}'), "{text}");
+    }
+
+    // -- #1284: a request that failed after it may have been sent is billed
+    // by the vendor, so it counts once toward today's spend -----------------
+
+    fn run_url(
+        url: &str,
+        transport: &ScriptedTransport,
+    ) -> (
+        Result<String>,
+        crate::usage::DayTotal,
+        crate::usage::DayTotal,
+    ) {
+        let _u = crate::usage::lock_usage_test();
+        let before = crate::usage::day_total_today_for_test();
+        let sleeper = RecordingSleeper::new();
+        let clock = FixedClock(0);
+        let policy = RetryPolicy::default();
+        let env = RetryEnv {
+            transport,
+            sleeper: &sleeper,
+            clock: &clock,
+            policy: &policy,
+        };
+        let result = post_json_with(
+            &env,
+            url,
+            &[],
+            json!({"model": "no-such-priced-model"}),
+            Duration::from_secs(1),
+            "anthropic",
+        );
+        (result, before, crate::usage::day_total_today_for_test())
+    }
+
+    #[test]
+    fn a_timeout_after_send_counts_one_unpriced_cloud_request() {
+        let _g = network_guard();
+        let t = ScriptedTransport::new(vec![timed_out("timeout: global"), ok("done")]);
+        let (res, before, after) = run_url("https://example.invalid/", &t);
+        let text = res.unwrap_err().to_string();
+        assert!(text.contains("may have been billed"), "{text}");
+        assert!(!text.contains('\u{2014}'), "{text}");
+        assert_eq!(t.call_count(), 1);
+        assert_eq!(after.requests, before.requests + 1, "counted once");
+        assert_eq!(after.unpriced, before.unpriced + 1, "as unpriced");
+    }
+
+    #[test]
+    fn a_body_read_failure_counts_one_unpriced_cloud_request() {
+        let _g = network_guard();
+        let t = ScriptedTransport::new(vec![body_read_failed(200, "reset")]);
+        let (res, before, after) = run_url("https://example.invalid/", &t);
+        let text = res.unwrap_err().to_string();
+        assert!(text.contains("may have been billed"), "{text}");
+        assert_eq!(after.requests, before.requests + 1, "counted once");
+        assert_eq!(after.unpriced, before.unpriced + 1, "as unpriced");
+    }
+
+    #[test]
+    fn a_loopback_failure_after_send_counts_nothing() {
+        let _g = network_guard();
+        let t = ScriptedTransport::new(vec![timed_out("timeout: global")]);
+        let (res, before, after) = run_url("http://127.0.0.1:11434/api/chat", &t);
+        assert!(res.is_err());
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn a_failure_before_any_send_counts_nothing() {
+        let _g = network_guard();
+        let t = ScriptedTransport::new(vec![
+            no_response("refused"),
+            no_response("refused"),
+            no_response("refused"),
+            no_response("refused"),
+        ]);
+        let (res, before, after) = run_url("https://example.invalid/", &t);
+        assert!(res.is_err());
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn a_retried_unsent_request_is_counted_once_when_it_then_times_out() {
+        let _g = network_guard();
+        let t = ScriptedTransport::new(vec![no_response("refused"), timed_out("reset")]);
+        let (res, before, after) = run_url("https://example.invalid/", &t);
+        assert!(res.is_err());
+        assert_eq!(t.call_count(), 2);
+        assert_eq!(after.requests, before.requests + 1);
     }
 
     #[test]
@@ -2372,8 +2620,69 @@ mod tests {
         assert!(!is_provably_unsent(&ureq::Error::Timeout(
             Timeout::SendBody
         )));
-        // Any non-timeout failure keeps the existing behaviour (retryable).
         assert!(is_provably_unsent(&ureq::Error::HostNotFound));
+        assert!(is_provably_unsent(&ureq::Error::ConnectionFailed));
+        assert!(is_provably_unsent(&ureq::Error::Tls("handshake")));
+    }
+
+    #[test]
+    fn an_io_or_protocol_failure_after_connect_is_not_provably_unsent() {
+        // #1267: a reset or a truncated reply can come after the body was
+        // written, so a retry could bill twice.
+        use std::io::{Error, ErrorKind};
+        for kind in [
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::BrokenPipe,
+            ErrorKind::UnexpectedEof,
+            ErrorKind::TimedOut,
+        ] {
+            assert!(
+                !is_provably_unsent(&ureq::Error::Io(Error::from(kind))),
+                "{kind:?}"
+            );
+        }
+        assert!(!is_provably_unsent(&ureq::Error::TooManyRedirects));
+        // Refused or unreachable happens at connect, before any byte is sent.
+        assert!(is_provably_unsent(&ureq::Error::Io(Error::from(
+            ErrorKind::ConnectionRefused
+        ))));
+    }
+
+    #[test]
+    fn the_real_transport_does_not_retry_a_dropped_connection() {
+        // Server accepts, reads, and closes with no reply: not provably unsent.
+        let _g = network_guard();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = std::io::Read::read(&mut s, &mut buf);
+        });
+        let result = UreqTransport.post_json(&url, &[], &json!({}), Duration::from_secs(5));
+        server.join().unwrap();
+        let Err(TransportError::TimedOut(detail)) = result else {
+            panic!("a dropped connection must not be retried");
+        };
+        // The card text is built around this detail; it must not call a drop
+        // a timeout, and the card wording itself no longer says "timed out".
+        assert!(!detail.to_lowercase().contains("timed out"), "{detail}");
+        assert!(!detail.to_lowercase().contains("timeout"), "{detail}");
+    }
+
+    #[test]
+    fn the_real_transport_still_retries_a_refused_connection() {
+        let _g = network_guard();
+        // Bind, take the port, drop: a tiny race if another process grabs it
+        // before the connect, which would only make this test fail loudly.
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let url = format!("http://127.0.0.1:{port}/");
+        let result = UreqTransport.post_json(&url, &[], &json!({}), Duration::from_secs(5));
+        assert!(matches!(result, Err(TransportError::NoResponse(_))));
     }
 
     #[test]
@@ -2801,6 +3110,53 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Reads one whole HTTP request (headers, then `Content-Length` bytes of
+    /// body) so a test server never closes with unread data. On Windows that
+    /// close sends a reset, and the client can see it before the reply (#1326).
+    fn read_whole_request(s: &mut std::net::TcpStream) {
+        use std::io::Read;
+        let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut req = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            if let Some(end) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&req[..end]).to_ascii_lowercase();
+                let want = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if req.len() >= end + 4 + want {
+                    return;
+                }
+            }
+            match s.read(&mut buf) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => req.extend_from_slice(&buf[..n]),
+            }
+        }
+    }
+
+    #[test]
+    fn read_whole_request_waits_for_the_body() {
+        use std::io::Write;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let client = std::thread::spawn(move || {
+            let mut c = std::net::TcpStream::connect(addr).unwrap();
+            c.write_all(b"POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\n")
+                .unwrap();
+            c.flush().unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+            c.write_all(b"hello").unwrap();
+        });
+        let (mut s, _) = l.accept().unwrap();
+        let started = std::time::Instant::now();
+        read_whole_request(&mut s);
+        assert!(started.elapsed() >= Duration::from_millis(150));
+        client.join().unwrap();
+    }
+
     /// Both process-wide gates `post_json_with` consults, taken together in
     /// one fixed order, by every test in this module that can reach it.
     ///
@@ -3019,6 +3375,205 @@ mod tests {
             assert_eq!(transport.call_count(), 1, "mode {mode:?}");
         }
         crate::mode::set_current(crate::mode::Mode::Auto);
+    }
+
+    /// #1157: a loopback request never goes through an env proxy.
+    #[test]
+    fn agent_for_loopback_has_no_proxy() {
+        for url in [
+            "http://127.0.0.1:11434/api/chat",
+            "http://127.1.2.3:8080/x",
+            "http://[::1]:11434/api/tags",
+            "http://localhost:1234/v1/models",
+        ] {
+            assert!(agent_for(url).config().proxy().is_none(), "{url}");
+        }
+        // Remote keeps whatever the default agent resolved from the env.
+        assert_eq!(
+            agent_for("https://api.example.com/v1").config().proxy(),
+            ureq::Agent::new_with_defaults().config().proxy()
+        );
+    }
+
+    /// #1157, end to end: with a proxy configured at a port nobody listens on,
+    /// a request to a local server still arrives, and one to any other
+    /// address still takes the proxy. The proxy is put in place through the
+    /// config, not the environment, so parallel tests are not affected.
+    #[test]
+    fn loopback_request_ignores_a_dead_proxy_and_a_remote_one_does_not() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            read_whole_request(&mut s);
+            let _ =
+                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        });
+        // Port 9 (discard) on loopback is closed on a normal machine.
+        let dead_proxy = || {
+            ureq::Agent::config_builder()
+                .proxy(Some(ureq::Proxy::new("http://127.0.0.1:9").unwrap()))
+        };
+        let url = format!("http://127.0.0.1:{port}/");
+        let mut response = agent_with_base(&url, dead_proxy())
+            .get(&url)
+            .call()
+            .expect("loopback call must not use the proxy");
+        assert_eq!(response.body_mut().read_to_string().unwrap(), "ok");
+        server.join().unwrap();
+
+        // A remote address keeps the proxy: the dead proxy makes it fail.
+        let remote = "http://192.0.2.1:80/";
+        let err = agent_with_base(remote, dead_proxy()).get(remote).call();
+        assert!(err.is_err(), "a remote call must go through the proxy");
+    }
+    /// #1265: a 3xx from the endpoint is never followed, so the key header
+    /// never reaches the `Location` host. The second server must see no
+    /// connection and the caller must get the 302 as a plain response.
+    #[test]
+    fn a_redirect_is_not_followed_and_the_key_header_goes_nowhere() {
+        use std::io::Write;
+        let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        other.set_nonblocking(true).unwrap();
+        let other_port = other.local_addr().unwrap().port();
+        let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let first_port = first.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = first.accept().unwrap();
+            read_whole_request(&mut s);
+            let reply = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{other_port}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = s.write_all(reply.as_bytes());
+        });
+        let url = format!("http://127.0.0.1:{first_port}/v1/messages");
+        let raw = UreqTransport
+            .post_json(
+                &url,
+                &[("x-api-key", "sk-test")],
+                &serde_json::json!({"a": 1}),
+                Duration::from_secs(5),
+            )
+            .unwrap_or_else(|e| panic!("a 302 is a response, not a transport error: {e:?}"));
+        server.join().unwrap();
+        assert_eq!(raw.status, 302);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            other.accept().is_err(),
+            "the redirect target must receive no connection"
+        );
+    }
+
+    /// #1265: a 3xx ends in a card that says the endpoint redirected.
+    #[test]
+    fn a_redirect_status_reads_as_a_redirect_in_the_error_text() {
+        for status in [301u16, 302, 303, 307, 308] {
+            let text = http_error("openai", status, "").to_string();
+            assert!(
+                text.contains("redirected") && text.contains(&status.to_string()),
+                "{text}"
+            );
+            assert!(!text.contains('\u{2014}'), "{text}");
+        }
+        assert!(!http_error("openai", 500, "")
+            .to_string()
+            .contains("redirected"));
+    }
+
+    /// #1265: the only place a `ureq` agent is built is `agent_with_base`,
+    /// and it turns redirects off. A second builder would skip that.
+    #[test]
+    fn agent_with_base_is_the_only_agent_builder_and_disables_redirects() {
+        let whole = include_str!("common.rs").replace('\r', "");
+        let code = whole.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+        assert_eq!(code.matches("ureq::Agent::new_with_config(").count(), 2);
+        assert_eq!(code.matches("new_with_defaults").count(), 0);
+        assert_eq!(code.matches("ureq::Agent::config_builder()").count(), 1);
+        assert_eq!(
+            agent_for("https://api.example.com/")
+                .config()
+                .max_redirects(),
+            0
+        );
+        assert_eq!(agent_for("http://127.0.0.1:1/").config().max_redirects(), 0);
+    }
+
+    /// #1265: outside `provider/common.rs` (the shared builder) and
+    /// `inputs/web_page.rs` (follows and re-checks each hop itself, on
+    /// purpose), no non-test code in `src/` may build a `ureq` agent or
+    /// call a bare `ureq::post`/`get`, which follow redirects by default.
+    #[test]
+    fn no_other_file_builds_a_ureq_agent_that_follows_redirects() {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut files,
+        );
+        assert!(files.len() > 20, "the scan found too few files");
+        let banned = [
+            "ureq::get(",
+            "ureq::post(",
+            "ureq::put(",
+            "ureq::delete(",
+            "ureq::head(",
+            "ureq::patch(",
+            "ureq::request(",
+            "ureq::agent(",
+            "Agent::new_with",
+            "Agent::with_parts",
+            "config_builder(",
+        ];
+        let mut scanned_oauth = false;
+        for path in files {
+            let name = path.to_string_lossy().replace('\\', "/");
+            if name.ends_with("provider/common.rs") || name.ends_with("inputs/web_page.rs") {
+                continue;
+            }
+            scanned_oauth |= name.ends_with("connectors/oauth.rs");
+            let whole = std::fs::read_to_string(&path).unwrap().replace('\r', "");
+            let code = whole
+                .split(
+                    "
+#[cfg(test)]",
+                )
+                .next()
+                .unwrap();
+            for line in code.lines().filter(|l| !l.trim_start().starts_with("//")) {
+                for bad in banned {
+                    assert!(
+                        !line.contains(bad),
+                        "{name}: `{bad}` builds an agent that follows redirects; use provider::common::agent_for"
+                    );
+                }
+            }
+        }
+        assert!(scanned_oauth, "the scan never reached connectors/oauth.rs");
+    }
+
+    /// #1157: every `ureq` send in this file must be built from
+    /// [`agent_for`], or a new call site silently skips the loopback bypass.
+    #[test]
+    fn every_ureq_send_in_common_uses_agent_for() {
+        let whole = include_str!("common.rs").replace('\r', "");
+        let code = whole.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+        assert!(
+            code.matches("agent_for(url)").count() >= 4,
+            "the scan found too few agent_for call sites"
+        );
+        for bare in ["ureq::post(", "ureq::get(", "ureq::put(", "ureq::request("] {
+            assert!(!code.contains(bare), "{bare} bypasses agent_for");
+        }
     }
 
     /// #19: the guard lives entirely in this file. A provider that called
@@ -4006,6 +4561,21 @@ mod tests {
                 "{name}: {err:#}"
             );
         }
+    }
+
+    /// #876: the model-list GET keeps the status of a refusal on its error, which
+    /// is how Settings tells a refused key (401) from a vendor having a bad day.
+    /// Without the wrap in `get_json_with_headers` the downcast finds nothing.
+    #[test]
+    fn a_model_list_refusal_carries_its_http_status() {
+        let _g = network_guard();
+        let t = Duration::from_secs(3);
+        let err = get_json_with_headers(&status_server(401, "{}"), &[], t, "test")
+            .expect_err("a 401 is an error");
+        assert_eq!(
+            err.downcast_ref::<HttpStatus>().map(|h| h.status),
+            Some(401)
+        );
     }
 
     /// #941: the vendor's own error type and code survive redaction on the

@@ -13,8 +13,9 @@ use crate::ui::theme::{accent_fill, read_accent_shades, Theme};
 use windows::Win32::Foundation::{COLORREF, RECT};
 use windows::Win32::Graphics::Gdi::{
     CreateSolidBrush, DeleteObject, FillRect, GetSysColor, SelectObject, SetBkMode, SetTextColor,
-    COLOR_BTNFACE, COLOR_BTNTEXT, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, DT_CENTER,
-    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HFONT, HGDIOBJ, TRANSPARENT,
+    COLOR_BTNFACE, COLOR_BTNTEXT, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT,
+    DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HFONT,
+    HGDIOBJ, TRANSPARENT,
 };
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::Controls::DRAWITEMSTRUCT;
@@ -144,6 +145,11 @@ pub(crate) fn state_from(item_state: u32, hovered: bool) -> State {
     }
 }
 
+/// How far a secondary button's fill moves toward its text colour when hot and
+/// when pressed, in percent. Settings' combo arrow button shares them.
+pub(crate) const SECONDARY_HOVER_PCT: u32 = 8;
+pub(crate) const SECONDARY_PRESSED_PCT: u32 = 16;
+
 /// The pure decision: colors for a role in a state on a surface, honoring
 /// the system accent, and the system colors outright in high contrast mode.
 pub(crate) fn look(
@@ -184,8 +190,8 @@ pub(crate) fn look(
         Role::Secondary => {
             let fill = match state {
                 State::Normal | State::Disabled => surface.bg,
-                State::Hover => blend(surface.bg, surface.text, 8),
-                State::Pressed => blend(surface.bg, surface.text, 16),
+                State::Hover => blend(surface.bg, surface.text, SECONDARY_HOVER_PCT),
+                State::Pressed => blend(surface.bg, surface.text, SECONDARY_PRESSED_PCT),
             };
             let text = if state == State::Disabled {
                 surface.hint
@@ -309,12 +315,7 @@ pub(crate) unsafe fn draw(
     // Through the shared guard: `DrawTextW` with an empty buffer crashes the
     // process (see `ui::text`), and the options card (#307) draws its own
     // label and passes no text here.
-    crate::ui::text::draw_text_line(
-        hdc,
-        text,
-        rc,
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    );
+    crate::ui::text::draw_text_line(hdc, text, rc, label_flags());
 
     if dis.itemState.0 & ODS_FOCUS != 0 && dis.itemState.0 & ODS_NOFOCUSRECT == 0 {
         let inset = ring + 2;
@@ -329,7 +330,7 @@ pub(crate) unsafe fn draw(
             ring_rect,
             corner.max(2) / 2,
             None,
-            Some((look.focus, ring.max(1))),
+            Some((look.focus, focus_ring_thickness(ring))),
             look.smooth,
         );
     }
@@ -337,14 +338,39 @@ pub(crate) unsafe fn draw(
     SelectObject(hdc, old_font);
 }
 
+/// The focus ring is 2 px at 100% like Windows 11's, twice the border width at
+/// any scale (#817). Never thinner than the border, so a zero never vanishes.
+fn focus_ring_thickness(ring: i32) -> i32 {
+    (ring * 2).max(2)
+}
+
 /// Maps a `DRAWITEMSTRUCT` to the state to draw, given the hover flag.
+/// How a button label is drawn: centred on one line, with an ellipsis when it
+/// is wider than the button (a long label used to clip on both sides, #782).
+fn label_flags() -> DRAW_TEXT_FORMAT {
+    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS
+}
+
 pub(crate) fn state_of(dis: &DRAWITEMSTRUCT, hovered: bool) -> State {
     state_from(dis.itemState.0, hovered)
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_focus_ring_is_twice_the_border_width() {
+        assert_eq!(super::focus_ring_thickness(1), 2);
+        assert_eq!(super::focus_ring_thickness(2), 4);
+        assert_eq!(super::focus_ring_thickness(0), 2);
+    }
+
     use super::*;
+
+    #[test]
+    fn label_flags_ellipsize_a_long_label() {
+        assert!(label_flags().0 & DT_END_ELLIPSIS.0 != 0);
+        assert!(label_flags().0 & DT_SINGLELINE.0 != 0);
+    }
 
     const BG: u32 = 0x00FA_FAFA;
     const SURFACE: Surface = Surface {

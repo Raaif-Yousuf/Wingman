@@ -18,12 +18,14 @@ pub mod explain_error;
 pub mod explain_screen;
 pub mod extract_text;
 pub mod fill_form;
+pub mod fix_spelling;
 pub mod generic_answer;
 pub mod generic_inputs;
 pub mod generic_replace;
 pub mod jargon;
 pub mod knowledge_answer;
 pub mod link_summary;
+pub mod overlay_debug;
 pub mod page_summary;
 pub mod read_qr;
 pub mod receipt;
@@ -169,6 +171,48 @@ pub struct Action {
     /// its `group`, via `disabled_groups`) is explicitly turned off.
     #[serde(default = "default_enabled")]
     pub enabled: bool,
+    /// #809: where the result goes. `card` (the default, so every existing
+    /// action is unchanged) or `overlay`: marks drawn beside the text on
+    /// screen, with a summary card.
+    #[serde(default, skip_serializing_if = "Output::is_card")]
+    pub output: Output,
+    /// #809: the name of a built-in detector over the OCR text, which marks
+    /// the screen with no model and no network. Only built-in actions carry
+    /// one: a user `actions.toml` entry cannot name a detector.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detector: Option<String>,
+}
+
+/// Where an action's result goes (#809).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Output {
+    /// The result card, as every action did before the overlay.
+    #[default]
+    Card,
+    /// Marks drawn on screen beside the text they are about, plus a summary
+    /// card that repeats them as text.
+    Overlay,
+}
+
+impl Output {
+    fn is_card(&self) -> bool {
+        *self == Output::Card
+    }
+}
+
+impl Action {
+    /// The built-in detector this action runs, when it is a model-free
+    /// overlay action: `output = "overlay"` with a `detector` and no prompt.
+    /// `None` for everything else, so a card action never takes this path.
+    pub fn overlay_detector(&self) -> Option<&str> {
+        if self.output != Output::Overlay || !self.prompt.trim().is_empty() {
+            return None;
+        }
+        self.detector
+            .as_deref()
+            .filter(|d| crate::overlay::detect::is_known(d))
+    }
 }
 
 fn default_enabled() -> bool {
@@ -238,6 +282,11 @@ impl ActionOverride {
             hotkey: self.hotkey,
             rate_difficulty: self.rate_difficulty.unwrap_or(false),
             enabled: self.enabled.unwrap_or(true),
+            // A user entry cannot opt into an overlay or name a detector:
+            // the generic list that would let it arrives with the model
+            // overlays, and a detector is built-in only.
+            output: Output::Card,
+            detector: None,
             id,
         })
     }
@@ -390,6 +439,11 @@ pub const READ_QR_ACTION_ID: &str = "read-qr-code";
 ///   second Look/Propose/Confirm/Do action, and the first whose "Do" step
 ///   writes text into an arbitrary UIA-editable control (`replace_text`)
 ///   instead of opening a generated file.
+/// - `"fix-spelling-grammar"` (#1274, `fix_spelling::builtin_action`): proposal
+///   `text_review`, executor `replace_text`. Fixes spelling, grammar and
+///   punctuation in the focused text box (else the selection), never tone, for
+///   any text, not only email. A box it cannot write to gets the fixed text on
+///   the clipboard instead.
 /// - `"fill-this-form"` (#40, `fill_form::builtin_action`): proposal
 ///   `form_fill`, executor `fill_form` (#33, already shipped). See
 ///   `actions::fill_form`'s own module doc comment for the two-stage
@@ -431,6 +485,9 @@ pub const READ_QR_ACTION_ID: &str = "read-qr-code";
 ///   `rewrite_tone::builtin_actions`): proposal `text_answer`, executor
 ///   `replace_text`. Rewrite the selection in a fixed tone, confirmed on a
 ///   card, then written over the selection like "Translate selection".
+/// - `"simplify-text"` (#1278, `rewrite_tone::builtin_actions`): the same
+///   shape, right after the tones. Plain words, short sentences, every
+///   number, name and date kept, and a note when meaning cannot be kept.
 /// - `"resolve-relative-dates"` (#336, `relative_dates::builtin_action`):
 ///   model-free. Finds phrases like "next Tuesday" or "in 3 days" in the
 ///   selection (else on screen) and lists the date each works out to
@@ -461,6 +518,8 @@ pub fn builtin_actions() -> Vec<Action> {
             prefer: Prefer::default(),
             hotkey: None,
             rate_difficulty: false,
+            output: crate::actions::Output::Card,
+            detector: None,
             enabled: true,
         },
         Action {
@@ -475,6 +534,8 @@ pub fn builtin_actions() -> Vec<Action> {
             prefer: Prefer::default(),
             hotkey: None,
             rate_difficulty: false,
+            output: crate::actions::Output::Card,
+            detector: None,
             enabled: true,
         },
         Action {
@@ -489,11 +550,14 @@ pub fn builtin_actions() -> Vec<Action> {
             prefer: Prefer::default(),
             hotkey: None,
             rate_difficulty: false,
+            output: crate::actions::Output::Card,
+            detector: None,
             enabled: true,
         },
         page_summary::builtin_action(),
         calendar::builtin_action(),
         review_email::builtin_action(),
+        fix_spelling::builtin_action(),
         fill_form::builtin_action(),
         action_items::builtin_action(),
         table::builtin_action(),
@@ -515,6 +579,18 @@ pub fn builtin_actions() -> Vec<Action> {
     actions.extend(code_actions::builtin_actions());
     actions.extend(rewrite_tone::builtin_actions());
     actions
+}
+
+/// The built-ins the loader merges user entries over: [`builtin_actions`], plus the
+/// overlay's debug caller (#809) in debug builds. It is kept out of
+/// [`builtin_actions`] itself so the committed `actions.example.toml`, which
+/// lists that function's actions, is the same in every build.
+fn loadable_builtins() -> Vec<Action> {
+    #[allow(unused_mut)]
+    let mut builtins = builtin_actions();
+    #[cfg(debug_assertions)]
+    builtins.push(overlay_debug::builtin_action());
+    builtins
 }
 
 /// Replaces each built-in whose `id` a user action matches (wholesale -- the
@@ -702,7 +778,7 @@ pub fn load_actions_report_from(user_path: &Path) -> Result<LoadReport> {
         UserActionsFile::default()
     };
 
-    let builtins = builtin_actions();
+    let builtins = loadable_builtins();
     let mut report = LoadReport::default();
     let mut entries = Vec::new();
     let mut seen_ids: Vec<&str> = Vec::new();
@@ -912,6 +988,7 @@ mod tests {
             "summarize-page",
             "add-to-calendar",
             "review-this-email",
+            "fix-spelling-grammar",
             "fill-this-form",
             "action-items-checklist",
         ] {
@@ -1186,6 +1263,8 @@ not_a_real_field = true
             prefer: Prefer::default(),
             hotkey: None,
             rate_difficulty: false,
+            output: crate::actions::Output::Card,
+            detector: None,
             enabled: true,
         };
         let merged = merge_actions(builtin_actions(), vec![user_action]);
@@ -1275,7 +1354,7 @@ not_a_real_field = true
         let path = scratch_path("missing");
         assert!(!path.exists());
         let resolved = load_actions_from(&path).expect("a missing file is not an error");
-        assert_eq!(resolved.len(), builtin_actions().len());
+        assert_eq!(resolved.len(), loadable_builtins().len());
         let default = resolved
             .iter()
             .find(|r| r.action.id == DEFAULT_ACTION_ID)

@@ -333,7 +333,9 @@ pub fn is_loopback_url(base_url: &str) -> bool {
     } else {
         host_port.split(':').next().unwrap_or("")
     };
+    // One trailing dot is the same name ("localhost.").
     let host = host.to_ascii_lowercase();
+    let host = host.strip_suffix('.').unwrap_or(&host);
     host == "localhost"
         || host == "::1"
         || host.strip_prefix("127.").is_some_and(|r| {
@@ -458,6 +460,35 @@ pub fn format_tooltip_part(day: &DayTotal) -> Option<String> {
         String::new()
     };
     Some(format!("{amount} today{tail}"))
+}
+
+/// Whether a request to `url` through provider `tag` can be billed, so a
+/// failure after it was sent still counts (#1284). Same loopback test as
+/// [`response_cost`].
+pub fn can_be_billed(tag: &str, url: &str) -> bool {
+    !is_loopback_url(url) && !tag.starts_with("ollama")
+}
+
+/// Counts one request that failed after it may have reached the vendor
+/// (a timeout, a reset, a body that never finished). The vendor may well have
+/// finished and billed it, so it is counted as one unpriced request, the same
+/// flat guess a response with no usage block gets. Local endpoints count
+/// nothing. Called once per failed send, never for an unsent retry (#1284).
+pub fn record_unconfirmed(tag: &str, url: &str, model: Option<&str>) {
+    if can_be_billed(tag, url) {
+        record(tag, model.unwrap_or(""), false, None);
+    }
+}
+
+/// Today's saved total, for another module's tests (they hold
+/// [`lock_usage_test`] so a before/after difference is exact).
+#[cfg(test)]
+pub(crate) fn day_total_today_for_test() -> DayTotal {
+    crate::store::global()
+        .unwrap()
+        .day_total(&local_date_today())
+        .unwrap()
+        .unwrap_or_default()
 }
 
 /// Today's date in local time, `YYYY-MM-DD`.
@@ -776,11 +807,12 @@ pub fn tally(
     result
 }
 
-/// The tooltip fragment for today, read from the store. Runs on the UI
-/// thread, so it never opens the store (#1010): before the start-up open has
-/// finished there is no spend part, and the next refresh shows it.
+/// The tooltip fragment for today, read from the store. Runs on a worker
+/// thread only (#1181), never the UI thread: it may wait for the start-up open
+/// and may touch the file (#1010), so the result is never `None` just because
+/// the store was still opening.
 pub fn tooltip_part() -> Option<String> {
-    let store = crate::store::global_if_ready()?.ok()?;
+    let store = crate::store::global().ok()?;
     let day = store.day_total(&local_date_today()).ok()??;
     format_tooltip_part(&day)
 }
@@ -1117,6 +1149,7 @@ mod tests {
             "https://LOCALHOST/v1",
             "http://[::1]:8080/v1",
             "http://user:pw@127.0.0.5/v1",
+            "http://localhost.:11434/api/chat",
         ] {
             assert!(is_loopback_url(url), "{url}");
         }

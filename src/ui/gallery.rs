@@ -9,8 +9,10 @@
 //! wired-to-nothing manual check described in the PR, not by `cargo test`).
 
 use std::path::PathBuf;
+#[cfg(any(test, debug_assertions))]
+use std::time::Duration;
 
-/// Parsed `--ui-gallery [--screenshot <dir>] [--theme <name>] [--dpi <percent>]
+/// Parsed `--ui-gallery [--screenshot <dir> | --out <dir>] [--theme <name>] [--dpi <percent>]
 /// [--matrix]` invocation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GalleryArgs {
@@ -28,6 +30,32 @@ pub struct GalleryArgs {
     /// (`tray-menu`, `card-options`), so one surface can be looked at without
     /// rendering the whole gallery.
     pub only: Option<String>,
+    /// Flags after `--ui-gallery` that the gallery does not know (#1270). The
+    /// driver refuses to run with any, so a mistyped flag cannot fall into the
+    /// interactive window and wait for a person.
+    pub unknown: Vec<String>,
+}
+
+/// The error for flags the gallery does not know (#1270).
+#[cfg(any(test, debug_assertions))]
+pub fn unknown_flags_message(unknown: &[String]) -> String {
+    format!(
+        "unknown argument {} after --ui-gallery; known flags: --screenshot <dir> (or --out <dir>), --theme <name>, --dpi <percent>, --matrix, --only <prefix>",
+        unknown.join(", ")
+    )
+}
+
+/// How long a screenshot run may go without finishing a picture before it is
+/// given up as hung (#1270). A real shot takes about 1.5 s (MEASURED
+/// 2026-11-01: 24 tray shots in 33 s), so this never fires on a healthy run.
+#[cfg(any(test, debug_assertions))]
+pub const STALL_LIMIT: Duration = Duration::from_secs(30);
+
+/// Whether no picture has finished for `limit`: `last_ms` and `now_ms` are
+/// milliseconds on one clock.
+#[cfg(any(test, debug_assertions))]
+pub fn is_stalled(last_ms: u64, now_ms: u64, limit: Duration) -> bool {
+    now_ms.saturating_sub(last_ms) >= limit.as_millis() as u64
 }
 
 /// The themes `--matrix` renders, by their `--theme` names.
@@ -50,7 +78,7 @@ pub fn dpi_from_arg(value: &str) -> Option<u32> {
 }
 
 /// The display scale in percent a DPI is, rounded: 144 is 150.
-#[cfg(any(test, debug_assertions))]
+#[cfg(test)]
 pub fn scale_percent(dpi: u32) -> u32 {
     (dpi * 100 + 48) / 96
 }
@@ -61,25 +89,6 @@ pub fn scale_percent(dpi: u32) -> u32 {
 #[cfg(any(test, debug_assertions))]
 pub fn matrix_filename(state_name: &str, theme_name: &str, percent: u32) -> String {
     format!("{state_name}--{theme_name}--{percent}.png")
-}
-
-/// Whether a state can be drawn under a simulated theme and DPI. The card
-/// states, the palette, the region overlay and the tray menu can. Settings
-/// follows the DPI only (see [`follows_dpi_only`]).
-#[cfg(any(test, debug_assertions))]
-pub fn follows_variants(state: GalleryState) -> bool {
-    use GalleryState::*;
-    !matches!(
-        state,
-        SettingsGeneral
-            | SettingsModels
-            | SettingsModelsClaude
-            | SettingsModelsMoreProviders
-            | SettingsPrivacy
-            | SettingsActions
-            | SettingsAdvanced
-            | SettingsAdvancedPromptOpen
-    )
 }
 
 /// Whether a state is captured by sending `WM_PRINT` instead of calling
@@ -121,25 +130,6 @@ pub fn d2d_filename(gdi: &std::path::Path) -> PathBuf {
     gdi.with_file_name(format!("{stem}--d2d.png"))
 }
 
-/// Whether a state follows `--dpi` but not `--theme`: Settings can be laid out
-/// at a simulated scale, but it has no forced theme yet (issue #662), so
-/// `--matrix` draws it once per scale as `<state>--system--<percent>.png`.
-#[cfg(any(test, debug_assertions))]
-pub fn follows_dpi_only(state: GalleryState) -> bool {
-    use GalleryState::*;
-    matches!(
-        state,
-        SettingsGeneral
-            | SettingsModels
-            | SettingsModelsClaude
-            | SettingsModelsMoreProviders
-            | SettingsPrivacy
-            | SettingsActions
-            | SettingsAdvanced
-            | SettingsAdvancedPromptOpen
-    )
-}
-
 /// The theme a `--theme` value names: `light`, `dark` or `high-contrast`
 /// (Windows' high contrast black). `None` for anything else.
 #[cfg(any(test, debug_assertions))]
@@ -154,8 +144,11 @@ pub fn theme_from_arg(name: &str) -> Option<crate::ui::theme::Theme> {
 }
 
 /// Recognizes `--ui-gallery` (optionally followed anywhere later by
-/// `--screenshot <dir>`, `--theme <name>`, `--dpi <percent>` and `--matrix`) among `args` (normally `std::env::args().skip(1)`
-/// collected by the caller). Returns `None` when `--ui-gallery` is absent.
+/// `--screenshot <dir>` (or `--out <dir>`), `--theme <name>`, `--dpi <percent>`,
+/// `--only <prefix>` and `--matrix`) among `args` (normally
+/// `std::env::args().skip(1)` collected by the caller). Returns `None` when
+/// `--ui-gallery` is absent. Any other `--flag` after it lands in `unknown`,
+/// which the driver turns into an error (#1270).
 /// `--screenshot` with no following value is treated as if `--screenshot`
 /// were absent (documented, not an error): the gallery still runs
 /// interactively rather than aborting on a typo.
@@ -168,9 +161,11 @@ pub fn parse_gallery_args(args: &[String]) -> Option<GalleryArgs> {
     let mut dpi = None;
     let mut matrix = false;
     let mut only = None;
+    let mut unknown = Vec::new();
+    let mut seen_gallery = false;
     let mut iter = args.iter();
     while let Some(a) = iter.next() {
-        if a == "--screenshot" {
+        if a == "--screenshot" || a == "--out" {
             if let Some(dir) = iter.next() {
                 screenshot_dir = Some(PathBuf::from(dir));
             }
@@ -188,6 +183,10 @@ pub fn parse_gallery_args(args: &[String]) -> Option<GalleryArgs> {
             if let Some(prefix) = iter.next() {
                 only = Some(prefix.clone());
             }
+        } else if a == "--ui-gallery" {
+            seen_gallery = true;
+        } else if seen_gallery {
+            unknown.push(a.clone());
         }
     }
     Some(GalleryArgs {
@@ -196,6 +195,7 @@ pub fn parse_gallery_args(args: &[String]) -> Option<GalleryArgs> {
         dpi,
         matrix,
         only,
+        unknown,
     })
 }
 
@@ -231,6 +231,12 @@ pub enum GalleryState {
     /// Issue #354.
     CardPendingStillWorking,
     CardPreviewCalendar,
+    /// #818: the preview's "Do it" button as with the pointer over it, held
+    /// down, and with keyboard focus; and the Edit outline button hovered.
+    CardPreviewDoItHover,
+    CardPreviewDoItPressed,
+    CardPreviewDoItFocused,
+    CardPreviewEditHover,
     CardPreviewFormLongLabels,
     /// The preview's title line replaced by an error message, drawn in the
     /// error colour (a number field holding text).
@@ -243,6 +249,9 @@ pub enum GalleryState {
     /// Issue #307: four options with long labels and a long summary, and
     /// option 1 drawn as the default (the key runs it).
     CardOptionsDefaultLong,
+    /// #828: the confirm button with a label far wider than the button, for
+    /// the end ellipsis.
+    CardPreviewLongButton,
     /// Issue #307: no model is set up, so the static list of actions that
     /// need none.
     CardOptionsNoModel,
@@ -277,9 +286,39 @@ pub enum GalleryState {
     SettingsAdvanced,
     /// The same with the prompt open.
     SettingsAdvancedPromptOpen,
+    /// #875: the General page with "Saved: Card corner" and Undo in the footer.
+    SettingsSaved,
+    /// #875: a number that does not parse, on the status line.
+    SettingsInvalid,
+    /// #875: a write that failed, on the status line.
+    SettingsNotSaved,
+    /// #876: the Models page while a typed key is being checked.
+    SettingsKeyChecking,
+    /// #876: the Models page after a vendor refused a typed key.
+    SettingsKeyRejected,
+    /// #1109: the General page with the mouse over the Card corner combo.
+    SettingsComboHover,
+    /// #1125: the General page with the Card corner list dropped open, the
+    /// list pasted in from its own window.
+    SettingsComboOpen,
+    /// #582: the General page with the Start with Windows checkbox ticked and
+    /// holding the keyboard focus, to see the box, tick and focus frame together.
+    SettingsCheckFocus,
+    /// #582: the General page with the Text scale trackbar holding the keyboard
+    /// focus (cue showing) and moved off its default, to see the rail, the
+    /// thumb and the focus mark together.
+    SettingsTrackFocus,
+    /// #1246: the Models page with every provider shown and the body scrolled
+    /// to its end, to see the scrolled thumb, the dark scrollbar and the lower
+    /// rows.
+    SettingsModelsScrolled,
     /// Issue #580: the region-select overlay over a synthetic backdrop, with a
     /// selection staged.
     RegionOverlay,
+    /// #809: the in-place overlay over a fixture page: three notes, one of
+    /// them flipped below its text and one spanning a line break. Drawn
+    /// straight to a PNG (no window), so a screenshot run only.
+    OverlayNotes,
     /// #825: the real tray menu, drawn from fixture data.
     TrayMenu,
     /// #825: the same with a row selected and its submenu open.
@@ -306,11 +345,16 @@ pub fn gallery_states() -> Vec<GalleryState> {
         CardPendingAskingModelLong,
         CardPendingStillWorking,
         CardPreviewCalendar,
+        CardPreviewDoItHover,
+        CardPreviewDoItPressed,
+        CardPreviewDoItFocused,
+        CardPreviewEditHover,
         CardPreviewFormLongLabels,
         CardPreviewError,
         CardOptionsLooking,
         CardOptionsReady,
         CardOptionsDefaultLong,
+        CardPreviewLongButton,
         CardOptionsNoModel,
         CardSetupNoModel,
         CardSetupOllamaDown,
@@ -331,7 +375,18 @@ pub fn gallery_states() -> Vec<GalleryState> {
         SettingsActions,
         SettingsAdvanced,
         SettingsAdvancedPromptOpen,
+        SettingsSaved,
+        SettingsInvalid,
+        SettingsNotSaved,
+        SettingsKeyChecking,
+        SettingsKeyRejected,
+        SettingsComboHover,
+        SettingsComboOpen,
+        SettingsCheckFocus,
+        SettingsTrackFocus,
+        SettingsModelsScrolled,
         RegionOverlay,
+        OverlayNotes,
         TrayMenu,
         TrayMenuSubmenu,
     ]
@@ -358,11 +413,16 @@ pub fn state_name(state: GalleryState) -> &'static str {
         CardPendingAskingModelLong => "card-pending-asking-model-long",
         CardPendingStillWorking => "card-pending-still-working",
         CardPreviewCalendar => "card-preview-calendar",
+        CardPreviewDoItHover => "card-preview-doit-hover",
+        CardPreviewDoItPressed => "card-preview-doit-pressed",
+        CardPreviewDoItFocused => "card-preview-doit-focused",
+        CardPreviewEditHover => "card-preview-edit-hover",
         CardPreviewFormLongLabels => "card-preview-form-long-labels",
         CardPreviewError => "card-preview-error",
         CardOptionsLooking => "card-options-looking",
         CardOptionsReady => "card-options-ready",
         CardOptionsDefaultLong => "card-options-default-long",
+        CardPreviewLongButton => "card-preview-long-button",
         CardOptionsNoModel => "card-options-no-model",
         CardSetupNoModel => "card-setup-no-model",
         CardSetupOllamaDown => "card-setup-ollama-down",
@@ -383,7 +443,18 @@ pub fn state_name(state: GalleryState) -> &'static str {
         SettingsActions => "settings-actions",
         SettingsAdvanced => "settings-advanced",
         SettingsAdvancedPromptOpen => "settings-advanced-prompt-open",
+        SettingsSaved => "settings-saved",
+        SettingsInvalid => "settings-invalid",
+        SettingsNotSaved => "settings-not-saved",
+        SettingsKeyChecking => "settings-key-checking",
+        SettingsKeyRejected => "settings-key-rejected",
+        SettingsComboHover => "settings-combo-hover",
+        SettingsComboOpen => "settings-combo-open",
+        SettingsCheckFocus => "settings-check-focus",
+        SettingsTrackFocus => "settings-track-focus",
+        SettingsModelsScrolled => "settings-models-scrolled",
         RegionOverlay => "region-overlay",
+        OverlayNotes => "overlay-notes",
         TrayMenu => "tray-menu",
         TrayMenuSubmenu => "tray-menu-submenu",
     }
@@ -435,11 +506,55 @@ mod driver {
         MSG, PM_REMOVE, WM_KEYDOWN, WM_PRINT,
     };
 
+    /// Milliseconds since the watchdog started at which the last picture
+    /// finished.
+    static LAST_PROGRESS_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static WATCHDOG_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+    fn watchdog_now_ms() -> u64 {
+        WATCHDOG_START
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_millis() as u64
+    }
+
+    /// Call after each finished picture: restarts the stall clock.
+    fn mark_progress() {
+        LAST_PROGRESS_MS.store(watchdog_now_ms(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Ends the process with exit code 1 if no picture finishes for
+    /// [`STALL_LIMIT`]. A modal loop that is never dismissed (a menu, a drop
+    /// list) cannot be interrupted from the thread that runs it, so a thread
+    /// that does not pump messages is the one that can end the run. This is
+    /// debug-only gallery code, so a check once a second is acceptable here
+    /// (the no-polling rule is about the shipped tray).
+    fn start_watchdog() {
+        mark_progress();
+        std::thread::spawn(|| loop {
+            std::thread::sleep(Duration::from_secs(1));
+            let last = LAST_PROGRESS_MS.load(std::sync::atomic::Ordering::Relaxed);
+            if is_stalled(last, watchdog_now_ms(), STALL_LIMIT) {
+                eprintln!(
+                    "Wingman: --ui-gallery finished no picture for {} s; giving up",
+                    STALL_LIMIT.as_secs()
+                );
+                std::process::exit(1);
+            }
+        });
+    }
+
     /// Runs the gallery. With `args.screenshot_dir` set, drives every state
     /// non-interactively, screenshots it, and exits; otherwise shows the
     /// first state and lets Left/Right step through the rest until the
     /// window closes.
     pub fn run_gallery(args: GalleryArgs) -> anyhow::Result<()> {
+        // Before any window: a mistyped flag must end the run, not open the
+        // interactive gallery and wait for a person (#1270).
+        anyhow::ensure!(
+            args.unknown.is_empty(),
+            unknown_flags_message(&args.unknown)
+        );
         unsafe {
             let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
                 windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -471,33 +586,15 @@ mod driver {
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("--matrix needs --screenshot <dir>"))?;
             std::fs::create_dir_all(dir)?;
+            start_watchdog();
             for state in &states {
-                if follows_variants(*state) {
-                    for theme_name in MATRIX_THEMES {
-                        for percent in MATRIX_SCALES {
-                            let variant = Variant {
-                                theme: theme_from_arg(theme_name),
-                                dpi: dpi_from_arg(&percent.to_string()),
-                            };
-                            let name = matrix_filename(state_name(*state), theme_name, percent);
-                            shoot(
-                                &mut card,
-                                &mut palette,
-                                &mut settings,
-                                &mut region,
-                                variant,
-                                *state,
-                                &dir.join(name),
-                            )?;
-                        }
-                    }
-                } else if follows_dpi_only(*state) {
+                for theme_name in MATRIX_THEMES {
                     for percent in MATRIX_SCALES {
                         let variant = Variant {
-                            theme: None,
+                            theme: theme_from_arg(theme_name),
                             dpi: dpi_from_arg(&percent.to_string()),
                         };
-                        let name = matrix_filename(state_name(*state), "system", percent);
+                        let name = matrix_filename(state_name(*state), theme_name, percent);
                         shoot(
                             &mut card,
                             &mut palette,
@@ -507,34 +604,8 @@ mod driver {
                             *state,
                             &dir.join(name),
                         )?;
+                        mark_progress();
                     }
-                } else {
-                    // Tray menus and the like: once, at the monitor's own DPI,
-                    // named for the DPI the window really had.
-                    let variant = Variant::default();
-                    let path = dir.join("pending.png");
-                    let named = shoot(
-                        &mut card,
-                        &mut palette,
-                        &mut settings,
-                        &mut region,
-                        variant,
-                        *state,
-                        &path,
-                    )
-                    .and_then(|hwnd| {
-                        let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) };
-                        // 0 means the window is gone: a "0" file would lie.
-                        anyhow::ensure!(dpi > 0, "no DPI for the {} window", state_name(*state));
-                        let name =
-                            matrix_filename(state_name(*state), "system", scale_percent(dpi));
-                        std::fs::rename(&path, dir.join(name))?;
-                        Ok(())
-                    });
-                    if named.is_err() {
-                        let _ = std::fs::remove_file(&path);
-                    }
-                    named?;
                 }
             }
             std::process::exit(0);
@@ -554,6 +625,7 @@ mod driver {
 
         if let Some(dir) = &args.screenshot_dir {
             std::fs::create_dir_all(dir)?;
+            start_watchdog();
             for state in &states {
                 let path = dir.join(screenshot_filename(state_name(*state)));
                 shoot(
@@ -565,6 +637,7 @@ mod driver {
                     *state,
                     &path,
                 )?;
+                mark_progress();
             }
             std::process::exit(0);
         }
@@ -615,8 +688,7 @@ mod driver {
     }
 
     /// The theme and DPI a state is drawn under. `None` follows the system.
-    /// Applies to the card states and the region overlay (see
-    /// [`follows_variants`]).
+    /// Every state is drawn under a variant in the matrix.
     #[derive(Debug, Clone, Copy, Default)]
     struct Variant {
         theme: Option<crate::ui::theme::Theme>,
@@ -645,7 +717,14 @@ mod driver {
         path: &std::path::Path,
     ) -> anyhow::Result<HWND> {
         apply_variant(card, palette, variant);
-        if matches!(
+        if state == GalleryState::OverlayNotes {
+            // No window: the overlay is a layered window, which `PrintWindow`
+            // renders black (#626). Its picture is the frame it would show.
+            card.hide();
+            palette.hide();
+            crate::ui::overlay::gallery_png(variant.theme, variant.dpi.unwrap_or(96), path)?;
+            return Ok(card.hwnd());
+        } else if matches!(
             state,
             GalleryState::TrayMenu | GalleryState::TrayMenuSubmenu
         ) {
@@ -663,6 +742,16 @@ mod driver {
             // cursor, which clears the hover set above: set it again so the
             // picture does not depend on where the cursor happens to be.
             palette.set_hover_for_test(Some(2));
+        }
+        if state == GalleryState::SettingsComboOpen {
+            // The drop list is a popup window of its own, so the picture of
+            // Settings does not hold it: print it too and paste it in (#1125).
+            let list = settings
+                .as_ref()
+                .and_then(|w| w.combo_list_hwnd(crate::ui::settings::CARD_CORNER_COMBO))
+                .ok_or_else(|| anyhow::anyhow!("the Card corner list did not open"))?;
+            print_window_with_list_png(hwnd, list, path)?;
+            return Ok(hwnd);
         }
         print_window_png(hwnd, path, prints_with_wm_print(state))?;
         if draws_with_direct2d(state) {
@@ -781,12 +870,30 @@ mod driver {
         .collect()
     }
 
+    /// The catalogue name the gallery shows under a row (the app takes it from
+    /// the catalogue by id, #937). Ids the gallery makes up get a plain name.
+    fn gallery_action_name(id: &str) -> String {
+        match id {
+            "review-this-email" => "Review this email",
+            "rewrite-tone" => "Rewrite the tone",
+            "translate" => "Translate",
+            "explain-screen" => "Explain this screen",
+            "chart-table" => "Turn a table on screen into a chart with a long catalogue name",
+            "extract-text" => "Copy text from screen",
+            "read-qr" => "Read QR code",
+            "calculate-selection" => "Calculate selection",
+            _ => "",
+        }
+        .to_string()
+    }
+
     /// The options card's rows from `(id, label)` pairs.
     fn option_rows(rows: &[(&str, &str)]) -> Vec<crate::ui::card::OptionRow> {
         rows.iter()
             .map(|(id, label)| crate::ui::card::OptionRow {
                 id: (*id).to_string(),
                 label: (*label).to_string(),
+                action: gallery_action_name(id),
             })
             .collect()
     }
@@ -845,7 +952,10 @@ mod driver {
         match state {
             GalleryState::SettingsModels
             | GalleryState::SettingsModelsClaude
-            | GalleryState::SettingsModelsMoreProviders => Page::Models,
+            | GalleryState::SettingsModelsMoreProviders
+            | GalleryState::SettingsModelsScrolled
+            | GalleryState::SettingsKeyChecking
+            | GalleryState::SettingsKeyRejected => Page::Models,
             GalleryState::SettingsPrivacy => Page::Privacy,
             GalleryState::SettingsActions => Page::Actions,
             GalleryState::SettingsAdvanced | GalleryState::SettingsAdvancedPromptOpen => {
@@ -1011,6 +1121,28 @@ mod driver {
                 let (schema, value) = calendar_fixture();
                 let _ = card.show_preview("Add to calendar", &schema, &value, false);
             }
+            CardPreviewDoItHover
+            | CardPreviewDoItPressed
+            | CardPreviewDoItFocused
+            | CardPreviewEditHover => {
+                use crate::ui::card::{ButtonDemo, ID_PREVIEW_DO_IT, ID_PREVIEW_EDIT};
+                card.hide();
+                palette.hide();
+                let (schema, value) = calendar_fixture();
+                // The Edit button only exists when the main window does.
+                let _ = card.show_preview(
+                    "Add to calendar",
+                    &schema,
+                    &value,
+                    state == CardPreviewEditHover,
+                );
+                card.set_button_demo_for_gallery(Some(match state {
+                    CardPreviewDoItHover => (ID_PREVIEW_DO_IT, ButtonDemo::Hover),
+                    CardPreviewDoItPressed => (ID_PREVIEW_DO_IT, ButtonDemo::Pressed),
+                    CardPreviewDoItFocused => (ID_PREVIEW_DO_IT, ButtonDemo::Focus),
+                    _ => (ID_PREVIEW_EDIT, ButtonDemo::Hover),
+                }));
+            }
             CardPreviewFormLongLabels => {
                 card.hide();
                 palette.hide();
@@ -1073,6 +1205,19 @@ mod driver {
                         ("extract-text", "Copy text from screen"),
                     ]),
                     options_behavior(true),
+                );
+            }
+            CardPreviewLongButton => {
+                // A confirm label far wider than its button, to see the end
+                // ellipsis (DT_END_ELLIPSIS) at every scale.
+                card.hide();
+                palette.hide();
+                let (schema, value) = calendar_fixture();
+                let _ = card.show_preview_long_button_for_gallery(
+                    "Add to calendar",
+                    &schema,
+                    &value,
+                    "Add this event to my work calendar",
                 );
             }
             CardOptionsNoModel => {
@@ -1160,6 +1305,12 @@ mod driver {
                 let dpi = variant.dpi.unwrap_or(96);
                 *region = Some(Overlay::open_for_gallery(instance, theme, dpi)?);
             }
+            OverlayNotes => {
+                // Screenshot runs only (see `shoot`): interactively there is
+                // nothing to show, so the card and palette are just cleared.
+                card.hide();
+                palette.hide();
+            }
             TrayMenu | TrayMenuSubmenu => {
                 card.hide();
                 palette.hide();
@@ -1173,10 +1324,20 @@ mod driver {
             | SettingsPrivacy
             | SettingsActions
             | SettingsAdvanced
-            | SettingsAdvancedPromptOpen => {
+            | SettingsAdvancedPromptOpen
+            | SettingsSaved
+            | SettingsInvalid
+            | SettingsNotSaved
+            | SettingsComboHover
+            | SettingsComboOpen
+            | SettingsCheckFocus
+            | SettingsTrackFocus
+            | SettingsModelsScrolled
+            | SettingsKeyChecking
+            | SettingsKeyRejected => {
                 card.hide();
                 palette.hide();
-                let mut w = GalleryWindow::open(instance, variant.dpi)
+                let mut w = GalleryWindow::open_themed(instance, variant.dpi, variant.theme)
                     .ok_or_else(|| anyhow::anyhow!("could not open the Settings window"))?;
                 w.show_page(settings_page(state));
                 w.set_advanced(matches!(state, SettingsAdvancedPromptOpen));
@@ -1185,6 +1346,30 @@ mod driver {
                         w.pick_provider(crate::config::ActiveProvider::Anthropic)
                     }
                     SettingsModelsMoreProviders => w.reveal_providers(),
+                    // #875: the status line after a change (and Undo), a number
+                    // that does not parse, and a write that failed.
+                    SettingsSaved => w.show_status("Saved: Card corner", true),
+                    SettingsInvalid => {
+                        w.show_status("Error: Hide card after. Enter a whole number of seconds, such as 8.", false)
+                    }
+                    SettingsNotSaved => w.show_status(
+                        "Not saved: Card corner. The disk is full. Wingman is still using the old value.",
+                        false,
+                    ),
+                    // #876: a typed key being asked of its vendor, and refused.
+                    SettingsKeyChecking => w.show_status("Checking key...", false),
+                    SettingsKeyRejected => w.show_status(
+                        "Error: OpenAI key. OpenAI did not accept that key. Check it and try again.",
+                        false,
+                    ),
+                    SettingsComboHover => w.hover_combo(crate::ui::settings::CARD_CORNER_COMBO),
+                    SettingsComboOpen => w.open_combo_list(crate::ui::settings::CARD_CORNER_COMBO),
+                    SettingsCheckFocus => w.focus_checked_autostart(),
+                    SettingsTrackFocus => w.focus_text_scale_track(),
+                    SettingsModelsScrolled => {
+                        w.reveal_providers();
+                        w.scroll_to_end();
+                    }
                     _ => {}
                 }
                 *settings = Some(w);
@@ -1204,7 +1389,17 @@ mod driver {
             | SettingsPrivacy
             | SettingsActions
             | SettingsAdvanced
-            | SettingsAdvancedPromptOpen => settings
+            | SettingsAdvancedPromptOpen
+            | SettingsSaved
+            | SettingsInvalid
+            | SettingsNotSaved
+            | SettingsComboHover
+            | SettingsComboOpen
+            | SettingsCheckFocus
+            | SettingsTrackFocus
+            | SettingsModelsScrolled
+            | SettingsKeyChecking
+            | SettingsKeyRejected => settings
                 .as_ref()
                 .map(|w| w.hwnd())
                 .ok_or_else(|| anyhow::anyhow!("no Settings window"))?,
@@ -1509,6 +1704,61 @@ mod driver {
         })
     }
 
+    /// Like [`print_window_png`] for a window with an open combo list: the list
+    /// is its own popup window, so it is printed whole (frame included) and
+    /// copied into the picture at its place on screen.
+    fn print_window_with_list_png(
+        hwnd: HWND,
+        list: HWND,
+        path: &std::path::Path,
+    ) -> anyhow::Result<()> {
+        use windows::Win32::Foundation::{POINT, RECT};
+        use windows::Win32::Graphics::Gdi::{BitBlt, ClientToScreen, SRCCOPY};
+        use windows::Win32::Storage::Xps::PRINT_WINDOW_FLAGS;
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+        capture_client_png(hwnd, path, |dc| {
+            if !unsafe { PrintWindow(hwnd, dc, PW_CLIENTONLY) }.as_bool() {
+                anyhow::bail!("PrintWindow failed for {path:?}");
+            }
+            unsafe {
+                let mut rect = RECT::default();
+                GetWindowRect(list, &mut rect)?;
+                let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+                anyhow::ensure!(w > 0 && h > 0, "the combo list has no size");
+                let mut origin = POINT::default();
+                anyhow::ensure!(
+                    ClientToScreen(hwnd, &mut origin).as_bool(),
+                    "no screen position for the Settings client area"
+                );
+                let screen_dc: HDC = GetDC(None);
+                let list_dc = CreateCompatibleDC(Some(screen_dc));
+                let bitmap: HBITMAP = CreateCompatibleBitmap(screen_dc, w, h);
+                let old = SelectObject(list_dc, bitmap.into());
+                // Flags 0: the whole window, not just its client area.
+                let printed = PrintWindow(list, list_dc, PRINT_WINDOW_FLAGS(0)).as_bool();
+                let pasted = printed
+                    && BitBlt(
+                        dc,
+                        rect.left - origin.x,
+                        rect.top - origin.y,
+                        w,
+                        h,
+                        Some(list_dc),
+                        0,
+                        0,
+                        SRCCOPY,
+                    )
+                    .is_ok();
+                SelectObject(list_dc, old);
+                let _ = DeleteObject(bitmap.into());
+                let _ = DeleteDC(list_dc);
+                ReleaseDC(None, screen_dc);
+                anyhow::ensure!(pasted, "could not paste the combo list into {path:?}");
+            }
+            Ok(())
+        })
+    }
+
     /// Saves the palette as painted by the real Direct2D code (#987): the
     /// paint list goes through `paint_ops_d2d` into a bitmap, with the query
     /// box printed on top (see `paint_d2d_into_for_gallery`).
@@ -1614,6 +1864,100 @@ mod tests {
     }
 
     #[test]
+    fn out_is_another_name_for_screenshot() {
+        // #1270: `--out <dir>` was ignored, so the run fell into the
+        // interactive window and never exited.
+        let parsed = parse_gallery_args(&args(&["--ui-gallery", "--only", "tray", "--out", "d"]))
+            .expect("--ui-gallery is present");
+        assert_eq!(parsed.screenshot_dir, Some(PathBuf::from("d")));
+        assert!(parsed.unknown.is_empty());
+    }
+
+    #[test]
+    fn unknown_flags_after_ui_gallery_are_collected() {
+        let parsed = parse_gallery_args(&args(&[
+            "--ui-gallery",
+            "--only",
+            "tray",
+            "--outt",
+            "--matrx",
+        ]))
+        .unwrap();
+        assert_eq!(
+            parsed.unknown,
+            vec!["--outt".to_string(), "--matrx".to_string()]
+        );
+    }
+
+    #[test]
+    fn flags_before_ui_gallery_and_known_flags_are_not_unknown() {
+        let parsed = parse_gallery_args(&args(&[
+            "--foo",
+            "--ui-gallery",
+            "--screenshot",
+            "d",
+            "--theme",
+            "dark",
+            "--dpi",
+            "150",
+            "--matrix",
+            "--only",
+            "tray",
+            "--out",
+            "e",
+        ]))
+        .unwrap();
+        assert!(parsed.unknown.is_empty(), "{:?}", parsed.unknown);
+    }
+
+    #[test]
+    fn the_unknown_flag_error_names_the_flag_and_the_known_ones() {
+        let msg = unknown_flags_message(&["--outt".to_string()]);
+        assert!(msg.contains("--outt"));
+        for known in [
+            "--screenshot",
+            "--out",
+            "--theme",
+            "--dpi",
+            "--matrix",
+            "--only",
+        ] {
+            assert!(msg.contains(known), "{msg}");
+        }
+    }
+
+    #[test]
+    fn a_run_is_stalled_only_after_the_limit_with_no_progress() {
+        let limit = Duration::from_secs(30);
+        assert!(!is_stalled(1_000, 1_000, limit));
+        assert!(!is_stalled(1_000, 30_999, limit));
+        assert!(is_stalled(1_000, 31_000, limit));
+        assert!(is_stalled(0, 600_000, limit));
+        // A clock that reads earlier than the last mark is not a stall.
+        assert!(!is_stalled(5_000, 1_000, limit));
+        assert_eq!(STALL_LIMIT, limit);
+    }
+
+    #[test]
+    fn stray_tokens_after_ui_gallery_are_unknown() {
+        let parsed = parse_gallery_args(&args(&[
+            "--ui-gallery",
+            "-out",
+            "d",
+            "/out",
+            "stray",
+            "--out",
+            "e",
+        ]))
+        .unwrap();
+        assert_eq!(
+            parsed.unknown,
+            ["-out", "d", "/out", "stray"].map(String::from).to_vec()
+        );
+        assert_eq!(parsed.screenshot_dir, Some(PathBuf::from("e")));
+    }
+
+    #[test]
     fn only_names_a_state_prefix() {
         let parsed = parse_gallery_args(&args(&["--ui-gallery", "--only", "tray-menu"]))
             .expect("--ui-gallery is present");
@@ -1672,10 +2016,7 @@ mod tests {
         }
         let mut files = std::collections::HashSet::new();
         let mut count = 0;
-        for state in gallery_states()
-            .into_iter()
-            .filter(|s| follows_variants(*s))
-        {
+        for state in gallery_states() {
             for t in MATRIX_THEMES {
                 for pct in MATRIX_SCALES {
                     files.insert(matrix_filename(state_name(state), t, pct));
@@ -1688,16 +2029,16 @@ mod tests {
     }
 
     #[test]
-    fn only_the_settings_states_ignore_variants() {
-        assert!(follows_variants(GalleryState::CardError));
-        assert!(follows_variants(GalleryState::RegionOverlay));
-        assert!(follows_variants(GalleryState::TrayMenu));
-        assert!(follows_variants(GalleryState::TrayMenuSubmenu));
-        assert!(!follows_variants(GalleryState::SettingsGeneral));
+    fn every_state_follows_theme_and_scale_settings_included() {
+        let mut settings_states = 0;
         for state in gallery_states() {
             let n = state_name(state);
-            assert_eq!(follows_variants(state), !n.starts_with("settings-"), "{n}");
+            settings_states += usize::from(n.starts_with("settings-"));
         }
+        assert_eq!(
+            settings_states, 18,
+            "the test must see every Settings state"
+        );
     }
 
     /// #1007: the palette is drawn at every matrix theme and scale, so its
@@ -1708,7 +2049,6 @@ mod tests {
         for state in gallery_states() {
             let n = state_name(state);
             if n.starts_with("palette-") {
-                assert!(follows_variants(state) && !follows_dpi_only(state), "{n}");
                 palette_states += 1;
             }
         }
@@ -1788,7 +2128,7 @@ mod tests {
     }
 
     #[test]
-    fn garbage_args_interspersed_do_not_confuse_parsing() {
+    fn garbage_args_interspersed_do_not_confuse_parsing_and_unknown_flags_are_listed() {
         assert_eq!(
             parse_gallery_args(&args(&[
                 "--foo",
@@ -1801,6 +2141,7 @@ mod tests {
             ])),
             Some(GalleryArgs {
                 screenshot_dir: Some(PathBuf::from("C:\\out dir")),
+                unknown: vec!["--baz".to_string(), "--qux".to_string()],
                 ..Default::default()
             })
         );
@@ -1827,8 +2168,15 @@ mod tests {
         // key-rejected setup card (#1020) = 37, + the Settings states going
         // from four to one per page and the prompt open (#872) = 39, + the
         // Models page with Claude active and with every provider shown (#874)
-        // = 41, + the palette with a widened thumb (#988) = 42.
-        assert_eq!(states.len(), 42);
+        // = 41, + the palette with a widened thumb (#988) = 42, + the preview's
+        // button states (#818) = 46, + the status line saved, not valid and not
+        // saved (#875) = 49, + the in-place overlay (#809) = 50, + the key being
+        // checked and refused (#876) = 52, + the Settings combo under the mouse
+        // (#1109) = 53, + the same combo with its list open (#1125) = 54, + the long
+        // button label (#828) = 55, + the focused checked checkbox
+        // (#582) = 56, + the focused trackbar (#582) = 57, + the scrolled Models page
+        // (#1246) = 58.
+        assert_eq!(states.len(), 58);
         let names: std::collections::HashSet<&str> =
             states.iter().map(|s| state_name(*s)).collect();
         assert_eq!(
@@ -1836,6 +2184,12 @@ mod tests {
             states.len(),
             "every gallery state must have a unique name"
         );
+    }
+
+    #[test]
+    fn the_long_button_state_is_listed_and_follows_themes_and_scales() {
+        let names: Vec<&str> = gallery_states().into_iter().map(state_name).collect();
+        assert!(names.contains(&"card-preview-long-button"));
     }
 
     #[test]
@@ -1849,8 +2203,6 @@ mod tests {
         ] {
             assert!(names.contains(&want), "missing {want}");
         }
-        assert!(follows_variants(GalleryState::CardOptionsReady));
-        assert!(follows_variants(GalleryState::CardOptionsDefaultLong));
         assert!(
             !names.iter().any(|n| n.contains("router-suggestion")),
             "the palette no longer shows a router suggestion (#805)"
@@ -1867,14 +2219,24 @@ mod tests {
             "settings-actions",
             "settings-advanced",
             "settings-advanced-prompt-open",
+            "settings-saved",
+            "settings-invalid",
+            "settings-not-saved",
+            "settings-key-checking",
+            "settings-key-rejected",
+            "settings-combo-hover",
+            "settings-combo-open",
+            "settings-check-focus",
+            "settings-track-focus",
+            "settings-models-scrolled",
         ] {
             assert!(names.contains(&want), "missing {want}");
         }
         // One state per page of the rail: a page added there needs a picture.
         assert_eq!(
             crate::ui::settings::page_labels().len(),
-            names.iter().filter(|n| n.starts_with("settings-")).count() - 3,
-            "the Advanced page has two states (prompt closed and open) and the Models page three (#874)"
+            names.iter().filter(|n| n.starts_with("settings-")).count() - 13,
+            "the Advanced page has two states (prompt closed and open), the Models page three (#874), the status line five (#875, #876), the combo hover (#1109) the open combo list (#1125) the focused checkbox and the focused trackbar (#582) and the scrolled Models page (#1246)"
         );
     }
 

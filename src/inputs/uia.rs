@@ -26,9 +26,9 @@
 //!
 //! # Threading (AGENTS.md rule 8, the task brief)
 //!
-//! [`snapshot_hwnd`] and [`snapshot_foreground`] initialize COM
-//! apartment-threaded (`COINIT_APARTMENTTHREADED`) and uninitialize it
-//! before returning, via the RAII guard `com::ComApartment`. **Call these
+//! [`snapshot_hwnd`] initializes COM
+//! apartment-threaded (`COINIT_APARTMENTTHREADED`) and uninitializes it
+//! before returning, via the RAII guard `com::ComApartment`. **Call it
 //! from a dedicated worker thread, never from the low-level keyboard hook's
 //! thread**: a blocking COM call into another process's UI Automation
 //! provider (a hung app, a slow browser) can take seconds, and the hook
@@ -36,8 +36,7 @@
 //! receiving keyboard input for as long as the call takes.
 //!
 //! `app.rs`'s generic-action worker calls [`snapshot_hwnd`] (the `uia` input,
-//! #484). [`snapshot_foreground`] has no caller yet; the
-//! Some `#[allow(dead_code)]` attributes below date from before the wiring and
+//! #484). Some `#[allow(dead_code)]` attributes below date from before the wiring and
 //! are harmless. Every public item is exercised by this file's own tests.
 
 use std::time::Duration;
@@ -364,6 +363,22 @@ pub fn format_compact(fields: &[FieldSnapshot]) -> String {
         .map(format_line)
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// The line appended when a field list hit the element limit, so the model
+/// does not read a partial list as the whole form.
+pub const TRUNCATED_NOTE: &str =
+    "Note: this field list was cut short, so some fields are not shown.";
+
+/// [`format_compact`] for a prompt: the same lines, then [`TRUNCATED_NOTE`]
+/// when the snapshot was cut short.
+pub fn format_for_prompt(snapshot: &Snapshot) -> String {
+    let text = format_compact(&snapshot.fields);
+    match (snapshot.truncated, text.is_empty()) {
+        (false, _) => text,
+        (true, true) => TRUNCATED_NOTE.to_string(),
+        (true, false) => format!("{text}\n{TRUNCATED_NOTE}"),
+    }
 }
 
 #[allow(dead_code)] // some items have no caller outside tests
@@ -740,16 +755,6 @@ impl PasswordLookup {
             slot: Default::default(),
         }
     }
-}
-
-/// Snapshots the current foreground window. A thin wrapper: every
-/// constraint on [`snapshot_hwnd`] (threading, budget, truncation) applies
-/// unchanged.
-#[allow(dead_code)] // some items have no caller outside tests
-pub fn snapshot_foreground(max_elements: usize, budget: Duration) -> anyhow::Result<Snapshot> {
-    let hwnd = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
-    anyhow::ensure!(!hwnd.0.is_null(), "no foreground window");
-    snapshot_hwnd(hwnd, max_elements, budget)
 }
 
 // ---------------------------------------------------------------------------
@@ -1462,6 +1467,27 @@ mod tests {
     #[test]
     fn empty_field_list_formats_as_the_empty_string() {
         assert_eq!(format_compact(&[]), "");
+    }
+
+    #[test]
+    fn prompt_text_says_when_the_field_list_was_cut_short() {
+        let snap = |truncated| Snapshot {
+            fields: vec![field("First name", FieldValue::Text("Jane".to_string()))],
+            truncated,
+        };
+        let whole = format_for_prompt(&snap(false));
+        assert_eq!(whole, "Edit \"First name\": Jane");
+        let cut = format_for_prompt(&snap(true));
+        assert!(cut.starts_with(&whole), "{cut}");
+        let note = cut.strip_prefix(&whole).unwrap().trim();
+        assert_eq!(note, TRUNCATED_NOTE);
+        assert!(!note.contains('\u{2014}'));
+        // No fields and not cut: still empty, so the prompt adds nothing.
+        let none = Snapshot {
+            fields: Vec::new(),
+            truncated: false,
+        };
+        assert_eq!(format_for_prompt(&none), "");
     }
 
     // -- real Win32 window: label resolution and password redaction, for

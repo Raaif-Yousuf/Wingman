@@ -30,7 +30,8 @@ provider answers, the request carries:
    Windows OCR can read on the screenshot are painted over with solid boxes
    (`capture.redact`, on by default, also a checkbox in Settings). The same
    switch masks those details in text sent along (selected text, page text,
-   field values) and puts the real values back into the answer. A number that
+   field values) and puts the real values back into the answer. In that text,
+   a value after a label such as `password:` or `PIN` is masked too. A number that
    Windows OCR splits across two lines, or does not read at all, may not be
    painted over.
 2. The system prompt from `ui.prompt` in your config, sent alongside the
@@ -92,9 +93,9 @@ the palette and choose **Ask my documents**. Wingman then looks up the few
 excerpts that match your question and puts them in that one request to your
 model, marked as untrusted data. Email addresses, card numbers, IBANs and
 key-like tokens in the excerpts are replaced with markers first, whatever the
-screenshot-redaction setting says. A password written as plain words next to a
-label (`password: hunter2`) is not recognised and would be sent, so keep such
-files out of the folder. Nothing else in the folder is sent, and nothing is
+screenshot-redaction setting says. So is a value after a label such as
+`password:`, `pin` or `secret:`. A secret written in a sentence ("the password
+is hunter2") is not recognised and would be sent. Nothing else in the folder is sent, and nothing is
 sent without your question.
 
 - Where it goes: to the provider that answers, like any other request. With a

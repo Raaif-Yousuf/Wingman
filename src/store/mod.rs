@@ -31,9 +31,9 @@ pub use egress::append_pending;
 pub(crate) use egress::append_pending_at;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, ErrorCode};
 
@@ -98,6 +98,10 @@ impl From<rusqlite::Error> for StoreError {
     fn from(e: rusqlite::Error) -> Self {
         if let rusqlite::Error::SqliteFailure(f, _) = &e {
             if matches!(f.code, ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) {
+                CORRUPT_EVENTS.fetch_add(1, Ordering::SeqCst);
+                if is_fts_corrupt(&e) {
+                    FTS_CORRUPT_EVENTS.fetch_add(1, Ordering::SeqCst);
+                }
                 return StoreError::Corrupt(e.to_string());
             }
         }
@@ -105,9 +109,116 @@ impl From<rusqlite::Error> for StoreError {
     }
 }
 
+/// Whether `e` says the file is damaged, without counting it as an event.
+fn is_corrupt(e: &rusqlite::Error) -> bool {
+    matches!(
+        e,
+        rusqlite::Error::SqliteFailure(f, _)
+            if matches!(f.code, ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+    )
+}
+
+/// Whether `e` is SQLite's "virtual table is damaged" (`SQLITE_CORRUPT_VTAB`,
+/// extended code 267, primary code 11): what a full-text index that disagrees
+/// with its table raises. MEASURED 2026-10-17: real damage to the index's own
+/// rows raises 267 (see `real_index_damage_raises_the_virtual_table_code`).
+fn is_fts_corrupt(e: &rusqlite::Error) -> bool {
+    matches!(
+        e,
+        rusqlite::Error::SqliteFailure(f, _)
+            if f.extended_code == rusqlite::ffi::SQLITE_CORRUPT_VTAB
+    )
+}
+
+/// Counts corrupt-class errors seen anywhere in the process (#660). A store
+/// whose own count is behind checks itself the next time it is locked.
+static CORRUPT_EVENTS: AtomicU64 = AtomicU64::new(0);
+
+/// The part of [`CORRUPT_EVENTS`] that came from a virtual table (the
+/// full-text index, #1159). The index check reads the whole corpus, so it runs
+/// only when this moved.
+static FTS_CORRUPT_EVENTS: AtomicU64 = AtomicU64::new(0);
+
 pub struct Store {
     conn: Mutex<Connection>,
+    /// Where the file lives; `None` for an in-memory store, which has nothing
+    /// to move aside.
+    path: Option<PathBuf>,
+    /// The value of [`CORRUPT_EVENTS`] this store last checked itself against.
+    seen: AtomicU64,
+    /// The value of [`FTS_CORRUPT_EVENTS`] the index was last checked against.
+    fts_seen: AtomicU64,
+    /// Only touched with `conn` held, so it never contends.
+    heal_state: Mutex<HealState>,
+    /// How long a failed heal waits before the next try.
+    retry_gap: Duration,
+    /// Called after the file was replaced (#1158).
+    replaced_hooks: Mutex<Vec<(u64, ReplacedHook)>>,
+    next_hook: AtomicU64,
 }
+
+/// What a subscriber runs after the store's file was replaced. It runs with
+/// the connection locked, so it must only signal (set an event, flip a flag)
+/// and never touch the store.
+pub type ReplacedHook = Arc<dyn Fn() + Send + Sync>;
+
+/// Keeps a [`Store::on_replaced`] hook alive; dropping it removes the hook.
+pub struct ReplacedSubscription {
+    store: Arc<Store>,
+    id: u64,
+}
+
+impl Drop for ReplacedSubscription {
+    fn drop(&mut self) {
+        self.store
+            .replaced_hooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(id, _)| *id != self.id);
+    }
+}
+
+/// What a store that could not finish healing remembers between locks.
+#[derive(Default)]
+struct HealState {
+    /// A failed heal does not run again before this.
+    not_before: Option<Instant>,
+    /// Whether the user was already told the store is stuck.
+    told: bool,
+    /// Whether the user was already told the search index is stuck. Separate
+    /// from `told`, so the milder index notice never hides the file notice.
+    index_told: bool,
+    /// Set once the damaged file was moved here but no fresh database is open
+    /// yet: the next try only has to open one.
+    kept: Option<PathBuf>,
+    /// Set once the connection was swapped for the empty in-memory stand-in
+    /// and no file connection has been installed since (#1165). A check on
+    /// that stand-in always passes, so while this is set the next try goes
+    /// straight to opening the file instead of checking.
+    detached: bool,
+}
+
+/// How a heal ended.
+enum Heal {
+    /// Nothing to do: not this store's file, or a check that could not run.
+    Fine,
+    /// The file was never moved and is open again as it was.
+    Reopened,
+    /// Only the full-text index was damaged; it was rebuilt in place.
+    Rebuilt,
+    /// A fresh database replaced the damaged (or missing) one; the notice for
+    /// the user.
+    Replaced(String),
+    /// Could not finish. The text says why. Tried again after [`RETRY_GAP`].
+    Stuck(String),
+    /// Only the index rebuild could not finish; the file itself is fine and
+    /// history is still saved. Tried again after [`RETRY_GAP`].
+    IndexStuck(String),
+}
+
+/// Wait between tries after a heal failed, so a file that stays held does not
+/// get a `quick_check` on every lock.
+const RETRY_GAP: Duration = Duration::from_secs(30);
 
 impl Store {
     /// Opens (creating if needed) the database at `path`: pragmas, then
@@ -119,9 +230,70 @@ impl Store {
         let mut conn = Connection::open(path)?;
         configure(&conn)?;
         migrate::run(&mut conn, migrate::MIGRATIONS, Some(path))?;
-        Ok(Store {
+        Ok(Store::over(conn, Some(path.to_path_buf())))
+    }
+
+    fn over(conn: Connection, path: Option<PathBuf>) -> Store {
+        Store {
             conn: Mutex::new(conn),
-        })
+            path,
+            seen: AtomicU64::new(CORRUPT_EVENTS.load(Ordering::SeqCst)),
+            fts_seen: AtomicU64::new(FTS_CORRUPT_EVENTS.load(Ordering::SeqCst)),
+            heal_state: Mutex::new(HealState::default()),
+            retry_gap: RETRY_GAP,
+            replaced_hooks: Mutex::new(Vec::new()),
+            next_hook: AtomicU64::new(0),
+        }
+    }
+
+    /// Runs `hook` each time a damaged file is replaced by a fresh one while
+    /// Wingman runs (#1158): row ids kept from before the swap are then
+    /// stale. Event-driven, no polling. See [`ReplacedHook`] for the rule.
+    pub fn on_replaced(self: &Arc<Self>, hook: ReplacedHook) -> ReplacedSubscription {
+        let id = self.next_hook.fetch_add(1, Ordering::SeqCst);
+        self.replaced_hooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((id, hook));
+        ReplacedSubscription {
+            store: Arc::clone(self),
+            id,
+        }
+    }
+
+    fn fire_replaced(&self) {
+        let hooks: Vec<ReplacedHook> = self
+            .replaced_hooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(_, h)| Arc::clone(h))
+            .collect();
+        for hook in hooks {
+            hook();
+        }
+    }
+
+    /// A store over a file in a test directory, for tests outside this module.
+    #[cfg(test)]
+    pub(crate) fn open_for_test(path: &Path) -> Result<Store, StoreError> {
+        Store::open_at(path)
+    }
+
+    /// Overwrites this store's file with garbage while it stays open, so the
+    /// next query reads it (#660). The checkpoint moves the data into the main
+    /// file and `shrink_memory` drops the page cache first. The connection
+    /// stays locked until the overwrite is done: a read from another thread in
+    /// between would refill the cache from the good file, and the damage would
+    /// then never be read.
+    #[cfg(test)]
+    pub(crate) fn damage_file_for_test(&self) {
+        let path = self.path.clone().expect("a file-backed store");
+        let conn = self.lock();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA shrink_memory;")
+            .unwrap();
+        std::fs::write(path, vec![b'x'; 8192]).unwrap();
+        drop(conn);
     }
 
     /// [`Store::open_at`], but a damaged file is moved aside to
@@ -145,17 +317,323 @@ impl Store {
 
     fn lock(&self) -> MutexGuard<'_, Connection> {
         // A panic elsewhere must not take the history with it.
-        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        // One atomic load when nothing happened. The later store is safe: the
+        // connection mutex is held.
+        if self.seen.load(Ordering::SeqCst) != CORRUPT_EVENTS.load(Ordering::SeqCst) {
+            self.check(&mut conn);
+        }
+        conn
+    }
+
+    /// Runs after a corrupt-class error was seen (#660), with `conn` held.
+    fn check(&self, conn: &mut Connection) {
+        let mut state = self.heal_state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if state.not_before.is_some_and(|t| now < t) {
+            return;
+        }
+        match self.heal(conn, &mut state) {
+            Heal::Fine => {
+                self.seen
+                    .store(CORRUPT_EVENTS.load(Ordering::SeqCst), Ordering::SeqCst);
+            }
+            Heal::Reopened => {
+                *state = HealState::default();
+                self.seen
+                    .store(CORRUPT_EVENTS.load(Ordering::SeqCst), Ordering::SeqCst);
+                note_recovery(reopened_notice());
+            }
+            Heal::Rebuilt => {
+                self.seen
+                    .store(CORRUPT_EVENTS.load(Ordering::SeqCst), Ordering::SeqCst);
+                note_recovery(rebuilt_notice());
+            }
+            Heal::Replaced(notice) => {
+                *state = HealState::default();
+                self.seen
+                    .store(CORRUPT_EVENTS.load(Ordering::SeqCst), Ordering::SeqCst);
+                note_recovery(notice);
+                self.fire_replaced();
+            }
+            Heal::Stuck(why) => {
+                // `seen` stays behind, so a later lock tries again.
+                state.not_before = Some(now + self.retry_gap);
+                if let Some(text) = stuck_notice_once(&mut state, false, &why) {
+                    note_recovery(text);
+                }
+            }
+            Heal::IndexStuck(why) => {
+                state.not_before = Some(now + self.retry_gap);
+                if let Some(text) = stuck_notice_once(&mut state, true, &why) {
+                    note_recovery(text);
+                }
+            }
+        }
+    }
+
+    /// If this store's file really is damaged, closes it, moves it aside and
+    /// opens a fresh one. Never deletes the damaged file. When it cannot move
+    /// the file, the original stays open (calls keep failing with ordinary
+    /// errors the callers already handle) and a later lock tries again.
+    fn heal(&self, conn: &mut Connection, state: &mut HealState) -> Heal {
+        let Some(path) = self.path.as_ref() else {
+            return Heal::Fine;
+        };
+        if state.kept.is_none() {
+            if state.detached {
+                // `conn` is the empty stand-in, so a check would pass. Open
+                // the file as it is; only a damaged one is moved aside.
+                let existed = path.exists();
+                match Store::open_at(path) {
+                    Ok(fresh) => {
+                        *conn = fresh.conn.into_inner().unwrap_or_else(|e| e.into_inner());
+                        // A missing file was created empty: not the old data.
+                        return if existed {
+                            Heal::Reopened
+                        } else {
+                            Heal::Replaced(missing_file_notice())
+                        };
+                    }
+                    Err(StoreError::Corrupt(_)) => {}
+                    Err(e) => return Heal::Stuck(e.to_string()),
+                }
+            } else {
+                let mut damaged = file_is_damaged(conn);
+                let fts_now = FTS_CORRUPT_EVENTS.load(Ordering::SeqCst);
+                if damaged && self.fts_seen.load(Ordering::SeqCst) != fts_now {
+                    // The check failed, but the full-text index is derived
+                    // from the chunk table: rebuild just that before giving
+                    // up on the whole file, so usage and request history
+                    // stay (#1189). If the rebuild fails or the check still
+                    // fails, the file is moved aside as before.
+                    if recreate_fts_index(conn).is_ok() && !file_is_damaged(conn) {
+                        self.fts_seen.store(fts_now, Ordering::SeqCst);
+                        return Heal::Rebuilt;
+                    }
+                    damaged = file_is_damaged(conn);
+                }
+                if !damaged {
+                    // The file passes, but the full-text index may disagree
+                    // with its table (#1159): rebuild just that, so the user
+                    // keeps history and documents. A rebuild that hits damage
+                    // too means the file is damaged after all.
+                    //
+                    // That check reads the whole corpus, so it runs only when
+                    // a virtual-table error was seen since the last one.
+                    let fts_now = FTS_CORRUPT_EVENTS.load(Ordering::SeqCst);
+                    if self.fts_seen.load(Ordering::SeqCst) == fts_now
+                        || !fts_index_out_of_step(conn)
+                    {
+                        self.fts_seen.store(fts_now, Ordering::SeqCst);
+                        return Heal::Fine;
+                    }
+                    match rebuild_verdict(rebuild_fts_index(conn)) {
+                        RebuildVerdict::Rebuilt => {
+                            self.fts_seen.store(fts_now, Ordering::SeqCst);
+                            return Heal::Rebuilt;
+                        }
+                        RebuildVerdict::Damaged => {}
+                        // Busy or disk full: the index is still wrong, so
+                        // try again later instead of calling it healthy.
+                        RebuildVerdict::Retry(why) => return Heal::IndexStuck(why),
+                    }
+                }
+                // Closing the old connection first: Windows will not rename an open file.
+                let Ok(empty) = Connection::open_in_memory() else {
+                    return Heal::Fine;
+                };
+                drop(std::mem::replace(conn, empty));
+                state.detached = true;
+            }
+            match quarantine(path) {
+                Ok(kept) => state.kept = Some(kept),
+                Err(e) => {
+                    state.detached = !reopen_original(conn, path);
+                    return Heal::Stuck(e.to_string());
+                }
+            }
+        }
+        // A `-wal` left behind would replay the old log onto the new file.
+        if side_files_present(path) {
+            return Heal::Stuck("old log files are still in the way".into());
+        }
+        match Store::open_at(path) {
+            Ok(fresh) => {
+                *conn = fresh.conn.into_inner().unwrap_or_else(|e| e.into_inner());
+                let kept = state.kept.take().unwrap_or_else(|| path.clone());
+                Heal::Replaced(runtime_recovery_notice(Ok(&kept)))
+            }
+            Err(e) => Heal::Stuck(e.to_string()),
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn in_memory() -> Store {
         let mut conn = Connection::open_in_memory().unwrap();
         migrate::run(&mut conn, migrate::MIGRATIONS, None).unwrap();
-        Store {
-            conn: Mutex::new(conn),
-        }
+        Store::over(conn, None)
     }
+}
+
+/// True only when SQLite itself says the file is damaged. Any other outcome,
+/// including a check that could not run (busy, I/O), counts as healthy: a file
+/// is never moved aside on a guess.
+fn file_is_damaged(conn: &Connection) -> bool {
+    match conn.query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0)) {
+        Ok(verdict) => verdict != "ok",
+        Err(e) => is_corrupt(&e),
+    }
+}
+
+/// Puts the original file back under `conn` after it could not be moved. Its
+/// errors keep surfacing; nothing is created if the file is gone. `true` when
+/// a connection to the file is installed.
+fn reopen_original(conn: &mut Connection, path: &Path) -> bool {
+    if !path.exists() {
+        return false;
+    }
+    match Connection::open(path) {
+        Ok(c) => {
+            let _ = configure(&c);
+            *conn = c;
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// The card text after a store lost its file connection for a while and got it
+/// back without moving anything.
+fn reopened_notice() -> String {
+    "Wingman's saved data could not be opened for a while and is open again. Usage and request history from that time may be missing.".into()
+}
+
+/// True when the full-text index says it no longer matches the chunk table.
+/// `quick_check` does not look at that. Only SQLite's own corrupt verdict
+/// counts: a check that could not run (busy, missing table) is "no".
+fn fts_index_out_of_step(conn: &Connection) -> bool {
+    match conn.execute(
+        // Rank 1 also compares the index with the chunk table (external content).
+        "INSERT INTO chunk_fts (chunk_fts, rank) VALUES ('integrity-check', 1)",
+        [],
+    ) {
+        Ok(_) => false,
+        Err(e) => is_corrupt(&e),
+    }
+}
+
+/// Rebuilds the full-text index from the chunk table.
+fn rebuild_fts_index(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute("INSERT INTO chunk_fts (chunk_fts) VALUES ('rebuild')", [])
+        .map(|_| ())
+}
+
+/// Drops the full-text index (and its shadow tables) and creates it again
+/// from the chunk table, in one savepoint: either the new index is complete
+/// or the old one is left as it was. `chunk_fts` holds only derived data; the
+/// chunk table it mirrors is never touched.
+///
+/// The `CREATE VIRTUAL TABLE` below copies the definition in
+/// `schema/v004.sql`. A later migration that changes `chunk_fts` must change
+/// it here too; `recreated_index_matches_the_migrated_definition` catches drift.
+fn recreate_fts_index(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "SAVEPOINT recreate_fts;
+         DROP TABLE IF EXISTS chunk_fts;
+         CREATE VIRTUAL TABLE chunk_fts USING fts5 (
+             text,
+             content = 'chunk',
+             content_rowid = 'id',
+             tokenize = 'unicode61 remove_diacritics 2'
+         );
+         INSERT INTO chunk_fts (chunk_fts) VALUES ('rebuild');
+         RELEASE recreate_fts;",
+    )
+    .inspect_err(|_| {
+        let _ = conn.execute_batch("ROLLBACK TO recreate_fts; RELEASE recreate_fts;");
+    })
+}
+
+/// How an index rebuild ended.
+enum RebuildVerdict {
+    Rebuilt,
+    /// The rebuild itself hit damage: the file is damaged after all.
+    Damaged,
+    /// Failed for another reason (busy, disk full); worth trying again.
+    Retry(String),
+}
+
+fn rebuild_verdict(r: rusqlite::Result<()>) -> RebuildVerdict {
+    match r {
+        Ok(()) => RebuildVerdict::Rebuilt,
+        Err(e) if is_corrupt(&e) => RebuildVerdict::Damaged,
+        Err(e) => RebuildVerdict::Retry(e.to_string()),
+    }
+}
+
+/// The card text after only the search index was rebuilt.
+fn rebuilt_notice() -> String {
+    "Wingman's search index over your documents was damaged while it was running and has been rebuilt. Nothing was lost.".into()
+}
+
+/// The card text after a store lost its file connection and the file was gone
+/// when it came back, so a new one was started.
+fn missing_file_notice() -> String {
+    "Wingman's saved data file was missing, so a new one was started. Usage and request history are lost, and your saved profile and indexed documents start empty.".into()
+}
+
+/// True if a `-wal` or `-shm` sits next to `path`.
+fn side_files_present(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    ["-wal", "-shm"]
+        .iter()
+        .any(|suffix| path.with_file_name(format!("{name}{suffix}")).exists())
+}
+
+/// The card text after a store was replaced mid-run. `Ok` holds where the
+/// damaged copy was kept; `Err` holds why it could not be replaced.
+fn runtime_recovery_notice(kept: Result<&Path, &str>) -> String {
+    match kept {
+        Ok(path) => format!(
+            "Wingman's saved data was damaged while it was running. A copy was kept at {}. Starting fresh: usage and request history are lost, and your saved profile and indexed documents start empty.",
+            path.display()
+        ),
+        Err(why) => format!(
+            "Wingman's saved data was damaged while it was running and could not be replaced ({why}), so history is not being saved for now. Wingman will try again. The damaged file was not deleted."
+        ),
+    }
+}
+
+/// The card text when only the search index could not be rebuilt (#1182):
+/// history and documents are still saved.
+fn index_stuck_notice(why: &str) -> String {
+    format!(
+        "Wingman's search index could not be rebuilt ({why}), so searching saved data may miss results for now. Your history is still being saved. Wingman will try again."
+    )
+}
+
+/// The notice for a stuck heal, once per kind: the index one and the file one
+/// each have their own flag, so the milder index notice never hides the file
+/// one (#1182).
+fn stuck_notice_once(state: &mut HealState, index_only: bool, why: &str) -> Option<String> {
+    let told = if index_only {
+        &mut state.index_told
+    } else {
+        &mut state.told
+    };
+    if *told {
+        return None;
+    }
+    *told = true;
+    Some(if index_only {
+        index_stuck_notice(why)
+    } else {
+        runtime_recovery_notice(Err(why))
+    })
 }
 
 /// Pragmas set on every connection; the reasons are in the design spec.
@@ -184,23 +662,44 @@ fn quarantine(path: &Path) -> Result<PathBuf, StoreError> {
 
 /// [`quarantine`] with the clock reading injected (`None`: the clock failed).
 fn quarantine_at(path: &Path, now: Option<u64>) -> Result<PathBuf, StoreError> {
-    let stamp = now.unwrap_or(0);
+    let mut stamp = now.unwrap_or(0);
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let mut main_target = path.to_path_buf();
-    for suffix in ["", "-wal", "-shm"] {
-        let from = path.with_file_name(format!("{name}{suffix}"));
-        let to = path.with_file_name(format!("{name}{suffix}.corrupt-{stamp}"));
-        if suffix.is_empty() {
-            main_target = to.clone();
+    let moves = |stamp: u64| -> Vec<(PathBuf, PathBuf)> {
+        ["", "-wal", "-shm"]
+            .iter()
+            .map(|suffix| {
+                (
+                    path.with_file_name(format!("{name}{suffix}")),
+                    path.with_file_name(format!("{name}{suffix}.corrupt-{stamp}")),
+                )
+            })
+            .collect()
+    };
+    // Never replace an earlier copy: two damaged files in one second get
+    // consecutive stamps.
+    while moves(stamp).iter().any(|(_, to)| to.exists()) {
+        stamp += 1;
+    }
+    let moves = moves(stamp);
+    let main_target = moves[0].1.clone();
+    let mut done: Vec<&(PathBuf, PathBuf)> = Vec::new();
+    for pair in &moves {
+        if !pair.0.exists() {
+            continue;
         }
-        if from.exists() {
-            std::fs::rename(&from, &to).map_err(|e| {
-                StoreError::Other(format!("could not move the damaged data aside: {e}"))
-            })?;
+        if let Err(e) = std::fs::rename(&pair.0, &pair.1) {
+            // Undo, so a stale `-wal` never meets a fresh database.
+            for (from, to) in done.iter().rev().map(|p| (&p.0, &p.1)) {
+                let _ = std::fs::rename(to, from);
+            }
+            return Err(StoreError::Other(format!(
+                "could not move the damaged data aside: {e}"
+            )));
         }
+        done.push(pair);
     }
     // With no usable clock the fresh copy is stamped 0, which would sort as
     // the oldest and be deleted at once, so nothing is pruned then.
@@ -512,7 +1011,9 @@ pub fn global() -> Result<Arc<Store>, StoreError> {
 /// and without waiting for an open that is under way: `None` means "not ready
 /// yet". For the UI thread (#1010), where the first open (an `icacls` spawn
 /// and SQLite) would stall the keyboard hook. [`open_in_background`] does the
-/// open at start-up.
+/// open at start-up. No caller right now (the tooltip read moved to a worker,
+/// #1181); kept for the next UI-thread reader.
+#[allow(dead_code)]
 pub fn global_if_ready() -> Option<Result<Arc<Store>, StoreError>> {
     ready_in(&GLOBAL)
 }
@@ -558,9 +1059,22 @@ pub fn report(e: &StoreError) {
 }
 
 fn note(text: String) {
-    if !NOTICE_USED.swap(true, Ordering::SeqCst) {
-        *NOTICE.lock().unwrap_or_else(|e| e.into_inner()) = Some(text);
+    note_in(&NOTICE_USED, &NOTICE, text);
+}
+
+/// The keep-the-first rule on slots of the caller's choosing, so a test can
+/// check it without the process-wide ones other tests write to.
+fn note_in(used: &AtomicBool, slot: &Mutex<Option<String>>, text: String) {
+    if !used.swap(true, Ordering::SeqCst) {
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(text);
     }
+}
+
+/// Like [`note`], but a recovery replaces an earlier notice: it is the one the
+/// user most needs to read.
+fn note_recovery(text: String) {
+    NOTICE_USED.store(true, Ordering::SeqCst);
+    *NOTICE.lock().unwrap_or_else(|e| e.into_inner()) = Some(text);
 }
 
 /// Takes the pending notice, if any. `app.rs` adds it to the next card.
@@ -854,11 +1368,796 @@ mod tests {
         let moved: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
             .flatten()
-            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
+            .filter(|e| e.file_name().to_string_lossy().contains(".db.corrupt-"))
             .collect();
         assert_eq!(moved.len(), 1);
         drop(s);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A store with one saved day, then its file overwritten with garbage
+    /// while the connection stays open (#660). The checkpoint moves the data
+    /// into the main file and `shrink_memory` drops the page cache, so the next
+    /// query really reads the garbage.
+    fn store_damaged_while_open(name: &str) -> (Store, PathBuf) {
+        let dir = scratch(name);
+        let path = dir.join("wingman.db");
+        let s = Store::open_at(&path).unwrap();
+        s.record_usage("2026-10-15", "a", "m", Some(0.1), None)
+            .unwrap();
+        s.lock()
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA shrink_memory;")
+            .unwrap();
+        std::fs::write(&path, vec![b'x'; 8192]).unwrap();
+        (s, dir)
+    }
+
+    /// Quarantined main files only: `wingman.db.corrupt-<n>`, not the `-wal`
+    /// and `-shm` copies that come with it.
+    fn damaged_copies(dir: &Path) -> usize {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.contains(".db.corrupt-") && corrupt_stamp(&name, "wingman.db").is_some()
+            })
+            .count()
+    }
+
+    /// Lets the next `lock()` retry a stuck heal at once (the real wait is
+    /// `RETRY_GAP`).
+    fn expire_retry_wait(_s: &Store) {
+        _s.heal_state.lock().unwrap().not_before = None;
+    }
+
+    #[test]
+    fn a_file_damaged_while_running_is_replaced_by_a_fresh_store() {
+        let (s, dir) = store_damaged_while_open("runtime-corrupt");
+
+        // Another test's corrupt error can make this very call heal first.
+        let first = s.day_total("2026-10-15");
+        assert!(
+            matches!(first, Err(StoreError::Corrupt(_)) | Ok(None)),
+            "{first:?}"
+        );
+
+        // The next call heals: the old file is kept, a fresh one works.
+        assert_eq!(s.day_total("2026-10-15").unwrap(), None);
+        s.record_usage("2026-10-16", "a", "m", Some(0.2), None)
+            .unwrap();
+        assert!(s.day_total("2026-10-16").unwrap().is_some());
+        assert_eq!(damaged_copies(&dir), 1);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #1158: whoever holds rows from the old file (the knowledge watcher keeps
+    /// a root id) is told when the file was replaced, and not before.
+    #[test]
+    fn a_replaced_store_tells_its_subscribers_once() {
+        let (s, dir) = store_damaged_while_open("runtime-subscribers");
+        let s = Arc::new(s);
+        let calls = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&calls);
+        let sub = s.on_replaced(Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "nothing replaced yet");
+
+        // Another test's corrupt error can make the first call heal already.
+        let _ = s.day_total("2026-10-15");
+        let _ = s.day_total("2026-10-15");
+        assert_eq!(damaged_copies(&dir), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        drop(sub);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A store whose connection was swapped for the empty in-memory stand-in
+    /// and never got a file connection back (#1165): what a failed undo leaves.
+    fn detached_store(s: &Store) {
+        let empty = Connection::open_in_memory().unwrap();
+        drop(std::mem::replace(
+            &mut *s.conn.lock().unwrap_or_else(|e| e.into_inner()),
+            empty,
+        ));
+        s.heal_state.lock().unwrap().detached = true;
+        // Any corrupt-class error in the process makes every store check itself.
+        let _ = StoreError::from(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+            None,
+        ));
+    }
+
+    /// The undo worked but reopening failed once: the next lock must reopen
+    /// the file, not pass a check on the empty in-memory database.
+    #[test]
+    fn a_detached_store_reopens_its_untouched_file_on_the_next_lock() {
+        let dir = scratch("detached-healthy");
+        let s = Store::open_at(&dir.join("wingman.db")).unwrap();
+        s.record_usage("2026-10-15", "a", "m", Some(0.1), None)
+            .unwrap();
+        detached_store(&s);
+
+        assert!(s.day_total("2026-10-15").unwrap().is_some());
+        assert_eq!(damaged_copies(&dir), 0, "a healthy file is not moved");
+        assert!(!s.heal_state.lock().unwrap().detached);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A busy thread (the knowledge watcher) reads the store while the test
+    /// damages it. The damage must still be seen by the next query: a read
+    /// that slips in between the cache drop and the overwrite would refill the
+    /// page cache from the good file, and the garbage would never be read.
+    #[test]
+    fn damage_for_test_is_seen_even_when_another_thread_is_reading() {
+        for round in 0..40 {
+            let dir = scratch(&format!("damage-busy-{round}"));
+            let s = Arc::new(Store::open_at(&dir.join("wingman.db")).unwrap());
+            s.record_usage("2026-10-15", "a", "m", Some(0.1), None)
+                .unwrap();
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let reader = {
+                let (s, stop) = (Arc::clone(&s), Arc::clone(&stop));
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::SeqCst) {
+                        let _ = s.day_total("2026-10-15");
+                    }
+                })
+            };
+            std::thread::sleep(Duration::from_millis(5));
+            s.damage_file_for_test();
+            // Let the reader (and nothing else) run into the garbage first.
+            std::thread::sleep(Duration::from_millis(20));
+            stop.store(true, Ordering::SeqCst);
+            reader.join().unwrap();
+            let _ = s.day_total("2026-10-15");
+            let _ = s.day_total("2026-10-15");
+            assert_eq!(damaged_copies(&dir), 1, "round {round}: damage not seen");
+            drop(s);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A dropped subscription is not called any more.
+    #[test]
+    fn a_dropped_subscription_is_not_called() {
+        let (s, dir) = store_damaged_while_open("runtime-unsubscribed");
+        let s = Arc::new(s);
+        let calls = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&calls);
+        drop(s.on_replaced(Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        })));
+        let _ = s.day_total("2026-10-15");
+        let _ = s.day_total("2026-10-15");
+        assert_eq!(damaged_copies(&dir), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Detached and the file really is damaged: it goes aside and a fresh one
+    /// opens, so the store is not left empty until restart.
+    #[test]
+    fn a_detached_store_over_a_damaged_file_gets_a_fresh_one() {
+        let dir = scratch("detached-damaged");
+        let path = dir.join("wingman.db");
+        let s = Store::open_at(&path).unwrap();
+        s.record_usage("2026-10-15", "a", "m", Some(0.1), None)
+            .unwrap();
+        s.lock()
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA shrink_memory;")
+            .unwrap();
+        std::fs::write(&path, vec![b'x'; 8192]).unwrap();
+        detached_store(&s);
+
+        assert_eq!(s.day_total("2026-10-15").unwrap(), None);
+        s.record_usage("2026-10-16", "a", "m", Some(0.2), None)
+            .unwrap();
+        assert_eq!(damaged_copies(&dir), 1);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A chunk saved while the full-text triggers are gone: the table is fine,
+    /// the index no longer agrees with it. `quick_check` cannot see that.
+    fn store_with_index_out_of_step(name: &str) -> (Store, PathBuf) {
+        let (s, dir) = knowledge_store(name);
+        {
+            let conn = s.lock();
+            conn.execute_batch("DROP TRIGGER chunk_fts_insert;")
+                .unwrap();
+            conn.execute(
+                "INSERT INTO chunk (doc_id, ordinal, text, text_hash, tokens)
+                 VALUES (1, 0, 'ledgerword in the notes', 'h0', 4)",
+                [],
+            )
+            .unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER chunk_fts_insert AFTER INSERT ON chunk BEGIN
+                     INSERT INTO chunk_fts (rowid, text) VALUES (new.id, new.text);
+                 END;",
+            )
+            .unwrap();
+            assert_eq!(fts_hits(&conn, "ledgerword"), 0, "the index misses it");
+            assert!(!file_is_damaged(&conn), "quick_check passes");
+        }
+        s.record_usage("2026-10-15", "a", "m", Some(0.1), None)
+            .unwrap();
+        (s, dir)
+    }
+
+    /// #1159: an index that disagrees with its table is rebuilt in place. The
+    /// file is not moved aside and the usage history stays.
+    #[test]
+    fn an_index_out_of_step_is_rebuilt_without_losing_anything() {
+        let _serial = FTS_EVENT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let (s, dir) = store_with_index_out_of_step("fts-rebuild");
+        // A virtual-table error is what a mismatched index raises.
+        let _ = StoreError::from(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT_VTAB),
+            None,
+        ));
+
+        assert!(s.day_total("2026-10-15").unwrap().is_some(), "history kept");
+        assert_eq!(s.fts_hits("ledgerword").unwrap(), 1, "searchable again");
+        assert_eq!(damaged_copies(&dir), 0, "the file stays where it is");
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Tests that move the process-wide virtual-table counter run one at a
+    /// time, so one cannot make another store check its index.
+    static FTS_EVENT_TESTS: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn the_extended_code_for_a_damaged_virtual_table_counts_as_corrupt() {
+        let vtab = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT_VTAB),
+            None,
+        );
+        assert_eq!(rusqlite::ffi::SQLITE_CORRUPT_VTAB, 267);
+        assert_eq!(rusqlite::ffi::SQLITE_CORRUPT_VTAB & 0xff, 11);
+        assert!(is_corrupt(&vtab));
+        assert!(is_fts_corrupt(&vtab));
+        let plain = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+            None,
+        );
+        assert!(is_corrupt(&plain));
+        assert!(!is_fts_corrupt(&plain));
+    }
+
+    /// A rebuild that fails for a reason other than damage is retried later,
+    /// not reported as healthy.
+    #[test]
+    fn a_rebuild_that_fails_for_another_reason_is_retried() {
+        let busy = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            None,
+        );
+        assert!(matches!(
+            rebuild_verdict(Err(busy)),
+            RebuildVerdict::Retry(_)
+        ));
+        let full = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+            None,
+        );
+        assert!(matches!(
+            rebuild_verdict(Err(full)),
+            RebuildVerdict::Retry(_)
+        ));
+        let vtab = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT_VTAB),
+            None,
+        );
+        assert!(matches!(
+            rebuild_verdict(Err(vtab)),
+            RebuildVerdict::Damaged
+        ));
+        assert!(matches!(rebuild_verdict(Ok(())), RebuildVerdict::Rebuilt));
+    }
+
+    /// Real damage to the full-text index, one kind at a time.
+    fn store_with_indexed_chunks(name: &str) -> (Store, PathBuf) {
+        let (s, dir) = knowledge_store(name);
+        {
+            let conn = s.lock();
+            for (i, text) in [
+                "ledgerword in the notes",
+                "second page about ledgerword budgets",
+                "third unrelated paragraph",
+                "fourth ledgerword entry",
+            ]
+            .iter()
+            .enumerate()
+            {
+                conn.execute(
+                    "INSERT INTO chunk (doc_id, ordinal, text, text_hash, tokens)
+                     VALUES (1, ?1, ?2, ?3, 4)",
+                    rusqlite::params![i as i64, text, format!("h{i}")],
+                )
+                .unwrap();
+            }
+            assert_eq!(fts_hits(&conn, "ledgerword"), 3);
+        }
+        s.record_usage("2026-10-15", "a", "m", Some(0.1), None)
+            .unwrap();
+        (s, dir)
+    }
+
+    /// The extended code a query raised, or `None` when it ran.
+    fn extended_code(conn: &Connection, sql: &str) -> Option<i32> {
+        match conn.query_row(sql, [], |r| r.get::<_, i64>(0)) {
+            Ok(_) => None,
+            Err(rusqlite::Error::SqliteFailure(f, _)) => Some(f.extended_code),
+            Err(e) => panic!("not a SQLite failure: {e}"),
+        }
+    }
+
+    const MATCH_COUNT: &str = "SELECT count(*) FROM chunk_fts WHERE chunk_fts MATCH 'ledgerword'";
+
+    /// MEASURED 2026-10-17 (SQLite bundled with rusqlite): real damage to the
+    /// full-text index raises extended code 267 (`SQLITE_CORRUPT_VTAB`), so
+    /// `is_fts_corrupt` recognises it, for the index's segment rows and for
+    /// its `docsize` rows. Only the `docsize` kind passes `quick_check`, so
+    /// only that one reaches the in-place rebuild. Damage to the segment rows
+    /// is also seen by `quick_check`, so the whole file is moved aside.
+    #[test]
+    fn real_index_damage_raises_the_virtual_table_code() {
+        let _serial = FTS_EVENT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let query = "\"ledgerword\"";
+
+        // docsize rows gone: 267 on a ranked read, quick_check passes, index rebuilt.
+        let (s, dir) = store_with_indexed_chunks("fts-real-docsize");
+        {
+            let conn = s.lock();
+            conn.execute_batch("DELETE FROM chunk_fts_docsize;")
+                .unwrap();
+            assert_eq!(
+                extended_code(&conn, MATCH_COUNT),
+                None,
+                "a bare count does not read docsize"
+            );
+            assert!(!file_is_damaged(&conn), "quick_check passes");
+        }
+        let before = FTS_CORRUPT_EVENTS.load(Ordering::SeqCst);
+        let err = s.search_chunks("C:/Notes", query, 10).unwrap_err();
+        assert!(matches!(err, StoreError::Corrupt(_)), "{err:?}");
+        assert_eq!(FTS_CORRUPT_EVENTS.load(Ordering::SeqCst), before + 1);
+        assert!(s.day_total("2026-10-15").unwrap().is_some(), "history kept");
+        assert_eq!(s.fts_hits("ledgerword").unwrap(), 3, "index rebuilt");
+        assert_eq!(s.search_chunks("C:/Notes", query, 10).unwrap().len(), 3);
+        assert_eq!(damaged_copies(&dir), 0, "the file stays where it is");
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Segment rows gone: 267 on read, and quick_check sees it too. Only
+        // derived index data is broken, so the index is rebuilt in place (#1189).
+        let (s, dir) = store_with_indexed_chunks("fts-real-segments");
+        {
+            let conn = s.lock();
+            conn.execute_batch("DELETE FROM chunk_fts_data WHERE id > 10;")
+                .unwrap();
+            assert_eq!(
+                extended_code(&conn, MATCH_COUNT),
+                Some(rusqlite::ffi::SQLITE_CORRUPT_VTAB)
+            );
+            assert!(file_is_damaged(&conn), "quick_check sees this kind");
+        }
+        let before = FTS_CORRUPT_EVENTS.load(Ordering::SeqCst);
+        assert!(s.search_chunks("C:/Notes", query, 10).is_err());
+        assert_eq!(FTS_CORRUPT_EVENTS.load(Ordering::SeqCst), before + 1);
+        assert!(s.day_total("2026-10-15").unwrap().is_some(), "history kept");
+        assert_eq!(s.fts_hits("ledgerword").unwrap(), 3, "index rebuilt");
+        assert_eq!(s.search_chunks("C:/Notes", query, 10).unwrap().len(), 3);
+        assert_eq!(damaged_copies(&dir), 0, "the file stays where it is");
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #1189: when the index cannot be rebuilt in place (a shadow table is
+    /// gone) it is dropped and created again; history and chunks stay.
+    #[test]
+    fn a_broken_index_table_is_created_again_without_losing_history() {
+        let _serial = FTS_EVENT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let (s, dir) = store_with_indexed_chunks("fts-dropped-shadow");
+        {
+            let conn = s.lock();
+            conn.execute_batch("DROP TABLE chunk_fts_config;").unwrap();
+        }
+        let _ = StoreError::from(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT_VTAB),
+            None,
+        ));
+        assert!(s.day_total("2026-10-15").unwrap().is_some(), "history kept");
+        assert_eq!(s.fts_hits("ledgerword").unwrap(), 3, "index rebuilt");
+        assert_eq!(damaged_copies(&dir), 0, "the file stays where it is");
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #1189: the index created again has the same definition as the one the
+    /// migrations create, so the two copies of it cannot drift apart.
+    #[test]
+    fn recreated_index_matches_the_migrated_definition() {
+        fn definition(conn: &Connection) -> String {
+            let sql: String = conn
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE name = 'chunk_fts'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            sql.split_whitespace().collect::<Vec<_>>().join(" ")
+        }
+        let (fresh, dir_a) = knowledge_store("fts-def-fresh");
+        let (s, dir_b) = store_with_indexed_chunks("fts-def-recreated");
+        let wanted = definition(&fresh.lock());
+        assert!(wanted.contains("fts5"), "{wanted}");
+        {
+            let conn = s.lock();
+            recreate_fts_index(&conn).unwrap();
+            assert_eq!(definition(&conn), wanted);
+            assert_eq!(fts_hits(&conn, "ledgerword"), 3);
+        }
+        drop(fresh);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    /// #1189: damage outside the index still moves the whole file aside.
+    #[test]
+    fn damage_to_the_chunk_table_still_moves_the_file_aside() {
+        let _serial = FTS_EVENT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let (s, dir) = store_with_indexed_chunks("fts-chunk-damage");
+        s.damage_file_for_test();
+        // The first read runs into the garbage; the next lock heals.
+        let _ = s.day_total("2026-10-15");
+        assert_eq!(s.day_total("2026-10-15").unwrap(), None, "history lost");
+        assert_eq!(damaged_copies(&dir), 1);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A corrupt error that did not come from the full-text index does not
+    /// pay for the O(corpus) index check.
+    #[test]
+    fn a_corrupt_error_outside_the_index_does_not_rebuild_it() {
+        let _serial = FTS_EVENT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let (s, dir) = store_with_index_out_of_step("fts-not-checked");
+        let _ = StoreError::from(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+            None,
+        ));
+
+        assert!(s.day_total("2026-10-15").unwrap().is_some());
+        assert_eq!(s.fts_hits("ledgerword").unwrap(), 0, "index left alone");
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An index that agrees with its table is left alone.
+    #[test]
+    fn a_healthy_index_is_not_rebuilt() {
+        let (s, dir) = knowledge_store("fts-healthy");
+        {
+            let conn = s.lock();
+            conn.execute(
+                "INSERT INTO chunk (doc_id, ordinal, text, text_hash, tokens)
+                 VALUES (1, 0, 'ledgerword in the notes', 'h0', 4)",
+                [],
+            )
+            .unwrap();
+            assert!(!fts_index_out_of_step(&conn));
+        }
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The file is gone: opening it creates a new one, and the notice must say
+    /// so rather than claim the old data is back.
+    #[test]
+    fn a_detached_store_whose_file_is_gone_says_it_started_a_new_one() {
+        let dir = scratch("detached-gone");
+        let path = dir.join("wingman.db");
+        let s = Store::open_at(&path).unwrap();
+        detached_store(&s);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(dir.join(format!("wingman.db{suffix}")));
+        }
+
+        let mut conn = s.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = s.heal_state.lock().unwrap_or_else(|e| e.into_inner());
+        match s.heal(&mut conn, &mut state) {
+            Heal::Replaced(text) => {
+                assert!(text.contains("missing"), "{text}");
+                assert!(!text.contains("open again"), "{text}");
+                assert!(!text.contains('\u{2014}'), "{text}");
+            }
+            Heal::Reopened => panic!("a new file is not a reopen"),
+            _ => panic!("expected a replaced store"),
+        }
+        assert!(path.exists());
+        drop(state);
+        drop(conn);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #1158: a file that went missing (not damaged) is replaced by an empty
+    /// one, so subscribers holding old row ids are told to start again.
+    #[test]
+    fn a_store_started_over_a_missing_file_tells_its_subscribers() {
+        let dir = scratch("missing-subscribers");
+        let path = dir.join("wingman.db");
+        let s = Arc::new(Store::open_at(&path).unwrap());
+        detached_store(&s);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(dir.join(format!("wingman.db{suffix}")));
+        }
+        let calls = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&calls);
+        let sub = s.on_replaced(Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        assert_eq!(s.day_total("2026-10-15").unwrap(), None);
+        assert!(path.exists());
+        assert_eq!(damaged_copies(&dir), 0, "nothing was damaged");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        drop(sub);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// While the file cannot be opened, a detached store tries once per gap,
+    /// not on every lock.
+    #[test]
+    fn a_detached_store_opens_the_file_once_per_retry_gap() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = scratch("detached-gap");
+        let path = dir.join("wingman.db");
+        let s = Store::open_at(&path).unwrap();
+        s.record_usage("2026-10-15", "a", "m", Some(0.1), None)
+            .unwrap();
+        s.lock()
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA shrink_memory;")
+            .unwrap();
+        detached_store(&s);
+        // No sharing at all: opening the file fails until the hold is dropped.
+        let hold = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+
+        drop(s.lock());
+        assert!(s.heal_state.lock().unwrap().detached);
+        assert!(s.heal_state.lock().unwrap().not_before.is_some());
+        drop(hold);
+        // The file is free now, but the gap has not passed: no attempt.
+        drop(s.lock());
+        drop(s.lock());
+        assert!(s.heal_state.lock().unwrap().detached, "the gap was ignored");
+        expire_retry_wait(&s);
+        drop(s.lock());
+        assert!(!s.heal_state.lock().unwrap().detached);
+        assert!(s.day_total("2026-10-15").unwrap().is_some());
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The undo after a failed move reports whether a file connection is back.
+    #[test]
+    fn reopen_original_reports_whether_it_got_the_file_back() {
+        let dir = scratch("reopen-original");
+        let path = dir.join("wingman.db");
+        let mut conn = Connection::open_in_memory().unwrap();
+        assert!(
+            !reopen_original(&mut conn, &path),
+            "no file, nothing created"
+        );
+        assert!(!path.exists());
+        // A directory where the file should be cannot be opened as a database.
+        std::fs::create_dir(&path).unwrap();
+        assert!(!reopen_original(&mut conn, &path));
+        std::fs::remove_dir(&path).unwrap();
+        drop(Store::open_at(&path).unwrap());
+        assert!(reopen_original(&mut conn, &path));
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_reopened_notice_is_plain() {
+        let text = reopened_notice();
+        assert!(!text.contains('\u{2014}'), "{text}");
+        assert!(!text.contains("copy was kept"), "no file was moved: {text}");
+    }
+
+    #[test]
+    fn a_healthy_store_is_never_moved_aside_after_a_corrupt_error_elsewhere() {
+        let dir = scratch("runtime-healthy");
+        let s = Store::open_at(&dir.join("wingman.db")).unwrap();
+        s.record_usage("2026-10-15", "a", "m", Some(0.1), None)
+            .unwrap();
+        // Any corrupt-class error in the process makes every store check itself.
+        let _ = StoreError::from(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+            None,
+        ));
+        assert!(s.day_total("2026-10-15").unwrap().is_some());
+        assert_eq!(damaged_copies(&dir), 0);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn if_the_damaged_file_cannot_be_moved_the_store_fails_without_panicking() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (s, dir) = store_damaged_while_open("runtime-stuck");
+        // Share read and write but not delete: the rename must fail.
+        let _hold = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(dir.join("wingman.db"))
+            .unwrap();
+
+        assert!(s.day_total("2026-10-15").is_err());
+        // Healing fails here; every later call is an ordinary error, not a panic.
+        assert!(s.day_total("2026-10-15").is_err());
+        assert!(s.record_usage("2026-10-16", "a", "m", None, None).is_err());
+        assert_eq!(damaged_copies(&dir), 0);
+        // The failed move was undone: the file is open again, not detached.
+        assert!(!s.heal_state.lock().unwrap().detached);
+        drop(_hold);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The file is held for a moment (antivirus, backup): the store keeps the
+    /// original file and heals on a later call instead of staying empty.
+    #[test]
+    fn a_store_that_could_not_move_the_file_heals_once_it_is_free() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (s, dir) = store_damaged_while_open("runtime-released");
+        let hold = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(dir.join("wingman.db"))
+            .unwrap();
+
+        assert!(s.day_total("2026-10-15").is_err());
+        expire_retry_wait(&s);
+        assert!(s.day_total("2026-10-15").is_err());
+        drop(hold);
+        expire_retry_wait(&s);
+
+        assert_eq!(s.day_total("2026-10-15").unwrap(), None);
+        s.record_usage("2026-10-16", "a", "m", Some(0.2), None)
+            .unwrap();
+        assert!(s.day_total("2026-10-16").unwrap().is_some());
+        assert_eq!(damaged_copies(&dir), 1);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file that stays held is not checked on every lock.
+    #[test]
+    fn a_stuck_heal_waits_before_trying_again() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (s, dir) = store_damaged_while_open("runtime-wait");
+        let hold = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(dir.join("wingman.db"))
+            .unwrap();
+        assert!(s.day_total("2026-10-15").is_err());
+        assert!(s.day_total("2026-10-15").is_err());
+        drop(hold);
+
+        // Free now, but the wait has not passed: no heal yet.
+        assert!(s.day_total("2026-10-15").is_err());
+        assert_eq!(damaged_copies(&dir), 0);
+        expire_retry_wait(&s);
+        assert_eq!(s.day_total("2026-10-15").unwrap(), None);
+        assert_eq!(damaged_copies(&dir), 1);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_quarantines_in_one_second_keep_both_copies() {
+        let dir = scratch("same-second");
+        let db = dir.join("wingman.db");
+        std::fs::write(&db, b"first").unwrap();
+        let a = quarantine_at(&db, Some(500)).unwrap();
+        std::fs::write(&db, b"second").unwrap();
+        let b = quarantine_at(&db, Some(500)).unwrap();
+        assert_ne!(a, b);
+        assert_eq!(std::fs::read(&a).unwrap(), b"first");
+        assert_eq!(std::fs::read(&b).unwrap(), b"second");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The database moved but its `-wal` could not: the move is undone, so the
+    /// stale log never meets a fresh database.
+    #[test]
+    fn a_half_finished_quarantine_is_undone() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = scratch("half-move");
+        let db = dir.join("wingman.db");
+        let wal = dir.join("wingman.db-wal");
+        std::fs::write(&db, b"main").unwrap();
+        std::fs::write(&wal, b"log").unwrap();
+        let hold = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(&wal)
+            .unwrap();
+
+        assert!(quarantine_at(&db, Some(700)).is_err());
+        drop(hold);
+
+        assert_eq!(std::fs::read(&db).unwrap(), b"main");
+        assert_eq!(std::fs::read(&wal).unwrap(), b"log");
+        assert_eq!(damaged_copies(&dir), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leftover_side_files_are_noticed() {
+        let dir = scratch("side-files");
+        let db = dir.join("wingman.db");
+        assert!(!side_files_present(&db));
+        std::fs::write(dir.join("wingman.db-shm"), b"x").unwrap();
+        assert!(side_files_present(&db));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_runtime_notice_says_what_was_lost_and_where_the_copy_is() {
+        let kept = runtime_recovery_notice(Ok(Path::new("C:/x/wingman.db.corrupt-5")));
+        assert!(kept.contains("wingman.db.corrupt-5"), "{kept}");
+        assert!(kept.contains("history"), "{kept}");
+        assert!(kept.contains("documents"), "{kept}");
+        let stuck = runtime_recovery_notice(Err("in use"));
+        assert!(stuck.contains("in use"), "{stuck}");
+        assert!(stuck.contains("not being saved"), "{stuck}");
+        for t in [kept, stuck] {
+            assert!(!t.contains('\u{2014}'), "{t}");
+        }
+    }
+
+    #[test]
+    fn a_stuck_index_rebuild_does_not_claim_history_is_lost() {
+        // #1182: only the search index is affected, history is still saved.
+        let t = index_stuck_notice("disk full");
+        assert!(t.contains("disk full"), "{t}");
+        assert!(t.contains("search"), "{t}");
+        assert!(!t.contains("not being saved"), "{t}");
+        assert!(!t.contains('\u{2014}'), "{t}");
+    }
+
+    #[test]
+    fn the_index_notice_never_hides_the_file_notice() {
+        let mut state = HealState::default();
+        let index = stuck_notice_once(&mut state, true, "busy").unwrap();
+        assert!(index.contains("search"), "{index}");
+        assert!(stuck_notice_once(&mut state, true, "busy").is_none());
+        let file = stuck_notice_once(&mut state, false, "in use").unwrap();
+        assert!(file.contains("not being saved"), "{file}");
+        assert!(stuck_notice_once(&mut state, false, "in use").is_none());
     }
 
     #[test]
@@ -972,14 +2271,14 @@ mod tests {
 
     #[test]
     fn only_the_first_notice_of_a_run_is_kept() {
-        // Process-wide state: take whatever earlier tests left, then check
-        // that a second note after the first is dropped.
-        let _ = take_notice();
-        note("first".to_string());
-        note("second".to_string());
-        let got = take_notice();
-        assert!(got.is_none() || got.as_deref() == Some("first"), "{got:?}");
-        assert_eq!(take_notice(), None);
+        // Local slots: the process-wide ones are written by other tests
+        // running at the same time.
+        let used = AtomicBool::new(false);
+        let slot = Mutex::new(None);
+        note_in(&used, &slot, "first".to_string());
+        note_in(&used, &slot, "second".to_string());
+        assert_eq!(slot.lock().unwrap().take().as_deref(), Some("first"));
+        assert_eq!(*slot.lock().unwrap(), None);
     }
 
     #[test]

@@ -40,6 +40,14 @@ use toml_edit::{DocumentMut, Item, Table, TableLike, Value};
 use crate::config::Config;
 use crate::mode::Mode;
 
+/// A `Config` as a `toml::Value`, through its TOML text. `Value::try_from(config)`
+/// would compile a second serializer for every `Config` type next to the one that
+/// saves the file; going through the text reuses it (#1095).
+fn config_value(config: &Config) -> Result<toml::Value> {
+    let text = toml::to_string(config)?;
+    Ok(toml::from_str::<toml::Value>(&text)?)
+}
+
 /// One key to change in `config.toml`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FieldChange {
@@ -120,7 +128,23 @@ impl FieldChange {
         }
         let create = !matches!(self, FieldChange::Remove { .. });
         let mut table: &mut dyn TableLike = doc.as_table_mut();
-        for name in parents {
+        let mut parents = parents.iter().peekable();
+        while let Some(name) = parents.next() {
+            // A number after a list's name is a position in that list of
+            // tables (`providers.compat.1.api_key`): the one entry's field
+            // changes and its neighbours and comments stay.
+            if let Some(index) = parents.peek().and_then(|n| n.parse::<usize>().ok()) {
+                let list = table
+                    .get_mut(name)
+                    .and_then(Item::as_array_of_tables_mut)
+                    .with_context(|| format!("`{name}` in config.toml is not a list of tables"))?;
+                parents.next();
+                table = list
+                    .get_mut(index)
+                    .map(|t| t as &mut dyn TableLike)
+                    .with_context(|| format!("`{name}` in config.toml has no entry {index}"))?;
+                continue;
+            }
             if !table.contains_key(name) {
                 if !create {
                     return Ok(());
@@ -293,8 +317,8 @@ fn to_value(v: &toml::Value) -> Value {
 /// and blanked inside any whole table or array that is set: keys go to
 /// Credential Manager, never to the file.
 pub fn diff(before: &Config, after: &Config) -> Result<Vec<FieldChange>> {
-    let mut before = toml::Value::try_from(before).context("could not read the old settings")?;
-    let mut after = toml::Value::try_from(after).context("could not read the new settings")?;
+    let mut before = config_value(before).context("could not read the old settings")?;
+    let mut after = config_value(after).context("could not read the new settings")?;
     blank_secrets(&mut before);
     blank_secrets(&mut after);
     let mut out = Vec::new();
@@ -341,6 +365,68 @@ fn push_set(path: &[String], value: &toml::Value, out: &mut Vec<FieldChange>) {
     });
 }
 
+/// The changes that blank, in the file, the keys a load just moved into
+/// Credential Manager (#899): `before` is the config as the file read it,
+/// `after` the same once the import ran. A provider whose key went from set to
+/// empty is one `api_key = ""`; so is each compat entry, addressed by its
+/// position in the list, with a check that the entry there still has the same
+/// name (a list that changed meanwhile fails the write instead of blanking
+/// another entry's key). A key that could not be stored is not in the changes:
+/// it stays in the file and is imported on the next load rather than be lost.
+/// Comments and unknown keys, inside compat entries too, are untouched.
+pub fn blanked_key_changes(before: &Config, after: &Config) -> Result<Vec<FieldChange>> {
+    let tb = config_value(before).context("could not read the old settings")?;
+    let ta = config_value(after).context("could not read the new settings")?;
+    let mut out = Vec::new();
+    for provider in ["openai", "anthropic", "gemini"] {
+        let path = vec![
+            "providers".to_string(),
+            provider.to_string(),
+            "api_key".to_string(),
+        ];
+        let was = value_at(&tb, &path).is_some_and(|v| !is_blank_string(v));
+        let now = !value_at(&ta, &path).is_some_and(|v| !is_blank_string(v));
+        if was && now {
+            out.push(FieldChange::Set {
+                path,
+                value: toml::Value::String(String::new()),
+            });
+        }
+    }
+    let list = ["providers".to_string(), "compat".to_string()];
+    let (was, now) = (value_at(&tb, &list), value_at(&ta, &list));
+    if let (Some(toml::Value::Array(was)), Some(toml::Value::Array(now))) = (was, now) {
+        if was.len() != now.len() {
+            bail!("the compat list changed while its keys were imported");
+        }
+        for (i, (was, now)) in was.iter().zip(now).enumerate() {
+            let key = |v: &toml::Value| v.get("api_key").is_some_and(|k| !is_blank_string(k));
+            if !key(was) || key(now) {
+                continue;
+            }
+            let entry = |field: &str| -> Vec<String> {
+                let mut p = list.to_vec();
+                p.push(i.to_string());
+                p.push(field.to_string());
+                p
+            };
+            if let Some(name) = was.get("name") {
+                // Sets the name to what it is: a check that this is the entry.
+                out.push(FieldChange::SetIfUnchanged {
+                    path: entry("name"),
+                    expected: Some(name.clone()),
+                    value: name.clone(),
+                });
+            }
+            out.push(FieldChange::Set {
+                path: entry("api_key"),
+                value: toml::Value::String(String::new()),
+            });
+        }
+    }
+    Ok(out)
+}
+
 /// Drops every change whose key is changed again later, keeping the later one
 /// ("latest wins") and the order of the survivors.
 pub fn coalesce(changes: Vec<FieldChange>) -> Vec<FieldChange> {
@@ -378,16 +464,18 @@ fn write_batch(path: &Path, jobs: &[&[FieldChange]]) -> Vec<Result<(), String>> 
 /// `config` with `changes` applied on top, for changes that could not be written
 /// to the file but are live until quit: a reload from disk would otherwise
 /// silently revert them. Load-time notes that are not part of the file
-/// (`unreadable_secrets`, `load_problem`) carry over.
+/// (`unreadable_secrets`, `keys_left_in_file`, `load_problem`) carry over.
 pub fn reapply(config: &Config, changes: &[FieldChange]) -> Result<Config> {
-    let mut value = toml::Value::try_from(config).context("could not read the settings")?;
+    let mut value = config_value(config).context("could not read the settings")?;
     for change in changes {
         change_value(&mut value, change)?;
     }
-    let mut out: Config = value
-        .try_into()
-        .context("could not apply the unsaved change")?;
+    // Through text, not `Value::try_into`: that would compile a second copy of
+    // every `Config` deserializer, for `toml::Value` as well as for the parser (#1096).
+    let text = toml::to_string(&value).context("could not apply the unsaved change")?;
+    let mut out: Config = toml::from_str(&text).context("could not apply the unsaved change")?;
     out.unreadable_secrets = config.unreadable_secrets.clone();
+    out.keys_left_in_file = config.keys_left_in_file.clone();
     out.load_problem = config.load_problem.clone();
     Ok(out)
 }
@@ -426,12 +514,36 @@ fn change_value(root: &mut toml::Value, change: &FieldChange) -> Result<()> {
 /// instead and says so. Leaf changes are left alone: a typed value wins over an
 /// older one.
 pub fn guard_whole_values(changes: Vec<FieldChange>, before: &Config) -> Result<Vec<FieldChange>> {
-    let mut before = toml::Value::try_from(before).context("could not read the old settings")?;
+    let mut before = config_value(before).context("could not read the old settings")?;
     blank_secrets(&mut before);
     Ok(changes
         .into_iter()
         .map(|change| match change {
             FieldChange::Set { path, value } if value.is_array() || value.is_table() => {
+                let expected = value_at(&before, &path).cloned();
+                FieldChange::SetIfUnchanged {
+                    path,
+                    expected,
+                    value,
+                }
+            }
+            other => other,
+        })
+        .collect())
+}
+
+/// Makes every value change in `changes` conditional on the file still holding
+/// what `before` held there, scalars included. For an Undo: it puts back only
+/// what the change wrote, so a value the user edited by hand since is refused
+/// rather than overwritten with the stale old one. A removal cannot be
+/// conditional and stays as it is.
+pub fn guard_every_value(changes: Vec<FieldChange>, before: &Config) -> Result<Vec<FieldChange>> {
+    let mut before = config_value(before).context("could not read the old settings")?;
+    blank_secrets(&mut before);
+    Ok(changes
+        .into_iter()
+        .map(|change| match change {
+            FieldChange::Set { path, value } => {
                 let expected = value_at(&before, &path).cloned();
                 FieldChange::SetIfUnchanged {
                     path,
@@ -465,8 +577,12 @@ pub fn file_baseline(path: &Path) -> Option<Config> {
     }
 }
 
+/// The value at `path`; a number steps into a list by position.
 fn value_at<'a>(root: &'a toml::Value, path: &[String]) -> Option<&'a toml::Value> {
-    path.iter().try_fold(root, |at, key| at.get(key.as_str()))
+    path.iter().try_fold(root, |at, key| match at {
+        toml::Value::Array(list) => list.get(key.parse::<usize>().ok()?),
+        _ => at.get(key.as_str()),
+    })
 }
 
 /// Refuses a [`FieldChange::SetIfUnchanged`] whose key no longer holds what the
@@ -496,7 +612,7 @@ fn effective_on_disk(text: &str, changes: &[FieldChange]) -> Option<toml::Value>
     {
         return None;
     }
-    let mut value = toml::Value::try_from(Config::parse_or_default(text)).ok()?;
+    let mut value = config_value(&Config::parse_or_default(text)).ok()?;
     blank_secrets(&mut value);
     Some(value)
 }
@@ -504,6 +620,11 @@ fn effective_on_disk(text: &str, changes: &[FieldChange]) -> Option<toml::Value>
 /// Reads `path` fresh, applies `changes`, writes atomically. See the module doc
 /// for the rules.
 pub fn write_changes(path: &Path, changes: &[FieldChange]) -> Result<()> {
+    // No changes (a reload, #901) is no write: not even a file that does not
+    // parse is refused for it.
+    if changes.is_empty() {
+        return Ok(());
+    }
     write_changes_with(path, changes, &mut |_| {})
 }
 
@@ -648,6 +769,10 @@ pub struct Outcome {
     /// an answer already on screen, and a press of the Wingman key is refused until
     /// its answer has been applied.
     pub from_settings: bool,
+    /// The job is the tray's Reload settings: a reload is the file as the truth
+    /// again, so a change that failed to save earlier is dropped, and a key the
+    /// store could not give back is said.
+    pub from_reload: bool,
     /// Say nothing when the write works: something else on screen (the Settings
     /// window's own controls) already shows the change. A failure still ends in a
     /// card.
@@ -666,7 +791,19 @@ impl Outcome {
             fail_headline: format!("Using {label}: not saved"),
             fail_note: "It will revert when you quit.".to_string(),
             from_settings: false,
+            from_reload: false,
             quiet_ok: false,
+        }
+    }
+
+    /// "Reload settings" from the tray (#901): no field changes, only the read.
+    pub fn reload() -> Self {
+        Self {
+            ok_headline: "Settings reloaded".to_string(),
+            fail_headline: "Couldn't reload settings".to_string(),
+            fail_note: "Wingman is still using the settings it had.".to_string(),
+            from_reload: true,
+            ..Self::simple("Settings reloaded")
         }
     }
 
@@ -679,21 +816,23 @@ impl Outcome {
         }
     }
 
-    /// A save from the Settings window. On failure nothing was applied, and a key
-    /// typed there was not stored.
-    pub fn settings_save() -> Self {
+    /// One change from the Settings window (#875), named `label` ("Card corner").
+    /// The window says so itself when it works (its status line), so there is no
+    /// card; on failure nothing was applied, and a card says so only when the
+    /// window cannot (it closed first).
+    pub fn settings_field(label: &str) -> Self {
         Self {
-            ok_headline: "Settings saved".to_string(),
+            ok_headline: label.to_string(),
             ok_detail: String::new(),
             ok_secs: 3,
             ok_setup: false,
-            fail_headline: "Couldn't save settings".to_string(),
-            fail_note: "Your changes were not applied and Wingman is still using its previous \
-                        settings. A key you typed was not stored, so enter it again after \
-                        fixing this."
+            fail_headline: format!("Couldn't save {label}"),
+            fail_note: "Wingman is still using the old value. A key you typed was not stored, \
+                        so enter it again after fixing this."
                 .to_string(),
             from_settings: true,
-            quiet_ok: false,
+            from_reload: false,
+            quiet_ok: true,
         }
     }
 }
@@ -889,6 +1028,23 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
 
+    /// `config_value` (through text) must give the same tree as serializing the
+    /// config straight to a `toml::Value`, for the default config and for one with
+    /// a non-default `f32`, whose shortest form reads back as the same `f32`.
+    #[test]
+    fn config_value_matches_a_direct_value() {
+        let mut config = Config::default();
+        let direct = toml::Value::try_from(&config).unwrap();
+        assert_eq!(config_value(&config).unwrap(), direct);
+        config.ui.text_scale = 1.5;
+        let direct = toml::Value::try_from(&config).unwrap();
+        assert_eq!(config_value(&config).unwrap(), direct);
+        config.ui.text_scale = 1.1;
+        let via_text = config_value(&config).unwrap();
+        let scale = via_text["ui"]["text_scale"].as_float().unwrap();
+        assert_eq!(scale as f32, 1.1_f32);
+    }
+
     /// A hand-edited file: comments of every kind, an unknown key and table, an
     /// inline table, an array, and values in a non-default order.
     const HAND_EDITED: &str = r#"# My Wingman settings. Hand-edited, please keep.
@@ -931,6 +1087,36 @@ x = 1
 
     fn cleanup(path: &Path) {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// #901: a reload sends no changes, so it must neither refuse nor touch a
+    /// file that does not parse (the load then reports it as a problem card).
+    #[test]
+    fn no_changes_write_nothing_and_do_not_refuse_a_broken_file() {
+        let path = scratch("no-changes");
+        std::fs::write(&path, "mode = [unclosed\r\n").unwrap();
+        write_changes(&path, &[]).expect("an empty job is not a write");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "mode = [unclosed\r\n"
+        );
+        let missing = path.with_file_name("absent.toml");
+        write_changes(&missing, &[]).expect("nothing to write");
+        assert!(!missing.exists());
+        cleanup(&path);
+    }
+
+    #[test]
+    fn a_reload_outcome_is_marked_and_worded() {
+        let o = Outcome::reload();
+        assert!(o.from_reload && !o.from_settings && !o.ok_setup);
+        assert_eq!(o.ok_headline, "Settings reloaded");
+        assert_eq!(o.fail_headline, "Couldn't reload settings");
+        assert!(!o.fail_headline.contains("Using"), "{}", o.fail_headline);
+        assert!(!o.fail_note.contains("revert"), "{}", o.fail_note);
+        assert!(!o.fail_headline.contains('\u{2014}') && !o.fail_note.contains('\u{2014}'));
+        assert!(!Outcome::simple("x").from_reload);
+        assert!(!Outcome::settings_field("x").from_reload);
     }
 
     fn crlf(s: &str) -> String {
@@ -1166,6 +1352,59 @@ x = 1
         assert_eq!(loaded.providers.compat.len(), 1);
         assert_eq!(loaded.providers.compat[0].name, "b");
         assert!(out.contains("card_seconds = 7 # keep"), "{out}");
+    }
+
+    const COMPAT_WITH_COMMENTS: &str = "# top\n[[providers.compat]]\n# the lab box\nname = \"lab\"\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\nmystery = 7\napi_key = \"k-lab\" # old\n\n[[providers.compat]]\nname = \"home\"\nbase_url = \"http://127.0.0.1:2/v1\"\nmodel = \"m\"\napi_key = \"k-home\"\n";
+
+    fn two_compat(keys: [&str; 2]) -> Config {
+        let mut config: Config = toml::from_str(COMPAT_WITH_COMMENTS).unwrap();
+        for (entry, key) in config.providers.compat.iter_mut().zip(keys) {
+            entry.api_key = key.to_string();
+        }
+        config
+    }
+
+    #[test]
+    fn blanking_compat_keys_touches_only_the_key_fields() {
+        // #899: a comment or unknown key inside a compat entry survives.
+        let before = two_compat(["k-lab", "k-home"]);
+        let after = two_compat(["", ""]);
+        let changes = blanked_key_changes(&before, &after).unwrap();
+        let out = patched("blank-compat", COMPAT_WITH_COMMENTS, &changes);
+        assert!(!out.contains("k-lab") && !out.contains("k-home"), "{out}");
+        assert!(out.contains("# the lab box"), "{out}");
+        assert!(out.contains("mystery = 7"), "{out}");
+        assert!(out.contains("# top"), "{out}");
+        let loaded: Config = toml::from_str(&out).unwrap();
+        assert_eq!(loaded.providers.compat.len(), 2);
+        assert_eq!(loaded.providers.compat[1].name, "home");
+    }
+
+    #[test]
+    fn a_compat_key_that_was_not_stored_stays_in_the_file() {
+        // #899: only the entries whose key was stored are blanked.
+        let before = two_compat(["k-lab", "k-home"]);
+        let after = two_compat(["", "k-home"]);
+        let changes = blanked_key_changes(&before, &after).unwrap();
+        let out = patched("blank-one-compat", COMPAT_WITH_COMMENTS, &changes);
+        assert!(!out.contains("k-lab"), "{out}");
+        assert!(out.contains("api_key = \"k-home\""), "{out}");
+        assert!(out.contains("mystery = 7"), "{out}");
+    }
+
+    #[test]
+    fn blanking_a_compat_key_refuses_when_the_entry_moved() {
+        // The index is only a position: if the list changed under the load, the
+        // entry at that place is another one, so nothing is written.
+        let before = two_compat(["k-lab", "k-home"]);
+        let after = two_compat(["", ""]);
+        let changes = blanked_key_changes(&before, &after).unwrap();
+        let moved = "[[providers.compat]]\nname = \"home\"\nbase_url = \"http://127.0.0.1:2/v1\"\nmodel = \"m\"\napi_key = \"k-home\"\n\n[[providers.compat]]\nname = \"lab\"\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\napi_key = \"k-lab\"\n";
+        let path = scratch("blank-compat-moved");
+        std::fs::write(&path, moved).unwrap();
+        assert!(write_changes(&path, &changes).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), moved);
+        cleanup(&path);
     }
 
     #[test]
@@ -1806,6 +2045,17 @@ x = 1
     }
 
     #[test]
+    fn reapply_keeps_the_keys_left_in_the_file() {
+        // #899: a load-time note, like `unreadable_secrets`, must survive.
+        let loaded = Config {
+            keys_left_in_file: vec!["openai".into()],
+            ..Default::default()
+        };
+        let out = reapply(&loaded, &[FieldChange::mode(Mode::Offline)]).unwrap();
+        assert_eq!(out.keys_left_in_file, vec!["openai".to_string()]);
+    }
+
+    #[test]
     fn reapply_puts_unsaved_changes_back_on_a_freshly_loaded_config() {
         let mut loaded = Config::default();
         loaded.providers.openai.api_key = "sk-hydrated".into();
@@ -2119,26 +2369,37 @@ x = 1
     #[test]
     fn a_reload_forgets_the_unsaved_changes() {
         let app = include_str!("app.rs").replace('\r', "");
-        let reload = body_of(&app, "    fn reload(&mut self) {");
-        assert!(reload.contains("unsaved.clear()"), "{reload}");
+        // #901: the reload's answer is applied by the write handler, which
+        // clears them when the job is a reload.
+        let handler = body_of(&app, "    fn on_config_written(");
+        let at = handler
+            .find("outcome.from_reload")
+            .expect("no reload branch");
+        assert!(handler[at..].contains("unsaved.clear()"), "{handler}");
     }
 
-    /// Settings saves through the writer: its Save builds the changes with
-    /// `diff` and `guard_whole_values`, posts them to the main window, and never
-    /// calls `Config::save` or touches the disk itself.
+    /// Settings changes go through the writer: `settings_commit::plan` builds the
+    /// one field's changes with `diff` and `guard_whole_values`, the window posts
+    /// them to the main window, and it never calls `Config::save` or touches the
+    /// disk itself.
     #[test]
     fn the_settings_window_saves_through_the_writer_thread() {
+        let plan = include_str!("ui/settings_commit.rs").replace('\r', "");
+        let plan = plan
+            .split("#[cfg(test)]\npub(crate) mod tests {")
+            .next()
+            .unwrap();
+        assert!(
+            plan.contains("config_writer::diff("),
+            "a commit must send only the field that changed"
+        );
+        assert!(
+            plan.contains("config_writer::guard_whole_values("),
+            "a changed list must not replace a hand edit of the same list"
+        );
         let src = include_str!("ui/settings.rs").replace('\r', "");
         let code = src.split("#[cfg(test)]\nmod tests {").next().unwrap();
         assert!(!code.is_empty());
-        assert!(
-            code.contains("crate::config_writer::diff("),
-            "Save must send only the changed fields"
-        );
-        assert!(
-            code.contains("crate::config_writer::guard_whole_values("),
-            "a changed list must not replace a hand edit of the same list"
-        );
         assert!(
             code.contains("crate::config_writer::file_baseline("),
             "the guard must compare with the file as read when the window opened"
@@ -2319,14 +2580,17 @@ x = 1
 
     #[test]
     fn a_settings_outcome_keeps_a_failed_save_out_of_unsaved_and_says_nothing_was_applied() {
-        let o = Outcome::settings_save();
+        let o = Outcome::settings_field("Card corner");
         assert!(o.from_settings);
+        assert!(o.quiet_ok, "the window says it saved");
+        assert_eq!(o.ok_headline, "Card corner");
+        assert_eq!(o.fail_headline, "Couldn't save Card corner");
         assert!(!Outcome::simple("x").from_settings);
         assert!(!Outcome::simple("x").quiet_ok);
         let quiet = Outcome::quiet("x");
         assert!(quiet.quiet_ok && !quiet.from_settings);
         assert_eq!(quiet.fail_headline, Outcome::simple("x").fail_headline);
-        assert!(o.fail_note.contains("not applied"), "{}", o.fail_note);
+        assert!(o.fail_note.contains("old value"), "{}", o.fail_note);
         assert!(o.fail_note.contains("key"), "{}", o.fail_note);
         assert!(!o.fail_note.contains('\u{2014}') && !o.ok_headline.contains('\u{2014}'));
     }
