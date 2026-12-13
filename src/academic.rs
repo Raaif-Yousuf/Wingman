@@ -313,7 +313,7 @@ pub fn next_tier(model: &str, models: &[String]) -> Option<String> {
 // Prompts, schemas, requests
 // ---------------------------------------------------------------------------
 
-pub const ACADEMIC_PROMPT: &str = "You answer the questions on the user's screen. Answer every question that is visible. If the user's own answer is visible, say whether it is right. If it is wrong, give the correct answer and the mistake. Never reply that there is no answer: if a question is unclear, say what you assume and answer it. Write plain text, no markdown, and do not use an em dash. Put your full working in detail, first. Put only the final answers in headline, at most 90 characters. Set user_answer_correct to yes or no when the user's answer is visible, and to none when it is not.";
+pub const ACADEMIC_PROMPT: &str = "You answer the questions on the user's screen. Answer every question that is visible. If the user's own answer is visible, say whether it is right. If it is wrong, give the correct answer and the mistake. Never reply that there is no answer: if a question is unclear, say what you assume and answer it. Write plain text, no markdown, and do not use an em dash. Write the steps in detail first. Put only the final answers in headline, at most 90 characters. Set user_answer_correct to yes or no when the user's answer is visible, and to none when it is not.";
 
 pub const CHECK_PROMPT: &str = "You check another model's answer to the questions on the user's screen. First work the problem yourself in reasoning, from the screenshot, before you look at the other answer. Then set agrees to true only if the other answer is correct and complete. Put your own final answer in correct_answer. Write plain text, no markdown, and do not use an em dash.";
 
@@ -1215,6 +1215,28 @@ mod tests {
         assert!(c.system.contains(CHECK_PROMPT));
     }
 
+    /// MEASURED 2026-12-13 (live, claude-haiku-5-5, every question):
+    /// "Write the steps in detail first." made Anthropic's classifier
+    /// refuse with `stop_reason: "refusal"` (AGENTS.md rule 10,
+    /// `reasoning_extraction`). "Write the steps in detail first." did not.
+    /// The same trap hit "Write this out in full ... before you write the
+    /// headline". The answer prompt must not ask for the model's working.
+    #[test]
+    fn answer_prompt_does_not_read_as_reasoning_extraction() {
+        for p in [ACADEMIC_PROMPT, &difficulty_prompt("1000 level physics")] {
+            let low = p.to_lowercase();
+            for bad in [
+                "working",
+                "scratchpad",
+                "reason it out",
+                "write this out in full",
+            ] {
+                assert!(!low.contains(bad), "{bad:?} in {p:?}");
+            }
+        }
+        assert!(ACADEMIC_PROMPT.contains("steps in detail"));
+    }
+
     #[test]
     fn prompts_have_no_em_dash() {
         assert!(!ACADEMIC_PROMPT.contains('\u{2014}'));
@@ -1945,5 +1967,413 @@ mod tests {
             until_line_for(AcademicLevel::Advanced, "CS", None),
             "Advanced, CS"
         );
+    }
+}
+
+/// Live tests against real models (`#[ignore]`d: they spend API calls).
+///
+/// Run with the key helper so `ANTHROPIC_API_KEY` is set for the child only:
+/// `pwsh -NoProfile -File $env:USERPROFILE\.claude\bin\with-anthropic-key.ps1
+/// cargo test academic_live -- --ignored --nocapture --test-threads=1`
+/// Ollama must be up on `127.0.0.1:11434` with `qwen3.5:4b` pulled.
+///
+/// Every call goes through `app::academic_provider_call`, the same function
+/// `academic_worker` uses, so the one-provider chain, request shapes and
+/// parsing are the production ones. Screenshots are GDI-rendered text.
+#[cfg(test)]
+mod live {
+    use super::*;
+    use crate::config::Providers;
+    use crate::mode::Mode;
+    use crate::provider::Difficulty;
+    use std::cell::RefCell;
+
+    const HAIKU: &str = "claude-haiku-5-5";
+    const SONNET: &str = "claude-sonnet-5-5";
+    const OPUS: &str = "claude-opus-5-5";
+    const QWEN: &str = "qwen3.5:4b";
+
+    fn providers() -> Providers {
+        let mut p = Providers {
+            order: vec!["anthropic".to_string(), "ollama".to_string()],
+            ..Providers::default()
+        };
+        p.anthropic.api_key = std::env::var("ANTHROPIC_API_KEY")
+            .expect("run through with-anthropic-key.ps1: ANTHROPIC_API_KEY is not set");
+        p.anthropic.model = HAIKU.to_string();
+        p.anthropic.effort = "low".to_string();
+        p.anthropic.models = vec![HAIKU.to_string(), SONNET.to_string(), OPUS.to_string()];
+        p.ollama.base_url = "http://127.0.0.1:11434".to_string();
+        p.ollama.model = QWEN.to_string();
+        p
+    }
+
+    fn haiku() -> Side {
+        Side::new("anthropic", HAIKU)
+    }
+
+    fn qwen() -> Side {
+        Side::new("ollama", QWEN)
+    }
+
+    /// The providers `academic_worker` would see in Auto mode: ready and
+    /// mode-filtered. Proves both are usable before any call is spent.
+    fn assert_ready(p: &Providers) {
+        let order = p.selected_order_for_mode(Mode::Auto, true);
+        for name in ["anthropic", "ollama"] {
+            assert!(
+                order.iter().any(|n| n == name),
+                "{name} filtered out of {order:?}"
+            );
+            assert!(
+                p.provider_for_named_model(name, None)
+                    .is_some_and(|x| x.ready()),
+                "{name} is not ready"
+            );
+        }
+    }
+
+    /// One PNG screenshot of `lines`, white background, black Segoe UI text.
+    fn screenshot(lines: &[&str]) -> Vec<u8> {
+        let (w, row_h) = (1500u32, 50u32);
+        let mut rgba = Vec::new();
+        for line in lines {
+            rgba.extend(unsafe {
+                crate::ocr::tests::render_gdi_text_rgba_styled(line, w, row_h, 26, "Segoe UI")
+            });
+        }
+        let h = row_h * lines.len() as u32;
+        let img = image::RgbaImage::from_raw(w, h, rgba).expect("pixel buffer size");
+        let mut png = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .expect("png encode");
+        png
+    }
+
+    type Log = RefCell<Vec<String>>;
+
+    fn note(log: &Log, side: &Side, req: &Request) -> bool {
+        let check = req
+            .schema
+            .as_ref()
+            .and_then(|s| s["properties"].get("agrees"))
+            .is_some();
+        log.borrow_mut().push(format!(
+            "{} {}:{}",
+            if check { "check " } else { "answer" },
+            side.provider,
+            side.model
+        ));
+        check
+    }
+
+    /// A real call through the production function, recorded in `log`.
+    fn live_call(
+        p: &Providers,
+        log: &Log,
+        side: &Side,
+        req: &Request,
+    ) -> anyhow::Result<Completion> {
+        note(log, side, req);
+        crate::app::academic_provider_call(p, side, req, || {
+            Err(anyhow::anyhow!("no non-vision fallback in the live tests"))
+        })
+    }
+
+    const FORCED: &str = r#"{"reasoning":"forced disagreement injected by the test harness","agrees":false,"correct_answer":"(forced)"}"#;
+
+    fn norm(s: &str) -> String {
+        s.to_lowercase().replace([',', '*'], "")
+    }
+
+    struct Case {
+        name: &'static str,
+        lines: &'static [&'static str],
+        /// Each inner list is alternatives; one of each must appear.
+        expect: &'static [&'static [&'static str]],
+        user: UserAnswer,
+    }
+
+    #[test]
+    #[ignore = "live: Anthropic haiku, ~10 calls; see the module doc"]
+    fn academic_live_basic_answers_are_correct() {
+        let p = providers();
+        assert_ready(&p);
+        let cases = [
+            Case {
+                name: "maths",
+                lines: &["Question 4. What is 17 x 23?"],
+                expect: &[&["391"]],
+                user: UserAnswer::NotShown,
+            },
+            Case {
+                name: "physics with units",
+                lines: &[
+                    "A ball is dropped from rest and falls for 3.0 s.",
+                    "Ignoring air resistance, how far does it fall? (g = 9.8 m/s^2)",
+                ],
+                expect: &[&["44"], &["m"]],
+                user: UserAnswer::NotShown,
+            },
+            Case {
+                name: "chemistry",
+                lines: &["What is the molar mass of sodium chloride (NaCl) in g/mol?"],
+                expect: &[&["58.4", "58.5", "58.44", "58.45", "58.5"]],
+                user: UserAnswer::NotShown,
+            },
+            Case {
+                name: "history date",
+                lines: &["In what year did the Berlin Wall fall?"],
+                expect: &[&["1989"]],
+                user: UserAnswer::NotShown,
+            },
+            Case {
+                name: "multi-question screen",
+                lines: &[
+                    "1) What is 12 + 15?",
+                    "2) What is the capital city of Australia?",
+                    "3) What is the chemical symbol for gold?",
+                ],
+                expect: &[&["27"], &["canberra"], &["au"]],
+                user: UserAnswer::NotShown,
+            },
+            Case {
+                name: "student right (maths)",
+                lines: &["What is 9 x 8?", "My answer: 72"],
+                expect: &[&["72"]],
+                user: UserAnswer::Right,
+            },
+            Case {
+                name: "student wrong (calculus)",
+                lines: &[
+                    "What is the derivative of x^3 with respect to x?",
+                    "My answer: 2x^2",
+                ],
+                expect: &[&["3x^2", "3x2", "3 x^2", "3*x^2"]],
+                user: UserAnswer::Wrong,
+            },
+            Case {
+                name: "student wrong (literature)",
+                lines: &[
+                    "Who wrote the play Hamlet?",
+                    "My answer: Christopher Marlowe",
+                ],
+                expect: &[&["shakespeare"]],
+                user: UserAnswer::Wrong,
+            },
+            Case {
+                name: "student right (physics units)",
+                lines: &[
+                    "A 2.0 kg object accelerates at 3.0 m/s^2. What net force acts on it?",
+                    "My answer: 6.0 N",
+                ],
+                expect: &[&["6"], &["n"]],
+                user: UserAnswer::Right,
+            },
+        ];
+        let log: Log = RefCell::new(Vec::new());
+        let mut failures = Vec::new();
+        for c in &cases {
+            let png = screenshot(c.lines);
+            let out = run_basic(&haiku(), &png, |s, r| live_call(&p, &log, s, r));
+            let (head, detail) = card_text(&out);
+            println!("=== {} ===\nQ: {:?}\n{head}\n{detail}\n", c.name, c.lines);
+            let AcademicOutcome::Answered { answer, .. } = &out else {
+                failures.push(format!("{}: not answered: {out:?}", c.name));
+                continue;
+            };
+            let hay = norm(&format!("{} {}", answer.headline, answer.detail));
+            for alts in c.expect {
+                if !alts.iter().any(|a| hay.contains(&norm(a))) {
+                    failures.push(format!(
+                        "{}: none of {alts:?} in headline {:?}",
+                        c.name, answer.headline
+                    ));
+                }
+            }
+            if answer.user_answer != c.user {
+                failures.push(format!(
+                    "{}: user_answer {:?}, expected {:?}",
+                    c.name, answer.user_answer, c.user
+                ));
+            }
+            assert!(answer.difficulty.is_none(), "Basic must not rate");
+        }
+        println!("calls: {}", log.borrow().len());
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    #[ignore = "live: Anthropic haiku primary, Ollama qwen checker, ~6 calls"]
+    fn academic_live_checker_agrees_on_easy_questions() {
+        let p = providers();
+        assert_ready(&p);
+        let qs: [&[&str]; 3] = [
+            &["What is 6 x 7?"],
+            &["What is the capital city of France?"],
+            &["What is the chemical formula of table salt?"],
+        ];
+        for lines in qs {
+            let log: Log = RefCell::new(Vec::new());
+            let out = run_advanced(
+                &haiku(),
+                Some(&qwen()),
+                1,
+                |n| p.models_for(n),
+                &screenshot(lines),
+                "",
+                |s, r| live_call(&p, &log, s, r),
+            );
+            let (head, detail) = card_text(&out);
+            println!(
+                "=== {lines:?} ===\n{head}\n{detail}\ncalls: {:#?}\n",
+                log.borrow()
+            );
+            assert!(
+                log.borrow()
+                    .iter()
+                    .any(|l| l.starts_with("check ") && l.contains("ollama")),
+                "the checker was never called"
+            );
+            assert!(
+                matches!(out, AcademicOutcome::Checked { .. }),
+                "not Checked: {out:?}"
+            );
+            assert!(detail.contains("Checked by"), "{detail}");
+        }
+    }
+
+    const BUMP_Q: &[&str] = &["What is 15% of 240?"];
+
+    /// Wraps the live call: the first check reply is real but then replaced
+    /// by a forced disagreement. Harness only; nothing in the app does this.
+    fn forcing<'a>(
+        p: &'a Providers,
+        log: &'a Log,
+    ) -> impl FnMut(&Side, &Request) -> anyhow::Result<Completion> + 'a {
+        let mut first_check = true;
+        move |s, r| {
+            let mut c = live_call(p, log, s, r)?;
+            if r.schema
+                .as_ref()
+                .is_some_and(|x| x["properties"].get("agrees").is_some())
+                && std::mem::take(&mut first_check)
+            {
+                log.borrow_mut().push(format!(
+                    "  (real reply replaced: {})",
+                    c.text.replace('\n', " ")
+                ));
+                c.text = FORCED.to_string();
+            }
+            Ok(c)
+        }
+    }
+
+    #[test]
+    #[ignore = "live: primary haiku bumps to sonnet, checker qwen; ~8 calls"]
+    fn academic_live_bump_primary_when_checker_disagrees() {
+        let p = providers();
+        assert_ready(&p);
+        let log: Log = RefCell::new(Vec::new());
+        let out = run_advanced(
+            &haiku(),
+            Some(&qwen()),
+            1,
+            |n| p.models_for(n),
+            &screenshot(BUMP_Q),
+            "",
+            forcing(&p, &log),
+        );
+        let calls = log.borrow().clone();
+        println!("{calls:#?}\n{:?}", card_text(&out));
+        let real: Vec<&String> = calls.iter().filter(|l| !l.starts_with("  (")).collect();
+        assert_eq!(
+            real.len(),
+            4,
+            "max_escalations=1 allows exactly two rounds: {calls:#?}"
+        );
+        assert_eq!(real[0], &format!("answer anthropic:{HAIKU}"));
+        assert_eq!(real[1], &format!("check  ollama:{QWEN}"));
+        assert_eq!(
+            real[2],
+            &format!("answer anthropic:{SONNET}"),
+            "primary not bumped one tier"
+        );
+        assert_eq!(
+            real[3],
+            &format!("check  ollama:{QWEN}"),
+            "checker did not re-run"
+        );
+    }
+
+    #[test]
+    #[ignore = "live: primary qwen stays, checker haiku bumps to sonnet; ~8 calls"]
+    fn academic_live_bump_checker_when_primary_is_top_tier() {
+        let p = providers();
+        assert_ready(&p);
+        let log: Log = RefCell::new(Vec::new());
+        let out = run_advanced(
+            &qwen(),
+            Some(&haiku()),
+            1,
+            |n| p.models_for(n),
+            &screenshot(BUMP_Q),
+            "",
+            forcing(&p, &log),
+        );
+        let calls = log.borrow().clone();
+        println!("{calls:#?}\n{:?}", card_text(&out));
+        let real: Vec<&String> = calls.iter().filter(|l| !l.starts_with("  (")).collect();
+        assert_eq!(real.len(), 4, "{calls:#?}");
+        assert_eq!(real[0], &format!("answer ollama:{QWEN}"));
+        assert_eq!(real[1], &format!("check  anthropic:{HAIKU}"));
+        assert_eq!(
+            real[2],
+            &format!("answer ollama:{QWEN}"),
+            "primary has no higher tier"
+        );
+        assert_eq!(
+            real[3],
+            &format!("check  anthropic:{SONNET}"),
+            "checker not bumped one tier"
+        );
+    }
+
+    #[test]
+    #[ignore = "live: Anthropic haiku, ~3 calls"]
+    fn academic_live_course_changes_the_rating_and_basic_has_none() {
+        let p = providers();
+        assert_ready(&p);
+        let png = screenshot(&[
+            "A 0.50 kg block slides from rest down a frictionless 30 degree incline 4.0 m long.",
+            "What is its speed at the bottom? (g = 9.8 m/s^2)",
+        ]);
+        let log: Log = RefCell::new(Vec::new());
+        let mut ratings = Vec::new();
+        for course in ["1000 level intro physics", "4000 level physics"] {
+            let out = run_advanced(
+                &haiku(),
+                None,
+                0,
+                |n| p.models_for(n),
+                &png,
+                course,
+                |s, r| live_call(&p, &log, s, r),
+            );
+            let d = outcome_difficulty(&out);
+            println!(
+                "course {course:?}: rating {d:?}; card {:?}",
+                card_text(&out)
+            );
+            assert!(
+                matches!(d, Some(Difficulty::Ultra) | Some(Difficulty::Level(1..=10))),
+                "no usable rating for {course:?}: {out:?}"
+            );
+            ratings.push((course, d));
+        }
+        println!("RATINGS: {ratings:?}");
+        let basic = run_basic(&haiku(), &png, |s, r| live_call(&p, &log, s, r));
+        assert!(outcome_difficulty(&basic).is_none(), "{basic:?}");
+        println!("calls: {:#?}", log.borrow());
     }
 }

@@ -8344,6 +8344,38 @@ fn academic_tray_blocked(choice: &MenuChoice, on: bool, paused: bool) -> bool {
         && !academic_tray_allows(choice)
 }
 
+/// One academic call: a one-provider [`Chain`] for `side`, so the mode's
+/// provider order never reroutes it, the reply is validated inside the chain
+/// (a bad one gets the one repair), and usage and attribution are recorded.
+/// Shared by [`academic_worker`] and the live tests in `academic.rs`.
+pub(crate) fn academic_provider_call(
+    providers: &Providers,
+    side: &academic::Side,
+    req: &crate::provider::Request,
+    non_vision: impl FnMut() -> Result<crate::provider::NonVisionInputs>,
+) -> Result<crate::provider::Completion> {
+    let provider = providers
+        .provider_for_named_model(&side.provider, Some(&side.model))
+        .with_context(|| format!("{} is not set up", side.provider))?;
+    let chain = Chain::new(vec![provider]);
+    // The check's schema has `agrees`; an answer's does not.
+    let is_check = req
+        .schema
+        .as_ref()
+        .and_then(|s| s.get("properties"))
+        .is_some_and(|p| p.get("agrees").is_some());
+    let (completion, attribution) =
+        chain.complete_parsed_with_fallback_attributed(req, non_vision, |c| {
+            if is_check {
+                academic::parse_check(&c.text).map(|_| c.clone())
+            } else {
+                academic::parse_answer(&c.text).map(|_| c.clone())
+            }
+        })?;
+    crate::provider::record_attribution(Some(attribution));
+    Ok(completion)
+}
+
 /// Academic mode's worker body. Primary is the first ready provider in the
 /// mode-filtered order; at the Advanced level the checker comes from
 /// `academic.checker`. Every call goes through a one-provider [`Chain`], so
@@ -8385,31 +8417,10 @@ fn academic_worker(
         .and_then(|n| side_for(n))
         .ok_or_else(|| anyhow::Error::new(crate::provider::NoProviders))?;
 
-    let mut call = |side: &Side, req: &crate::provider::Request| {
-        let provider = providers
-            .provider_for_named_model(&side.provider, Some(&side.model))
-            .with_context(|| format!("{} is not set up", side.provider))?;
-        let chain = Chain::new(vec![provider]);
-        // The check's schema has `agrees`; an answer's does not. Each reply
-        // is validated inside the chain, so a bad one gets the one repair.
-        let is_check = req
-            .schema
-            .as_ref()
-            .and_then(|s| s.get("properties"))
-            .is_some_and(|p| p.get("agrees").is_some());
-        let (completion, attribution) = chain.complete_parsed_with_fallback_attributed(
-            req,
-            || non_vision_inputs(&raw, foreground_hwnd),
-            |c| {
-                if is_check {
-                    academic::parse_check(&c.text).map(|_| c.clone())
-                } else {
-                    academic::parse_answer(&c.text).map(|_| c.clone())
-                }
-            },
-        )?;
-        crate::provider::record_attribution(Some(attribution));
-        Ok(completion)
+    let mut call = |side: &academic::Side, req: &crate::provider::Request| {
+        academic_provider_call(providers, side, req, || {
+            non_vision_inputs(&raw, foreground_hwnd)
+        })
     };
 
     let png = &shot.png;
@@ -17824,8 +17835,10 @@ mod tests {
         // The worker runs through a one-provider chain per call, so the
         // Offline guard, the send preview and the usage count all apply.
         let worker = body_between(&src, "fn academic_worker(", "\n}\n");
-        assert!(worker.contains("Chain::new(vec![provider])"));
-        assert!(worker.contains("complete_parsed_with_fallback_attributed"));
+        assert!(worker.contains("academic_provider_call("));
+        let call = body_between(&src, "fn academic_provider_call(", "\n}\n");
+        assert!(call.contains("Chain::new(vec![provider])"));
+        assert!(call.contains("complete_parsed_with_fallback_attributed"));
         assert!(worker.contains("run_basic") && worker.contains("run_advanced"));
     }
 
