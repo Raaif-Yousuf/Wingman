@@ -13386,6 +13386,7 @@ mod tests {
     fn with_window(cfg: Config, body: impl FnOnce(HWND, *mut SettingsInner)) {
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 
+        crate::test_locks::serialize_ui_windows();
         let h = unsafe { GetModuleHandleW(None) }.expect("GetModuleHandleW");
         let instance = HINSTANCE(h.0);
         ensure_test_class(instance);
@@ -14116,15 +14117,30 @@ mod tests {
         };
         use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
         unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_ROOT};
             let screen = GetDC(None);
             let dc = CreateCompatibleDC(Some(screen));
-            // The bitmap is the size of the window, so a print never clips.
+            // Print the top-level window and read the child's spot in it. The
+            // compositor's copy of a child alone comes back without the
+            // child's own paint now and then (MEASURED 2026-12-13: about one
+            // print in six); the whole window does not.
+            let root = GetAncestor(hwnd, GA_ROOT);
+            let root = if root.0.is_null() { hwnd } else { root };
             let mut wr = windows::Win32::Foundation::RECT::default();
-            let _ = GetWindowRect(hwnd, &mut wr);
+            let mut cr = windows::Win32::Foundation::RECT::default();
+            let _ = GetWindowRect(root, &mut wr);
+            let _ = GetWindowRect(hwnd, &mut cr);
+            // The bitmap is the size of the window, so a print never clips.
             let bitmap = CreateCompatibleBitmap(screen, wr.right - wr.left, wr.bottom - wr.top);
             let old = SelectObject(dc, bitmap.into());
-            assert!(PrintWindow(hwnd, dc, PRINT_WINDOW_FLAGS(flags)).as_bool());
-            let pixel = GetPixel(dc, x, y).0;
+            let _ = RedrawWindow(
+                Some(root),
+                None,
+                None,
+                RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN,
+            );
+            assert!(PrintWindow(root, dc, PRINT_WINDOW_FLAGS(flags)).as_bool());
+            let pixel = GetPixel(dc, x + cr.left - wr.left, y + cr.top - wr.top).0;
             SelectObject(dc, old);
             let _ = DeleteObject(bitmap.into());
             let _ = DeleteDC(dc);
