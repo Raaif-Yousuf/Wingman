@@ -8341,7 +8341,9 @@ fn academic_worker(
             academic::run_advanced(
                 &primary,
                 checker.as_ref(),
-                settings.max_escalations,
+                settings
+                    .max_escalations
+                    .min(crate::config::MAX_ACADEMIC_ROUNDS),
                 |p| providers.models_for(p),
                 png,
                 &mut call,

@@ -44,10 +44,12 @@ pub(crate) enum Field {
     Redact,
     RequireTickFor,
     Prompt,
+    AcademicChecker,
+    AcademicRounds,
 }
 
 impl Field {
-    pub(crate) const ALL: [Field; 27] = [
+    pub(crate) const ALL: [Field; 29] = [
         Field::ActiveProvider,
         Field::OpenAiKey,
         Field::OpenAiModel,
@@ -75,6 +77,8 @@ impl Field {
         Field::Redact,
         Field::RequireTickFor,
         Field::Prompt,
+        Field::AcademicChecker,
+        Field::AcademicRounds,
     ];
 
     /// The words the status line uses. No em dash (rule 11).
@@ -107,6 +111,8 @@ impl Field {
             Field::Redact => "Hide sensitive text",
             Field::RequireTickFor => "Review before filling",
             Field::Prompt => "Check my work prompt",
+            Field::AcademicChecker => "Academic checker",
+            Field::AcademicRounds => "Academic extra rounds",
         }
     }
 
@@ -144,6 +150,8 @@ impl Field {
             Field::Redact => &[&["capture", "redact"]],
             Field::RequireTickFor => &[&["forms", "require_tick_for"]],
             Field::Prompt => &[&["ui", "prompt"]],
+            Field::AcademicChecker => &[&["academic", "checker"]],
+            Field::AcademicRounds => &[&["academic", "max_escalations"]],
             Field::OpenAiKey | Field::AnthropicKey | Field::GeminiKey | Field::Autostart => &[],
         }
     }
@@ -169,6 +177,8 @@ impl Field {
                 | Field::CardSeconds
                 | Field::DoublePressMs
                 | Field::Prompt
+                | Field::AcademicChecker
+                | Field::AcademicRounds
         )
     }
 
@@ -297,6 +307,14 @@ pub(crate) fn invalid(field: Field, text: &str) -> Option<&'static str> {
                 Ok(n) if (DOUBLE_PRESS_MIN_MS..=DOUBLE_PRESS_MAX_MS).contains(&n) => None,
                 _ => Some("Enter 0 to turn it off, or a number from 150 to 600."),
             }
+        }
+        Field::AcademicRounds => {
+            let text = text.trim();
+            (!text.is_empty()
+                && !text
+                    .parse::<u32>()
+                    .is_ok_and(|n| n <= crate::config::MAX_ACADEMIC_ROUNDS))
+            .then_some("Enter a whole number from 0 to 3.")
         }
         _ => None,
     }
@@ -733,6 +751,8 @@ pub(crate) mod tests {
             Field::Redact => c.capture.redact = !base.capture.redact,
             Field::RequireTickFor => c.forms.require_tick_for = RequireTickFor::None,
             Field::Prompt => c.ui.prompt = "Check it twice.".into(),
+            Field::AcademicChecker => c.academic.checker = "gemini".into(),
+            Field::AcademicRounds => c.academic.max_escalations = 2,
         }
         c
     }

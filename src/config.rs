@@ -944,6 +944,9 @@ pub struct AcademicConfig {
     pub max_escalations: u32,
 }
 
+/// The most extra rounds Advanced academic may run (Settings accepts 0 to this).
+pub const MAX_ACADEMIC_ROUNDS: u32 = 3;
+
 impl Default for AcademicConfig {
     fn default() -> Self {
         Self {

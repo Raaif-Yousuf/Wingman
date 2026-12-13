@@ -98,6 +98,13 @@ not planned. What has landed alongside those actions:
 - **Pause**: 1 hour, until tomorrow, or until resumed, from the tray's
   **Pause** submenu. While paused the hotkey passes through untouched, no
   capture runs, no request can start.
+- **Academic mode**: from the tray's **Actions**, then **Academic mode**.
+  The key then answers the questions on your screen and says whether your own
+  answer is right; nothing else runs. **Advanced academic** has a second
+  provider check the answer, and a disagreement moves both up one model and
+  tries again. It turns itself off after 3 hours, or from the tray, and a
+  restart turns it off. The checker and the extra rounds are on the General
+  page of Settings (`[academic]` in `config.toml`).
 - **Keys in Windows Credential Manager**, not in `config.toml`: a saved key
   never touches disk in plaintext. See [`docs/providers.md`](docs/providers.md#where-a-key-lives).
 - **Retry with backoff**: a transport error or a 5xx retries automatically;
@@ -373,6 +380,9 @@ which one.
   calculate, add an event, review an email, fill a form, restore the last form,
   and import or export an action as a file
 - **Copy last answer**: headline and working to the clipboard
+- **Academic mode** (inside **Actions**): **Academic** / **Advanced academic**.
+  While it is on, this moves to the top level with **Turn off academic mode**
+  and an "On until" line, and the other items are hidden
 - **Pause ▸**: 1 hour / until tomorrow / until resumed; shown as **Resume**
   instead while already paused
 - **Mode ▸**: Cloud / Local / Auto / Offline, radio-checked
@@ -406,6 +416,8 @@ which one.
 | `ui.card_monitor` | `"cursor"` | which monitor the card appears on: `"cursor"` (the one the mouse is on), `"primary"`, or `"1"`, `"2"`, ... counting monitors left to right (not the numbers in Windows Settings, and they shift if you rearrange or dock monitors). Ignored by `follow_mouse` |
 | `providers.*.models` | see file | what the tray's model submenu offers (Ollama has no list; it uses `providers.ollama.model` directly) |
 | `ui.prompt` | see file | the system prompt, edit it to change what it checks |
+| `academic.checker` | `"auto"` | Advanced academic: `"auto"` (the first ready provider that is not the one answering) or a provider name from `providers.order` |
+| `academic.max_escalations` | `1` | Advanced academic: how many times a disagreement may move both models up one step (0 to 3). 0 never does |
 | `hotkeys.pause` | unset (absent from the file) | optional third chord: toggles Pause until resumed / Resume; no default, learnable from Settings, General, see [Hotkeys](#hotkeys) |
 
 Roughly 1-2 cents and 3-8 seconds per check at the defaults.
