@@ -433,8 +433,11 @@ is the decision.
 3. **Decision: use `DarkMode_Explorer` for the body scrollbar only.** The
    stock look is the fallback if it ever fails. Never for edits, the combo
    face, the combo list or the trackbar (measured not to help).
-4. **Decision: no custom paint in light mode.** Stock in light, so light and
-   high contrast cannot regress and the custom code runs only for dark users.
+4. **Decision: no custom paint in light mode, except the section cards
+   (#1292).** The section cards (card fill, hairline border, rounded corners,
+   titles) are painted in light mode too. The light renders were checked and look
+   right. Everything else stays stock in light, so light and high contrast cannot
+   regress and the other custom code runs only for dark users.
 5. **Decision: no custom scrollbar.** Use the documented theme route, else the
    stock scrollbar. A custom bar would need a UI Automation provider, which is
    a project in itself.
