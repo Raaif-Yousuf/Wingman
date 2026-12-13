@@ -823,6 +823,7 @@ impl Overlay {
         } else {
             #[cfg(test)]
             {
+                crate::test_locks::serialize_ui_windows();
                 ensure_test_class_registered(instance)
             }
             #[cfg(not(test))]

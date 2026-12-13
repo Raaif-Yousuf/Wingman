@@ -278,6 +278,8 @@ impl Palette {
     /// production names).
     #[cfg(any(test, debug_assertions))]
     pub(crate) fn new_for_test(instance: HINSTANCE) -> anyhow::Result<Self> {
+        #[cfg(test)]
+        crate::test_locks::serialize_ui_windows();
         if !ensure_test_class_registered(instance) {
             anyhow::bail!("Wingman: failed to register the test palette window class");
         }
@@ -3784,6 +3786,8 @@ mod tests {
     fn a_click_that_moves_to_another_row_runs_nothing() {
         let inst = instance();
         let mut p = Palette::new_for_test(inst).unwrap();
+        p.keep_open_for_gallery();
+        p.ignore_mouse_for_test();
         let owner = create_test_owner_window(inst);
         p.set_owner(owner);
         p.show(many_ungrouped_actions(5), true, "mode: Auto".to_string());
@@ -3816,6 +3820,8 @@ mod tests {
     fn a_lone_release_runs_nothing() {
         let inst = instance();
         let mut p = Palette::new_for_test(inst).unwrap();
+        p.keep_open_for_gallery();
+        p.ignore_mouse_for_test();
         let owner = create_test_owner_window(inst);
         p.set_owner(owner);
         p.show(many_ungrouped_actions(5), true, "mode: Auto".to_string());
