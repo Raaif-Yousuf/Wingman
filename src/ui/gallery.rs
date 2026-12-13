@@ -104,6 +104,7 @@ pub fn prints_with_wm_print(state: GalleryState) -> bool {
         PaletteDefault
             | PaletteNoMatches
             | PaletteNoModel
+            | PaletteCoursePrompt
             | PaletteHover
             | PaletteLong
             | PaletteLongScrolled
@@ -263,6 +264,8 @@ pub enum GalleryState {
     PaletteDefault,
     PaletteNoMatches,
     PaletteNoModel,
+    /// Advanced academic's "What class is this for?" line, empty.
+    PaletteCoursePrompt,
     /// #883: more actions than fit, at the top: a scroll thumb at the top.
     PaletteLong,
     /// #883: the same list scrolled to the end: the thumb at the bottom.
@@ -365,6 +368,7 @@ pub fn gallery_states() -> Vec<GalleryState> {
         PaletteDefault,
         PaletteNoMatches,
         PaletteNoModel,
+        PaletteCoursePrompt,
         PaletteLong,
         PaletteLongScrolled,
         PaletteLongThumbHot,
@@ -434,6 +438,7 @@ pub fn state_name(state: GalleryState) -> &'static str {
         PaletteDefault => "palette-default",
         PaletteNoMatches => "palette-no-matches",
         PaletteNoModel => "palette-no-model",
+        PaletteCoursePrompt => "palette-course-prompt",
         PaletteLong => "palette-long",
         PaletteLongScrolled => "palette-long-scrolled",
         PaletteLongThumbHot => "palette-long-thumb-hot",
@@ -1253,6 +1258,16 @@ mod driver {
                 );
                 palette.set_query_for_test("zzzzznomatch");
             }
+            PaletteCoursePrompt => {
+                card.hide();
+                palette.hide();
+                palette.show_prefilled(
+                    crate::ui::palette_model::academic_course_catalogue(),
+                    true,
+                    crate::ui::palette_model::ACADEMIC_COURSE_PROMPT.to_string(),
+                    "",
+                );
+            }
             PaletteNoModel => {
                 card.hide();
                 palette.hide();
@@ -1383,8 +1398,9 @@ mod driver {
             }
         }
         Ok(match state {
-            PaletteDefault | PaletteNoMatches | PaletteNoModel | PaletteHover | PaletteLong
-            | PaletteLongScrolled | PaletteLongThumbHot | PaletteLongName => palette.hwnd(),
+            PaletteDefault | PaletteNoMatches | PaletteNoModel | PaletteCoursePrompt
+            | PaletteHover | PaletteLong | PaletteLongScrolled | PaletteLongThumbHot
+            | PaletteLongName => palette.hwnd(),
             RegionOverlay => region
                 .as_ref()
                 .map(|o| o.hwnd())
@@ -2060,7 +2076,7 @@ mod tests {
                 palette_states += 1;
             }
         }
-        assert_eq!(palette_states, 8, "the test must see every palette state");
+        assert_eq!(palette_states, 9, "the test must see every palette state");
     }
 
     /// #987: the Direct2D picture sits next to the GDI one, same name plus
@@ -2090,7 +2106,7 @@ mod tests {
             );
             palette_states += usize::from(n.starts_with("palette-"));
         }
-        assert_eq!(palette_states, 8, "the test must see every palette state");
+        assert_eq!(palette_states, 9, "the test must see every palette state");
     }
 
     #[test]
@@ -2183,8 +2199,9 @@ mod tests {
         // (#1109) = 53, + the same combo with its list open (#1125) = 54, + the long
         // button label (#828) = 55, + the focused checked checkbox
         // (#582) = 56, + the focused trackbar (#582) = 57, + the scrolled Models page
-        // (#1246) = 58, + the scrolled General page (#1292) = 59.
-        assert_eq!(states.len(), 59);
+        // (#1246) = 58, + the scrolled General page (#1292) = 59, + the Advanced
+        // academic course prompt = 60.
+        assert_eq!(states.len(), 60);
         let names: std::collections::HashSet<&str> =
             states.iter().map(|s| state_name(*s)).collect();
         assert_eq!(

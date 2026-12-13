@@ -209,6 +209,16 @@ pub mod cmd {
     pub const MODE_AUTO: u32 = 1017;
     pub const MODE_OFFLINE: u32 = 1018;
 
+    /// Academic mode (spec 2026-12-13): the two ways to turn it on, a way to
+    /// turn it off while on, and the disabled "On until ..." line.
+    pub const ACADEMIC_BASIC: u32 = 1060;
+    pub const ACADEMIC_ADVANCED: u32 = 1061;
+    /// Shown only while academic mode is on.
+    pub const ACADEMIC_OFF: u32 = 1062;
+    /// The disabled "On until 3:42 PM" line. Never enabled, so it never
+    /// sends `WM_COMMAND`.
+    pub const ACADEMIC_UNTIL_LABEL: u32 = 1063;
+
     /// Issue #317: the disabled, greyed version line at the top of the
     /// menu. Never enabled, so it never sends `WM_COMMAND`; the id only
     /// needs to be unique among menu items.
@@ -404,6 +414,9 @@ pub struct Tray {
     /// #81: files indexed in the knowledge folder, `None` while no usable
     /// folder is set (the menu entry is then left out).
     knowledge_files: Option<usize>,
+    /// Academic mode: `Some("On until 3:42 PM")` while it is on. The menu
+    /// then shows only the academic items, Pause, Settings and Quit.
+    academic: Option<String>,
     ollama_labels: Vec<String>,
     ollama_current: Option<usize>,
     /// The icon loaded by [`add_icon`] (embedded resource or the
@@ -476,6 +489,7 @@ impl Tray {
             shown: ShownModels::default(),
             export_actions: Vec::new(),
             knowledge_files: None,
+            academic: None,
             ollama_labels: Vec::new(),
             ollama_current: None,
             anthropic_current: None,
@@ -722,6 +736,12 @@ impl Tray {
         self.knowledge_files = files;
     }
 
+    /// Academic mode: `Some(line)` while on, `None` when off. Only changes
+    /// the next menu built; the tooltip is the caller's.
+    pub fn set_academic(&mut self, until_line: Option<String>) {
+        self.academic = until_line;
+    }
+
     /// Resolves a [`MenuChoice::ExportAction`] index to an action id, against
     /// the list the open menu was built from.
     pub fn export_action_at(&self, index: usize) -> Option<&str> {
@@ -845,6 +865,29 @@ impl Tray {
         tray_menu::begin_build();
         append_item_state(hmenu, cmd::VERSION_LABEL, &version_label(), false)?;
         append_separator(hmenu)?;
+        // Academic mode on: only the academic items, Pause, Settings, Quit.
+        if let Some(until) = &self.academic {
+            append_academic_submenu(hmenu, Some(until))?;
+            append_separator(hmenu)?;
+            if self.paused {
+                append_item_with(hmenu, cmd::RESUME, "&Resume", "", Some(GLYPH_PLAY), true)?;
+            } else {
+                append_pause_submenu(hmenu)?;
+            }
+            append_separator(hmenu)?;
+            append_item_with(
+                hmenu,
+                cmd::OPEN_SETTINGS,
+                "&Settings...",
+                "",
+                Some(GLYPH_SETTINGS),
+                true,
+            )?;
+            append_separator(hmenu)?;
+            append_item_with(hmenu, cmd::QUIT, "&Quit", "", Some(GLYPH_QUIT), true)?;
+            tray_menu::finalize(hmenu);
+            return Ok(());
+        }
         // The key is shown as a right-aligned hint, the way Windows 11 shows
         // a shortcut (#825).
         append_item_with(
@@ -917,6 +960,10 @@ impl Tray {
             &export_labels,
             None,
         )?;
+        // Academic mode: one level down while off (the top level stays at
+        // ten entries); it moves to the top level while on.
+        append_separator(actions)?;
+        append_academic_submenu(actions, None)?;
 
         append_item_with(
             hmenu,
@@ -1200,6 +1247,20 @@ fn append_pause_submenu(parent: HMENU) -> Result<()> {
     append_item(sub, cmd::PAUSE_1H, "1 hour")?;
     append_item(sub, cmd::PAUSE_UNTIL_TOMORROW, "Until tomorrow")?;
     append_item(sub, cmd::PAUSE_UNTIL_RESUMED, "Until resumed")?;
+    Ok(())
+}
+
+/// The "Academic mode" submenu: the two levels, and while on (`until` is the
+/// "On until ..." line) a way to turn it off and that line, disabled.
+fn append_academic_submenu(parent: HMENU, until: Option<&str>) -> Result<()> {
+    let sub = append_group(parent, "Acade&mic mode")?;
+    append_item(sub, cmd::ACADEMIC_BASIC, "Academic")?;
+    append_item(sub, cmd::ACADEMIC_ADVANCED, "Advanced academic")?;
+    if let Some(line) = until {
+        append_separator(sub)?;
+        append_item(sub, cmd::ACADEMIC_OFF, "Turn off academic mode")?;
+        append_item_state(sub, cmd::ACADEMIC_UNTIL_LABEL, line, false)?;
+    }
     Ok(())
 }
 
@@ -2058,6 +2119,47 @@ mod tests {
     }
 
     #[test]
+    fn academic_menu_off_has_the_two_levels_and_on_hides_everything_else() {
+        let off = built_menu_tree(|_| {});
+        let sub = find_sub(find_sub(&off, "Actions"), "Academic mode");
+        assert_eq!(
+            direct_ids(sub),
+            [cmd::ACADEMIC_BASIC, cmd::ACADEMIC_ADVANCED]
+        );
+
+        let on = built_menu_tree(|t| t.set_academic(Some("On until 3:42 PM".to_string())));
+        let top: Vec<&str> = on.iter().filter_map(Node::label).collect();
+        assert_eq!(
+            top,
+            [
+                format!("Wingman {}", env!("CARGO_PKG_VERSION")).as_str(),
+                "Academic mode",
+                "Pause",
+                "Settings...",
+                "Quit"
+            ]
+        );
+        let sub = find_sub(&on, "Academic mode");
+        assert_eq!(
+            direct_ids(sub),
+            [
+                cmd::ACADEMIC_BASIC,
+                cmd::ACADEMIC_ADVANCED,
+                cmd::ACADEMIC_OFF,
+                cmd::ACADEMIC_UNTIL_LABEL
+            ]
+        );
+        for hidden in [
+            cmd::ASK_NOW,
+            cmd::QUICK_ASK,
+            cmd::COPY_LAST,
+            cmd::EXTRACT_TEXT,
+        ] {
+            assert!(find_item(&on, hidden).is_none(), "{hidden} shown while on");
+        }
+    }
+
+    #[test]
     fn menu_groups_hold_the_expected_commands() {
         let tree = built_menu_tree(|_| {});
 
@@ -2129,10 +2231,11 @@ mod tests {
     #[test]
     fn menu_tree_has_no_em_dashes_and_every_fixed_id_is_reachable() {
         let mut all = Vec::new();
-        for paused in [false, true] {
+        for (paused, academic) in [(false, false), (true, false), (false, true)] {
             let tree = built_menu_tree(|t| {
                 t.set_paused(paused);
                 t.set_knowledge(Some(2));
+                t.set_academic(academic.then(|| "On until 3:42 PM".to_string()));
             });
             fn labels(nodes: &[Node], out: &mut Vec<String>) {
                 for n in nodes {
@@ -2146,7 +2249,10 @@ mod tests {
             }
             let mut ls = Vec::new();
             labels(&tree, &mut ls);
-            assert!(ls.len() > 20, "walker saw only {} labels", ls.len());
+            // Academic mode hides the action items on purpose, so its menu
+            // is far shorter; the floor only guards a walker that sees nothing.
+            let floor = if academic { 8 } else { 20 };
+            assert!(ls.len() > floor, "walker saw only {} labels", ls.len());
             assert!(ls.iter().all(|l| !l.contains('\u{2014}')), "{ls:?}");
             ids_under(&tree, &mut all);
         }
@@ -2783,6 +2889,10 @@ mod tests {
         ("IMPORT_ACTION", cmd::IMPORT_ACTION),
         ("OPEN_KNOWLEDGE", cmd::OPEN_KNOWLEDGE),
         ("VERSION_LABEL", cmd::VERSION_LABEL),
+        ("ACADEMIC_BASIC", cmd::ACADEMIC_BASIC),
+        ("ACADEMIC_ADVANCED", cmd::ACADEMIC_ADVANCED),
+        ("ACADEMIC_OFF", cmd::ACADEMIC_OFF),
+        ("ACADEMIC_UNTIL_LABEL", cmd::ACADEMIC_UNTIL_LABEL),
     ];
 
     /// Issue #234, half of it: every id in [`ALL_FIXED_CMD_IDS`] must be a
@@ -2832,8 +2942,9 @@ mod tests {
         tray.set_knowledge(Some(3));
 
         let mut found = std::collections::HashSet::new();
-        for paused in [false, true] {
+        for (paused, academic) in [(false, false), (true, false), (false, true)] {
             tray.set_paused(paused);
+            tray.set_academic(academic.then(|| "On until 3:42 PM".to_string()));
             let hmenu = unsafe { CreatePopupMenu() }.expect("CreatePopupMenu");
             tray.build_menu(hmenu).expect("build_menu");
             for (_, id) in ALL_FIXED_CMD_IDS {

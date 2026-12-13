@@ -310,6 +310,7 @@ impl Palette {
             dpi_forced: false,
             tracking_leave: false,
             suppress_en_change: false,
+            cue: QUERY_CUE,
             theme,
             sys,
             colors: palette_colors(theme, &sys, live_accent(theme, &sys)),
@@ -447,7 +448,27 @@ impl Palette {
         model_configured: bool,
         footer_text: String,
     ) {
-        self.inner.show(catalogue, model_configured, footer_text);
+        self.inner
+            .show(catalogue, model_configured, footer_text, "", QUERY_CUE);
+    }
+
+    /// [`Palette::show`] with `query` already typed and selected, so typing
+    /// replaces it and Enter accepts it (the Advanced academic course prompt
+    /// prefills the last answer).
+    pub fn show_prefilled(
+        &mut self,
+        catalogue: Vec<crate::ui::palette_model::PaletteAction>,
+        model_configured: bool,
+        footer_text: String,
+        query: &str,
+    ) {
+        self.inner.show(
+            catalogue,
+            model_configured,
+            footer_text,
+            query,
+            crate::ui::palette_model::ACADEMIC_COURSE_CUE,
+        );
     }
 
     pub fn hide(&mut self) {
@@ -1533,6 +1554,8 @@ struct PaletteInner {
     /// redundant `rebuild_state` (`show` already calls it with the real,
     /// empty query right after).
     suppress_en_change: bool,
+    /// The empty query box's placeholder: [`QUERY_CUE`] unless the course prompt set its own.
+    cue: &'static str,
     /// #579: the theme the palette is drawn in, the system colours it was
     /// built from, and the colours themselves. Read when the window is made and
     /// again on every message that can change them (`refresh_theme`), never per
@@ -1566,7 +1589,10 @@ impl PaletteInner {
         catalogue: Vec<crate::ui::palette_model::PaletteAction>,
         model_configured: bool,
         footer_text: String,
+        query: &str,
+        cue: &'static str,
     ) {
+        self.cue = cue;
         self.catalogue = catalogue;
         self.model_configured = model_configured;
         self.footer_text = footer_text;
@@ -1579,10 +1605,10 @@ impl PaletteInner {
         // rebuilds the rows normally.
         self.suppress_en_change = true;
         unsafe {
-            let _ = SetWindowTextW(self.edit_hwnd, PCWSTR(wide_z("").as_ptr()));
+            let _ = SetWindowTextW(self.edit_hwnd, PCWSTR(wide_z(query).as_ptr()));
         }
         self.suppress_en_change = false;
-        self.rebuild_state("");
+        self.rebuild_state(query);
         self.reposition_centered();
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOW);
@@ -1604,6 +1630,15 @@ impl PaletteInner {
             );
             let _ = SetForegroundWindow(self.hwnd);
             let _ = SetFocus(Some(self.edit_hwnd));
+            if !query.is_empty() {
+                // Select it all: typing replaces, Enter accepts.
+                let _ = SendMessageW(
+                    self.edit_hwnd,
+                    windows::Win32::UI::Controls::EM_SETSEL,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(-1)),
+                );
+            }
         }
         self.visible = true;
         self.invalidate();
@@ -1728,7 +1763,7 @@ impl PaletteInner {
             SetTextColor(hdc, COLORREF(self.colors.cue));
             draw_text_line(
                 hdc,
-                QUERY_CUE,
+                self.cue,
                 rc,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
@@ -2815,6 +2850,46 @@ mod tests {
             p.force_theme_for_gallery(Theme::Dark);
             p.show(free_actions(), true, String::new());
             p
+        }
+
+        /// The course prompt's prefill is really in the edit box, the one row is
+        /// selected, and a plain `show` after it starts empty again.
+        #[test]
+        fn show_prefilled_puts_the_last_answer_in_the_box_and_selects_the_row() {
+            let mut p = Palette::new_for_test(instance()).unwrap();
+            p.show_prefilled(
+                crate::ui::palette_model::academic_course_catalogue(),
+                true,
+                crate::ui::palette_model::ACADEMIC_COURSE_PROMPT.to_string(),
+                "2000 level history",
+            );
+            assert_eq!(p.inner.current_query(), "2000 level history");
+            assert_eq!(
+                p.selected_action_id().as_deref(),
+                Some(crate::ui::palette_model::ACADEMIC_COURSE_ACTION_ID)
+            );
+            p.hide();
+            p.show(free_actions(), true, String::new());
+            assert_eq!(p.inner.current_query(), "");
+        }
+
+        /// The course prompt asks its own question in the empty box; a plain
+        /// `show` afterwards is back to the generic cue.
+        #[test]
+        fn the_course_prompt_has_its_own_placeholder_and_show_resets_it() {
+            let mut p = Palette::new_for_test(instance()).unwrap();
+            p.show_prefilled(
+                crate::ui::palette_model::academic_course_catalogue(),
+                true,
+                crate::ui::palette_model::ACADEMIC_COURSE_PROMPT.to_string(),
+                "",
+            );
+            assert_eq!(p.inner.cue, crate::ui::palette_model::ACADEMIC_COURSE_CUE);
+            assert!(p.inner.cue.starts_with("What class is this for?"));
+            assert!(p.inner.cue.contains("2000 level history"));
+            p.hide();
+            p.show(free_actions(), true, String::new());
+            assert_eq!(p.inner.cue, "Type to filter");
         }
 
         #[test]

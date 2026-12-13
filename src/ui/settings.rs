@@ -1523,6 +1523,8 @@ fn field_of_control(id: i32) -> Option<Field> {
         ID_OLLAMA_MODEL => Field::OllamaModel,
         ID_KEY_MODE => Field::KeyMode,
         ID_DOUBLE_PRESS => Field::DoublePressMs,
+        ID_ACADEMIC_CHECKER => Field::AcademicChecker,
+        ID_ACADEMIC_ROUNDS => Field::AcademicRounds,
         ID_CLICK_AWAY => Field::ClickAway,
         ID_AUTOSTART => Field::Autostart,
         ID_CARD_SECONDS => Field::CardSeconds,
@@ -1557,6 +1559,8 @@ fn control_of_field(field: Field) -> i32 {
         Field::PauseKey => ID_CHANGE_PAUSE,
         Field::KeyMode => ID_KEY_MODE,
         Field::DoublePressMs => ID_DOUBLE_PRESS,
+        Field::AcademicChecker => ID_ACADEMIC_CHECKER,
+        Field::AcademicRounds => ID_ACADEMIC_ROUNDS,
         Field::ClickAway => ID_CLICK_AWAY,
         Field::Autostart => ID_AUTOSTART,
         Field::CardSeconds => ID_CARD_SECONDS,
@@ -1628,6 +1632,8 @@ fn raw_text(raw: &RawForm, field: Field) -> &str {
     match field {
         Field::CardSeconds => &raw.card_seconds_text,
         Field::DoublePressMs => &raw.double_press_text,
+        Field::AcademicRounds => &raw.academic_rounds_text,
+        Field::AcademicChecker => &raw.academic_checker_text,
         _ => "",
     }
 }
@@ -2463,6 +2469,8 @@ fn text_pending(field: Field, text: &str, applied: &Config) -> bool {
     match field {
         Field::CardSeconds => text.trim() != applied.ui.card_seconds.to_string(),
         Field::DoublePressMs => text.trim() != applied.hotkeys.double_press_ms.to_string(),
+        Field::AcademicChecker => text.trim() != applied.academic.checker,
+        Field::AcademicRounds => text.trim() != applied.academic.max_escalations.to_string(),
         Field::Prompt => prompt_from_edit(text) != prompt_from_edit(&applied.ui.prompt),
         Field::OpenAiKey => text != key_field_display(&applied.providers.openai.api_key),
         Field::AnthropicKey => text != key_field_display(&applied.providers.anthropic.api_key),
@@ -2631,6 +2639,16 @@ fn show_field(inner: &mut SettingsInner, field: Field, cfg: &Config) {
         Field::DoublePressMs => {
             if let Some(edit) = get_dlg_item(hwnd, ID_DOUBLE_PRESS) {
                 set_text(edit, &cfg.hotkeys.double_press_ms.to_string());
+            }
+        }
+        Field::AcademicChecker => {
+            if let Some(edit) = get_dlg_item(hwnd, ID_ACADEMIC_CHECKER) {
+                set_text(edit, &cfg.academic.checker);
+            }
+        }
+        Field::AcademicRounds => {
+            if let Some(edit) = get_dlg_item(hwnd, ID_ACADEMIC_ROUNDS) {
+                set_text(edit, &cfg.academic.max_escalations.to_string());
             }
         }
         Field::ClickAway => {
@@ -2929,6 +2947,10 @@ const ID_CLICK_AWAY: i32 = 167;
 const ID_PAGE_TITLE: i32 = 168;
 const ID_SECTION_TITLE: i32 = 169;
 const ID_SECTION_CARD: i32 = 170;
+/// Academic mode (`academic.checker`, `academic.max_escalations`). Each applies
+/// at once like every other row.
+const ID_ACADEMIC_CHECKER: i32 = 171;
+const ID_ACADEMIC_ROUNDS: i32 = 172;
 const TB_ENDTRACK: u32 = 8;
 
 /// One cloud vendor's three rows on the Models page (#877): the ids of its
@@ -3247,6 +3269,8 @@ const PAGE_CONTROLS: [(Page, &[i32]); 5] = [
             ID_REDACT,
             ID_REDACT_HINT,
             ID_REQUIRE_TICK_FOR,
+            ID_ACADEMIC_CHECKER,
+            ID_ACADEMIC_ROUNDS,
         ],
     ),
     (
@@ -3371,6 +3395,8 @@ const ALL_CONTROL_IDS: &[(&str, i32)] = &[
     ("ID_PAGE_TITLE", ID_PAGE_TITLE),
     ("ID_SECTION_TITLE", ID_SECTION_TITLE),
     ("ID_SECTION_CARD", ID_SECTION_CARD),
+    ("ID_ACADEMIC_CHECKER", ID_ACADEMIC_CHECKER),
+    ("ID_ACADEMIC_ROUNDS", ID_ACADEMIC_ROUNDS),
 ];
 
 // ---------------------------------------------------------------------------
@@ -8719,6 +8745,38 @@ fn build_ui_recorded(
     );
     ctx.end_row(&mut r, &g, None);
     ctx.end_section(&mut r, sec);
+
+    // -- Academic mode: who checks the answer at the Advanced level, and how many
+    // extra rounds a disagreement may run. The tray turns the mode on.
+    let sec = ctx.begin_section(&mut r, "Academic mode");
+    let g = ctx.begin_row(&mut r, ACADEMIC_CHECKER_LABEL, 0, 1);
+    ctx.create(
+        WC_EDIT,
+        &config.academic.checker,
+        ES_AUTOHSCROLL as u32,
+        WS_EX_CLIENTEDGE,
+        r.control_x(),
+        g.control_y(),
+        CONTROL_W,
+        ROW_H,
+        ID_ACADEMIC_CHECKER,
+    );
+    ctx.end_row(&mut r, &g, Some((ACADEMIC_CHECKER_NOTE, ID_ROW_DESC)));
+
+    let g = ctx.begin_row(&mut r, ACADEMIC_ROUNDS_LABEL, 0, 1);
+    ctx.create(
+        WC_EDIT,
+        &config.academic.max_escalations.to_string(),
+        (ES_NUMBER | ES_AUTOHSCROLL) as u32,
+        WS_EX_CLIENTEDGE,
+        r.control_x(),
+        g.control_y(),
+        CARD_SECONDS_EDIT_W,
+        ROW_H,
+        ID_ACADEMIC_ROUNDS,
+    );
+    ctx.end_row(&mut r, &g, Some((ACADEMIC_ROUNDS_NOTE, ID_ROW_DESC)));
+    ctx.end_section(&mut r, sec);
     page_bottom[Page::Privacy.index()] = r.y;
 
     // -- Actions (#872): no setting yet, so one note, never an empty page ---
@@ -8948,6 +9006,8 @@ fn build_ui_recorded(
         ID_KEY_MODE,
         ID_DOUBLE_PRESS,
         ID_CLICK_AWAY,
+        ID_ACADEMIC_CHECKER,
+        ID_ACADEMIC_ROUNDS,
         ID_CARD_SECONDS,
         ID_TEXT_SCALE_TRACK,
         ID_CARD_CORNER,
@@ -10164,6 +10224,9 @@ struct RawForm {
     key_mode: String,
     double_press_text: String,
     click_away_dismiss: bool,
+    /// Academic mode's two text boxes.
+    academic_checker_text: String,
+    academic_rounds_text: String,
 }
 
 /// The Active provider combo's selection as `RawForm::provider_choice`. A
@@ -10239,6 +10302,12 @@ fn read_raw_form(inner: &SettingsInner) -> RawForm {
         } else {
             inner.original.options.click_away_dismiss
         },
+        academic_checker_text: get_dlg_item(hwnd, ID_ACADEMIC_CHECKER)
+            .map(get_text)
+            .unwrap_or_default(),
+        academic_rounds_text: get_dlg_item(hwnd, ID_ACADEMIC_ROUNDS)
+            .map(get_text)
+            .unwrap_or_default(),
     }
 }
 
@@ -10759,6 +10828,10 @@ fn label_to_key_mode(label: &str) -> Option<crate::keypress::KeyMode> {
 }
 
 /// The press-time row's title, unit and note, and the click-away row's title.
+const ACADEMIC_CHECKER_LABEL: &str = "Academic chec&ker";
+const ACADEMIC_CHECKER_NOTE: &str = "Advanced only. auto, or a provider name.";
+const ACADEMIC_ROUNDS_LABEL: &str = "E&xtra rounds";
+const ACADEMIC_ROUNDS_NOTE: &str = "Advanced only. 0 means no extra rounds.";
 const DOUBLE_PRESS_LABEL: &str = "Dou&ble press time";
 const DOUBLE_PRESS_UNIT: &str = "milliseconds";
 const DOUBLE_PRESS_NOTE: &str = "Two presses this close pick option 2. 0 is off.";
@@ -11069,6 +11142,15 @@ fn build_config(original: &Config, raw: &RawForm) -> Config {
     cfg.hotkeys.double_press_ms =
         parse_u32_or(&raw.double_press_text, original.hotkeys.double_press_ms);
     cfg.options.click_away_dismiss = raw.click_away_dismiss;
+    // A blank box keeps what is applied.
+    let checker = raw.academic_checker_text.trim();
+    cfg.academic.checker = if checker.is_empty() {
+        original.academic.checker.clone()
+    } else {
+        checker.to_string()
+    };
+    cfg.academic.max_escalations =
+        parse_u32_or(&raw.academic_rounds_text, original.academic.max_escalations);
 
     cfg
 }
@@ -16404,6 +16486,8 @@ mod tests {
             key_mode: key_mode_label(original.hotkeys.key_mode_value()).to_string(),
             double_press_text: original.hotkeys.double_press_ms.to_string(),
             click_away_dismiss: original.options.click_away_dismiss,
+            academic_checker_text: original.academic.checker.clone(),
+            academic_rounds_text: original.academic.max_escalations.to_string(),
         }
     }
 

@@ -7,6 +7,17 @@ tagged release.
 
 ## [Unreleased]
 
+### Added
+
+- Academic mode. Turn it on from the tray (**Actions**, then **Academic mode**)
+  and the key does one thing: it answers the questions on your screen, and says
+  whether your own answer is right. **Advanced academic** also asks a second
+  provider to check the answer, and if the two disagree both move up one model
+  and try again. Everything else is off while it is on (the options card, Quick
+  Ask, the actions), and it turns itself off after 3 hours. A restart turns it
+  off too. The checker and the number of extra rounds are on the General page
+  of Settings.
+
 ## [0.3.0] - 2026-11-01
 
 Changes since 0.2.0, grouped by what you notice. The release page has the

@@ -33,6 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_POWERBROADCAST, WM_TIMECHANGE, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPED,
 };
 
+use crate::academic::{self, AcademicLevel, AcademicState};
 use crate::actions;
 use crate::activation::Trigger;
 use crate::capture;
@@ -709,6 +710,10 @@ const KEY_WINDOW_TIMER_ID: usize = 5;
 /// killed when its answer arrives. If the writer never answers it fires once
 /// and the Working card becomes an error card.
 const RELOAD_TIMER_ID: usize = 6;
+/// Academic mode: one-shot, armed once when the mode is turned on, for its
+/// 3-hour deadline (rule 5: never a polling timer). Killed when it fires or
+/// the mode is turned off. `7` is `OVERLAY_TIMER_ID`.
+const ACADEMIC_TIMER_ID: usize = 8;
 
 /// #307: the options card on screen, as the app side knows it. The card holds
 /// the buttons; this holds what each one runs. Its `generation` must equal the
@@ -1137,6 +1142,12 @@ struct App {
     /// Pause (issue #20). Not persisted across restart -- a restart is an
     /// explicit resume (see `pause.rs`'s module doc).
     pause: PauseState,
+    /// Academic mode. Not persisted, like Pause: a restart turns it off.
+    /// `academic::set_current` mirrors every change for lock-free readers.
+    academic: AcademicState,
+    /// The course Advanced academic is rating against, shown in the tray's
+    /// "until" line. Empty for Basic and for no course. Cleared with the mode.
+    academic_course: String,
     /// Issue #112: the `(slot, chord)` last warned about by
     /// `hotkey_conflicts::decide`, so capturing the SAME conflicting chord
     /// twice in a row applies it instead of warning forever. `None` after a
@@ -1477,6 +1488,8 @@ pub fn run() -> Result<()> {
         busy: false,
         last: None,
         pause: PauseState::Running,
+        academic: AcademicState::Off,
+        academic_course: String::new(),
         pending_conflict: None,
         pending_preview: None,
         pending_preview_generation: 0,
@@ -2911,6 +2924,9 @@ impl App {
             palette.hide();
             return;
         }
+        if self.refuse_for_academic() {
+            return;
+        }
         // #809: the palette is a newer surface than the marks.
         self.drop_overlay();
         if pause::is_paused_now() {
@@ -3008,6 +3024,11 @@ impl App {
         // Settings in front, or a save still being applied, nothing is captured
         // and no request is billed on settings that are about to change.
         if self.refuse_for_settings() {
+            return;
+        }
+        // Academic mode: the key never gets here (it answers instead); a
+        // duplicate launch or a tray item is refused.
+        if self.refuse_for_academic() {
             return;
         }
         if self.busy_now() {
@@ -3277,8 +3298,22 @@ impl App {
     /// Everywhere else the press acts at once.
     fn on_primary_key(&mut self, trigger: Trigger) {
         self.retry_missing_tray_icon();
+        // Academic mode: the three hours may have run out with no timer (a
+        // sleep). That press only says so.
+        if self.end_academic_if_expired() {
+            return;
+        }
         let now = Instant::now();
         if self.key_quiet_until.is_some_and(|t| now < t) {
+            return;
+        }
+        if academic::dispatch(
+            academic::Entry::Key,
+            academic::is_academic_now(),
+            pause::is_paused_now(),
+        ) == academic::Dispatch::Academic
+        {
+            self.academic_press(trigger);
             return;
         }
         if KEY_WINDOW_STALE.with(|c| c.replace(false)) {
@@ -3496,6 +3531,16 @@ impl App {
     fn dispatch_palette_action(&mut self, action_id: &str, line: &str, trigger: Trigger) {
         // A run posted before Settings opened, or while a save is applied.
         if self.refuse_for_settings() {
+            return;
+        }
+        // The Advanced academic course prompt: its answer is handled even when
+        // the mode is already on (it restarts the three hours).
+        if action_id == palette_model::ACADEMIC_COURSE_ACTION_ID {
+            self.academic_course_chosen(line);
+            return;
+        }
+        // Academic mode: every palette run, detector and action is refused.
+        if self.refuse_for_academic() {
             return;
         }
         // #339: the palette hid itself before this runs, so the live check
@@ -6828,7 +6873,7 @@ impl App {
             None
         };
         if PAUSE_REEVALUATE_PENDING.with(|c| c.replace(false)) {
-            self.reevaluate_pause(self.hwnd());
+            self.reevaluate_clock_states(self.hwnd());
         }
         self.deliver_deferred(pending);
         self.show_tray_restore_error(tray_restore_error);
@@ -7508,6 +7553,11 @@ impl App {
                 .set_tooltip(&pause::tooltip_text(choice, hour_min));
             return;
         }
+        if let Some(until) = self.academic.until(SystemTime::now()) {
+            self.tray
+                .set_tooltip(&academic::tooltip_text(local_hour_min(until)));
+            return;
+        }
         let primary = chord_to_string(&self.config.hotkeys.primary);
         let ready = self.chain.ready_provider_names();
         let tip = tooltip_text(
@@ -7616,6 +7666,262 @@ impl App {
         self.tray.set_paused(false);
         self.update_tooltip();
         self.sync_settings_window();
+    }
+
+    /// Turn academic mode on at `level` (or restart its three hours): arm the
+    /// one expiry timer, mirror the state, clear whatever else is on screen
+    /// and show the tray's "until" line and tooltip. A run already in flight
+    /// finishes as it was.
+    fn turn_academic_on(&mut self, level: AcademicLevel, course: &str) {
+        let now = SystemTime::now();
+        self.academic = AcademicState::turn_on(level, now);
+        self.academic_course = match level {
+            AcademicLevel::Advanced => academic::course_label(course),
+            AcademicLevel::Basic => String::new(),
+        };
+        academic::set_current(self.academic);
+        self.arm_academic_timer(now);
+        if self.palette.as_ref().is_some_and(|p| p.is_visible()) {
+            if let Some(p) = self.palette.as_mut() {
+                p.hide();
+            }
+        }
+        self.close_options_card();
+        // Anything armed before the switch must not run inside it: an overlay
+        // whose marks can be clicked into an action, and a confirm preview
+        // (a send preview belongs to a run in flight and stays).
+        self.drop_overlay();
+        if !matches!(self.pending_preview, Some(PendingPreview::Send(_))) {
+            self.pending_preview = None;
+        }
+        self.sync_academic_tray();
+        let until = self.academic.until(now).and_then(local_hour_min);
+        let detail = match until {
+            Some((h, m)) => format!(
+                "Press the key to answer the questions on your screen. It turns off by itself at {}.",
+                academic::clock_text(h, m)
+            ),
+            None => "Press the key to answer the questions on your screen.".to_string(),
+        };
+        let headline = match level {
+            AcademicLevel::Basic => "Academic mode is on",
+            AcademicLevel::Advanced => "Advanced academic mode is on",
+        };
+        self.card.show_answer(headline, &detail, 4, None);
+    }
+
+    /// "Advanced academic" from the tray: ask which class this is for before
+    /// anything turns on. Reuses the palette's typed line (#92's surface) with a
+    /// one-row catalogue, the last answer prefilled. Enter reaches
+    /// [`App::academic_course_chosen`] through `WM_APP_PALETTE_RUN`; Esc just
+    /// hides the palette, so nothing turns on and no card shows.
+    fn ask_academic_course(&mut self) {
+        let last = self.config.academic.course.clone();
+        let Some(palette) = self.palette.as_mut() else {
+            self.card.show_error(
+                "Advanced academic unavailable",
+                "Its window could not be created at startup. Restart Wingman to try again.",
+            );
+            return;
+        };
+        palette.show_prefilled(
+            palette_model::academic_course_catalogue(),
+            true,
+            palette_model::ACADEMIC_COURSE_PROMPT.to_string(),
+            &last,
+        );
+    }
+
+    /// Enter on the course prompt: keep the line (capped and made safe to
+    /// quote) in `academic.course`, then turn Advanced on with it. An empty
+    /// line turns it on with the global rubric.
+    fn academic_course_chosen(&mut self, line: &str) {
+        let course = academic::course_label(line);
+        if course != self.config.academic.course {
+            let before = self.config.clone();
+            self.config.academic.course = course.clone();
+            let mut outcome = crate::config_writer::Outcome::quiet("Course");
+            outcome.fail_headline = "Course: not saved".to_string();
+            outcome.fail_note = "It will work until you quit.".to_string();
+            self.persist_diff(&before, outcome);
+        }
+        self.turn_academic_on(AcademicLevel::Advanced, &course);
+    }
+
+    /// "Turn off academic mode" from the tray menu.
+    fn turn_academic_off(&mut self) {
+        self.clear_academic();
+        self.card.show_answer("Academic mode is off", "", 3, None);
+    }
+
+    /// Back to Off: state, mirror, timer, tray line and tooltip.
+    fn clear_academic(&mut self) {
+        self.academic = AcademicState::Off;
+        self.academic_course = String::new();
+        academic::set_current(self.academic);
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd()), ACADEMIC_TIMER_ID);
+        }
+        self.sync_academic_tray();
+    }
+
+    /// The tray menu's "On until" line and the tooltip follow the state.
+    fn sync_academic_tray(&mut self) {
+        let now = SystemTime::now();
+        let level = self.academic.level(now).unwrap_or(AcademicLevel::Basic);
+        let line = self
+            .academic
+            .until(now)
+            .map(|t| academic::until_line_for(level, &self.academic_course, local_hour_min(t)));
+        self.tray.set_academic(line);
+        self.update_tooltip();
+    }
+
+    fn arm_academic_timer(&mut self, now: SystemTime) {
+        let Some(left) = self.academic.remaining(now) else {
+            return;
+        };
+        let delay_ms = left.as_millis().clamp(1, u32::MAX as u128) as u32;
+        let hwnd = self.hwnd();
+        unsafe {
+            let _ = KillTimer(Some(hwnd), ACADEMIC_TIMER_ID);
+            SetTimer(Some(hwnd), ACADEMIC_TIMER_ID, delay_ms, None);
+        }
+    }
+
+    /// If the three hours have passed, ends the mode: clears the state,
+    /// refreshes the tray and shows [`academic::ENDED_CARD_TEXT`]. Returns
+    /// whether it ended. Cheap and clock-only, so it runs at the start of
+    /// every key press as well as when the timer fires: a sleep that
+    /// swallowed the timer cannot keep the mode on.
+    fn end_academic_if_expired(&mut self) -> bool {
+        if !self.academic.has_expired(SystemTime::now()) {
+            return false;
+        }
+        self.clear_academic();
+        self.card
+            .show_answer(academic::ENDED_CARD_TEXT, "", 5, None);
+        true
+    }
+
+    /// `WM_TIMER` for [`ACADEMIC_TIMER_ID`]: a one-shot, killed first.
+    fn on_academic_timer(&mut self, hwnd: HWND) {
+        unsafe {
+            let _ = KillTimer(Some(hwnd), ACADEMIC_TIMER_ID);
+        }
+        self.reevaluate_academic(hwnd);
+    }
+
+    /// Re-checks the deadline against the wall clock (the timer firing, a
+    /// wake from sleep, a clock change): ends the mode if it has passed,
+    /// otherwise re-arms the timer for what is left.
+    fn reevaluate_academic(&mut self, _hwnd: HWND) {
+        if self.end_academic_if_expired() {
+            return;
+        }
+        if matches!(self.academic, AcademicState::On { .. }) {
+            self.arm_academic_timer(SystemTime::now());
+        }
+    }
+
+    /// Both deadlines that can pass while no timer ran (sleep, a clock
+    /// change, a modal window).
+    fn reevaluate_clock_states(&mut self, hwnd: HWND) {
+        self.reevaluate_pause(hwnd);
+        self.reevaluate_academic(hwnd);
+    }
+
+    /// While academic mode is on, every entry point except the key shows a
+    /// short card and runs nothing ([`academic::dispatch`]). Pause wins: while
+    /// paused the entry keeps its own Paused handling. Returns whether it
+    /// refused.
+    fn refuse_for_academic(&mut self) -> bool {
+        let verdict = academic::dispatch(
+            academic::Entry::Other,
+            academic::is_academic_now(),
+            pause::is_paused_now(),
+        );
+        if verdict != academic::Dispatch::Refuse {
+            return false;
+        }
+        self.card.show_answer(
+            academic::REFUSED_HEADLINE,
+            academic::REFUSED_DETAIL,
+            3,
+            None,
+        );
+        true
+    }
+
+    /// One press of the key while academic mode is on, whichever route
+    /// delivered it (the hook or a duplicate launch). An answer card showing is
+    /// dismissed, as everywhere else; otherwise it starts the one round. A
+    /// double press does the same as a single one: the second tap lands in the
+    /// quiet window, never on the busy card.
+    fn academic_press(&mut self, trigger: Trigger) {
+        let window = self.key_window();
+        let phase = self.current_key_phase(Instant::now(), window);
+        if academic_key_dismisses(phase) {
+            self.close_options_card();
+        } else {
+            self.academic_key_press(trigger);
+        }
+        self.key_quiet_until = window.map(|w| Instant::now() + w);
+    }
+
+    /// The Wingman key while academic mode is on (a single press, a double
+    /// press and the options path alike): no router, no options card. It
+    /// captures as Check my work does and answers on a worker.
+    fn academic_key_press(&mut self, trigger: Trigger) {
+        let Some((pending, foreground_hwnd_isize, ())) = self.begin_model_action(|_| Some(()))
+        else {
+            return;
+        };
+        let level = self
+            .academic
+            .level(SystemTime::now())
+            .unwrap_or(AcademicLevel::Basic);
+        let providers = self.config.providers.clone();
+        let mode = self.config.mode;
+        let settings = academic::run_settings(&self.config.academic, &self.academic_course);
+        let target = self.hwnd_isize();
+        let run = self.run_generation;
+        let redact = self.config.capture.redact;
+        std::thread::spawn(move || {
+            crate::ui::send_gate::set_worker_run(run);
+            crate::activation::set_worker_trigger(trigger);
+            let result: std::result::Result<Answer, String> = catch_worker(|| {
+                academic_worker(
+                    &providers,
+                    mode,
+                    level,
+                    &settings,
+                    pending,
+                    foreground_hwnd_isize,
+                    redact,
+                )
+                .map_err(|e| {
+                    let chain_text = worker_error_chain_text(&e);
+                    pack_error(
+                        &human_error_detail(&chain_text),
+                        &crate::egress::redact_opaque_tokens(&chain_text),
+                    )
+                })
+            });
+            let payload = Box::into_raw(Box::new(result));
+            unsafe {
+                if windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    Some(HWND(target as *mut _)),
+                    WM_APP_RESULT,
+                    WPARAM(run as usize),
+                    LPARAM(payload as isize),
+                )
+                .is_err()
+                {
+                    free_boxed_payload(WM_APP_RESULT, LPARAM(payload as isize));
+                }
+            }
+        });
     }
 
     /// #181: flips Pause on a pause-toggle-chord press -- resume if
@@ -7821,7 +8127,7 @@ impl App {
             None
         };
         if PAUSE_REEVALUATE_PENDING.with(|c| c.replace(false)) {
-            self.reevaluate_pause(self.hwnd());
+            self.reevaluate_clock_states(self.hwnd());
         }
         self.deliver_deferred(pending);
         self.show_tray_restore_error(tray_restore_error);
@@ -8004,6 +8310,140 @@ fn worker(
         || non_vision_inputs(raw, foreground_hwnd),
         |c| parse_answer(&c.text),
     ))
+}
+
+/// Academic mode, key press: an answer card showing is dismissed, never
+/// answered with another billed round.
+fn academic_key_dismisses(phase: keypress::Phase) -> bool {
+    matches!(phase, keypress::Phase::Answer)
+}
+
+/// Academic mode: the tray commands that still work while it is on: its own
+/// three, Pause and Resume, Settings and Quit. Pure.
+fn academic_tray_allows(choice: &MenuChoice) -> bool {
+    matches!(
+        choice,
+        MenuChoice::Command(
+            cmd::ACADEMIC_BASIC
+                | cmd::ACADEMIC_ADVANCED
+                | cmd::ACADEMIC_OFF
+                | cmd::PAUSE_1H
+                | cmd::PAUSE_UNTIL_TOMORROW
+                | cmd::PAUSE_UNTIL_RESUMED
+                | cmd::RESUME
+                | cmd::OPEN_SETTINGS
+                | cmd::QUIT
+        )
+    )
+}
+
+/// Whether a tray command is refused with the "Academic mode is on." card.
+/// Pause wins: while paused a command keeps its own Paused handling. Pure.
+fn academic_tray_blocked(choice: &MenuChoice, on: bool, paused: bool) -> bool {
+    academic::dispatch(academic::Entry::Other, on, paused) == academic::Dispatch::Refuse
+        && !academic_tray_allows(choice)
+}
+
+/// Academic mode's worker body. Primary is the first ready provider in the
+/// mode-filtered order; at the Advanced level the checker comes from
+/// `academic.checker`. Every call goes through a one-provider [`Chain`], so
+/// the Offline guard, the send preview and the usage count apply to each.
+fn academic_worker(
+    providers: &Providers,
+    mode: Mode,
+    level: AcademicLevel,
+    settings: &crate::config::AcademicConfig,
+    pending: capture::PendingShot,
+    foreground_hwnd: isize,
+    redact: bool,
+) -> Result<Answer> {
+    use crate::academic::{AcademicOutcome, Side};
+
+    // #1200: the downscale runs here, not on the hook's thread.
+    let mut raw = pending.finish();
+    let shot = encode_for_upload(&mut raw, providers, mode, redact)?;
+
+    let ollama_ready = mode == Mode::Auto
+        && mode::should_probe_ollama(&providers.order, &providers.ollama.base_url)
+        && mode::probe_ollama_ready(&providers.ollama.base_url, &providers.ollama.model);
+    let ready: Vec<String> = providers
+        .selected_order_for_mode(mode, ollama_ready)
+        .into_iter()
+        .filter(|n| {
+            providers
+                .provider_for_named_model(n, None)
+                .is_some_and(|p| p.ready())
+        })
+        .collect();
+    let side_for = |name: &str| -> Option<Side> {
+        providers
+            .describe(name)
+            .map(|d| Side::new(&d.name, &d.model))
+    };
+    let primary = ready
+        .first()
+        .and_then(|n| side_for(n))
+        .ok_or_else(|| anyhow::Error::new(crate::provider::NoProviders))?;
+
+    let mut call = |side: &Side, req: &crate::provider::Request| {
+        let provider = providers
+            .provider_for_named_model(&side.provider, Some(&side.model))
+            .with_context(|| format!("{} is not set up", side.provider))?;
+        let chain = Chain::new(vec![provider]);
+        // The check's schema has `agrees`; an answer's does not. Each reply
+        // is validated inside the chain, so a bad one gets the one repair.
+        let is_check = req
+            .schema
+            .as_ref()
+            .and_then(|s| s.get("properties"))
+            .is_some_and(|p| p.get("agrees").is_some());
+        let (completion, attribution) = chain.complete_parsed_with_fallback_attributed(
+            req,
+            || non_vision_inputs(&raw, foreground_hwnd),
+            |c| {
+                if is_check {
+                    academic::parse_check(&c.text).map(|_| c.clone())
+                } else {
+                    academic::parse_answer(&c.text).map(|_| c.clone())
+                }
+            },
+        )?;
+        crate::provider::record_attribution(Some(attribution));
+        Ok(completion)
+    };
+
+    let png = &shot.png;
+    let outcome = match level {
+        AcademicLevel::Basic => academic::run_basic(&primary, png, &mut call),
+        AcademicLevel::Advanced => {
+            let checker =
+                academic::pick_checker_provider(&settings.checker, &primary.provider, &ready)
+                    .and_then(|n| side_for(&n));
+            academic::run_advanced(
+                &primary,
+                checker.as_ref(),
+                settings
+                    .max_escalations
+                    .min(crate::config::MAX_ACADEMIC_ROUNDS),
+                |p| providers.models_for(p),
+                png,
+                &settings.course,
+                &mut call,
+            )
+        }
+    };
+    match outcome {
+        AcademicOutcome::Failed { reason } => Err(anyhow::anyhow!(reason)),
+        other => {
+            let (headline, detail) = academic::card_text(&other);
+            // Advanced only: the rating of the round whose answer is shown.
+            Ok(Answer {
+                headline,
+                detail,
+                difficulty: academic::outcome_difficulty(&other),
+            })
+        }
+    }
 }
 
 /// #39: the calendar-flow analogue of [`worker`] -- loads and resolves the
@@ -10711,6 +11151,25 @@ fn handle_tray_message(hwnd: HWND, ptr: *mut App, lparam: LPARAM) -> LRESULT {
     let _from_tray = TrayCommandScope::enter();
     app.run_trigger = Some(Trigger::Tray);
     match decode(id) {
+        // Academic mode: a stale or hand-posted command for a hidden item.
+        choice
+            if academic_tray_blocked(
+                &choice,
+                academic::is_academic_now(),
+                pause::is_paused_now(),
+            ) =>
+        {
+            app.card.show_answer(
+                academic::REFUSED_HEADLINE,
+                academic::REFUSED_DETAIL,
+                3,
+                None,
+            );
+        }
+        MenuChoice::Command(cmd::ACADEMIC_BASIC) => app.turn_academic_on(AcademicLevel::Basic, ""),
+        // Asks "What class is this for?" first; Esc turns nothing on.
+        MenuChoice::Command(cmd::ACADEMIC_ADVANCED) => app.ask_academic_course(),
+        MenuChoice::Command(cmd::ACADEMIC_OFF) => app.turn_academic_off(),
         MenuChoice::OpenAiModel(i) => app.pick_model(ActiveProvider::OpenAi, i),
         MenuChoice::AnthropicModel(i) => app.pick_model(ActiveProvider::Anthropic, i),
         MenuChoice::GeminiModel(i) => app.pick_model(ActiveProvider::Gemini, i),
@@ -11002,6 +11461,15 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             PAUSE_REEVALUATE_PENDING.with(|c| c.set(true));
             return LRESULT(0);
         }
+        if msg == WM_TIMER && wparam.0 == ACADEMIC_TIMER_ID {
+            // Killed at once (rule 5); the deadline is checked when the modal
+            // is over.
+            unsafe {
+                let _ = KillTimer(Some(hwnd), ACADEMIC_TIMER_ID);
+            }
+            PAUSE_REEVALUATE_PENDING.with(|c| c.set(true));
+            return LRESULT(0);
+        }
         if msg == WM_TIMER && wparam.0 == KEY_WINDOW_TIMER_ID {
             // A one-shot: killed at once so it cannot repeat behind the modal,
             // and the wait is forgotten so the next press is a fresh press.
@@ -11174,10 +11642,27 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
                 // #308: a duplicate launch shows the static card, the
                 // model-free options only. No router call, so it cannot cost
                 // money; the limiter stays as it was.
-                if !would_run {
-                    app.show_options_card(Trigger::Activation, false);
+                // Academic mode: the key is the trigger, whichever route
+                // delivers it. The limiter is consulted once, here, and
+                // `academic_press` never consults it again.
+                let academic_key = academic::dispatch(
+                    academic::Entry::Key,
+                    academic::is_academic_now(),
+                    pause::is_paused_now(),
+                ) == academic::Dispatch::Academic;
+                if academic_key && app.end_academic_if_expired() {
+                    // The card says it ended.
+                } else if !would_run {
+                    if academic_key {
+                        app.academic_press(Trigger::Activation);
+                    } else {
+                        app.show_options_card(Trigger::Activation, false);
+                    }
                 } else {
                     match crate::activation::check_activation_now() {
+                        crate::activation::Verdict::Allowed if academic_key => {
+                            app.academic_press(Trigger::Activation)
+                        }
                         crate::activation::Verdict::Allowed => {
                             app.show_options_card(Trigger::Activation, false)
                         }
@@ -11393,6 +11878,8 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
         WM_TIMER => {
             if wparam.0 == PAUSE_TIMER_ID {
                 app.on_pause_timer(hwnd);
+            } else if wparam.0 == ACADEMIC_TIMER_ID {
+                app.on_academic_timer(hwnd);
             } else if wparam.0 == STUCK_TIMER_ID {
                 app.on_busy_stuck();
             } else if wparam.0 == OVERLAY_TIMER_ID {
@@ -11410,7 +11897,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             // pause deadline once against the real clock on wake, per
             // issue #20.
             if wparam.0 as u32 == PBT_APMRESUMEAUTOMATIC {
-                app.reevaluate_pause(hwnd);
+                app.reevaluate_clock_states(hwnd);
             }
             // Returning TRUE grants the power-management request; every
             // PBT_* code expects a nonzero return, not just this one.
@@ -11419,7 +11906,7 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
         WM_TIMECHANGE => {
             // A manual clock change (or a timezone/DST update) can move the
             // pause deadline without ever posting WM_TIMER -- re-check once.
-            app.reevaluate_pause(hwnd);
+            app.reevaluate_clock_states(hwnd);
             LRESULT(0)
         }
         // Not a compile-time constant (RegisterWindowMessageW is a runtime
@@ -16537,7 +17024,7 @@ mod tests {
         ];
         // Display-only items: added disabled (greyed), so no click can ever
         // produce their WM_COMMAND and they need no wnd_proc arm (#317).
-        const DISPLAY_ONLY: &[&str] = &["VERSION_LABEL"];
+        const DISPLAY_ONLY: &[&str] = &["VERSION_LABEL", "ACADEMIC_UNTIL_LABEL"];
 
         let tray_src = include_str!("ui/tray.rs");
         let app_src = include_str!("app.rs");
@@ -17209,18 +17696,230 @@ mod tests {
         assert!(drop < show, "{refuse}");
     }
 
+    /// Academic mode: the tray commands refused while it is on are every one
+    /// except its own three, Pause, Settings and Quit, and Pause wins.
+    #[test]
+    fn academic_mode_refuses_every_tray_command_but_its_own_pause_settings_and_quit() {
+        use super::{academic_tray_blocked, MenuChoice};
+        use crate::ui::tray::cmd;
+        for id in [
+            cmd::ACADEMIC_BASIC,
+            cmd::ACADEMIC_ADVANCED,
+            cmd::ACADEMIC_OFF,
+            cmd::PAUSE_1H,
+            cmd::PAUSE_UNTIL_TOMORROW,
+            cmd::PAUSE_UNTIL_RESUMED,
+            cmd::RESUME,
+            cmd::OPEN_SETTINGS,
+            cmd::QUIT,
+        ] {
+            assert!(!academic_tray_blocked(
+                &MenuChoice::Command(id),
+                true,
+                false
+            ));
+        }
+        for id in [
+            cmd::ASK_NOW,
+            cmd::QUICK_ASK,
+            cmd::WHAT_CAN_I_DO,
+            cmd::EXTRACT_TEXT,
+            cmd::COPY_REGION,
+            cmd::CALCULATE_SELECTION,
+            cmd::FILL_FORM,
+            cmd::MODE_OFFLINE,
+            cmd::RELOAD,
+        ] {
+            assert!(academic_tray_blocked(&MenuChoice::Command(id), true, false));
+            // Off: nothing is refused. Paused: the command's own Paused
+            // handling decides.
+            assert!(!academic_tray_blocked(
+                &MenuChoice::Command(id),
+                false,
+                false
+            ));
+            assert!(!academic_tray_blocked(&MenuChoice::Command(id), true, true));
+        }
+        assert!(academic_tray_blocked(
+            &MenuChoice::OpenAiModel(0),
+            true,
+            false
+        ));
+        assert!(academic_tray_blocked(
+            &MenuChoice::ExportAction(0),
+            true,
+            false
+        ));
+    }
+
+    /// Academic mode's wiring, both ends: the key branch decides before the
+    /// double-press machinery, every other entry asks the refusal, and the
+    /// one-shot timer is armed, killed and handled.
+    #[test]
+    fn academic_mode_is_wired_to_the_key_the_entries_and_the_timer() {
+        let src = lf(include_str!("app.rs"));
+        let key = body_between(&src, "    fn on_primary_key(", "\n    }\n");
+        let expired = key
+            .find("end_academic_if_expired()")
+            .expect("no expiry check");
+        let dispatch = key.find("academic::dispatch(").expect("no key dispatch");
+        let step = key.find("key_press_step(").expect("moved");
+        assert!(expired < dispatch && dispatch < step, "{key}");
+        assert!(key.contains("self.academic_press(trigger)"));
+        // The press dismisses an answer card first, then runs the round.
+        let press = body_between(&src, "    fn academic_press(", "\n    }\n");
+        assert!(
+            press.find("academic_key_dismisses(phase)").unwrap()
+                < press.find("self.academic_key_press(trigger)").unwrap(),
+            "{press}"
+        );
+        // A duplicate launch is the key too: one limiter check, then the
+        // academic press, never the refusing options card.
+        let activate = body_between(
+            &src,
+            "        WM_APP_ACTIVATE => {",
+            "\n            LRESULT(0)",
+        );
+        assert!(activate.contains("academic::Entry::Key"), "{activate}");
+        assert!(activate.contains("app.academic_press(Trigger::Activation)"));
+        assert_eq!(activate.matches("check_activation_now()").count(), 1);
+        assert!(
+            activate.find("check_activation_now()").unwrap()
+                < activate.find("Allowed if academic_key").unwrap()
+        );
+        for head in [
+            "    fn toggle_palette(",
+            "    fn dispatch_palette_action(",
+            "    fn show_options_card(",
+        ] {
+            let body = body_between(&src, head, "\n    }\n");
+            assert!(body.contains("self.refuse_for_academic()"), "{head}");
+        }
+        let on = body_between(&src, "    fn turn_academic_on(", "\n    }\n");
+        assert!(on.contains("academic::set_current(self.academic)"));
+        assert!(on.contains("self.arm_academic_timer(now)"));
+        assert!(on.contains("self.sync_academic_tray()"));
+        assert!(on.contains("self.drop_overlay()"), "{on}");
+        assert!(on.contains("self.pending_preview = None"), "{on}");
+        let clear = body_between(&src, "    fn clear_academic(", "\n    }\n");
+        assert!(clear.contains("KillTimer(Some(self.hwnd()), ACADEMIC_TIMER_ID)"));
+        assert!(clear.contains("academic::set_current(self.academic)"));
+        let timer = body_between(&src, "    fn on_academic_timer(", "\n    }\n");
+        assert!(timer.find("KillTimer").unwrap() < timer.find("reevaluate_academic").unwrap());
+        // The message loop reaches the handler, and a modal window kills the
+        // timer instead of letting it repeat.
+        let arm = body_between(&src, "        WM_TIMER => {", "\n        }\n");
+        assert!(arm.contains("wparam.0 == ACADEMIC_TIMER_ID"), "{arm}");
+        assert!(arm.contains("app.on_academic_timer(hwnd)"), "{arm}");
+        let modal = body_between(
+            &src,
+            "        if msg == WM_TIMER && wparam.0 == ACADEMIC_TIMER_ID {",
+            "\n        }\n",
+        );
+        assert!(
+            modal.contains("KillTimer(Some(hwnd), ACADEMIC_TIMER_ID)"),
+            "{modal}"
+        );
+        assert!(modal.contains("PAUSE_REEVALUATE_PENDING"), "{modal}");
+        // The worker runs through a one-provider chain per call, so the
+        // Offline guard, the send preview and the usage count all apply.
+        let worker = body_between(&src, "fn academic_worker(", "\n}\n");
+        assert!(worker.contains("Chain::new(vec![provider])"));
+        assert!(worker.contains("complete_parsed_with_fallback_attributed"));
+        assert!(worker.contains("run_basic") && worker.contains("run_advanced"));
+    }
+
+    /// Course difficulty (Advanced academic), both ends: the tray item asks for
+    /// the course through the palette's typed line instead of turning the mode
+    /// on, the answer is handled before the academic refusal (the mode may
+    /// already be on), Esc runs nothing, the course is stored and the worker's
+    /// card carries the rating.
+    #[test]
+    fn advanced_academic_asks_the_course_and_the_rating_reaches_the_card() {
+        let src = lf(include_str!("app.rs"));
+        let arm = body_between(
+            &src,
+            "        MenuChoice::Command(cmd::ACADEMIC_ADVANCED) =>",
+            "\n",
+        );
+        assert!(arm.contains("app.ask_academic_course()"), "{arm}");
+        assert!(!arm.contains("turn_academic_on"), "{arm}");
+        let basic = body_between(
+            &src,
+            "        MenuChoice::Command(cmd::ACADEMIC_BASIC) =>",
+            "\n",
+        );
+        assert!(
+            basic.contains("turn_academic_on(AcademicLevel::Basic, \"\")"),
+            "{basic}"
+        );
+
+        let ask = body_between(&src, "    fn ask_academic_course(", "\n    }\n");
+        assert!(ask.contains("academic_course_catalogue()"), "{ask}");
+        assert!(ask.contains("show_prefilled("), "{ask}");
+        assert!(ask.contains("self.config.academic.course"), "{ask}");
+        assert!(
+            !ask.contains("turn_academic_on"),
+            "asking must not turn anything on (Esc turns nothing on): {ask}"
+        );
+
+        let dispatch = body_between(&src, "    fn dispatch_palette_action(", "\n    }\n");
+        let course = dispatch
+            .find("ACADEMIC_COURSE_ACTION_ID")
+            .expect("the course answer is never routed");
+        let refuse = dispatch.find("self.refuse_for_academic()").expect("moved");
+        let settings = dispatch.find("self.refuse_for_settings()").expect("moved");
+        assert!(settings < course && course < refuse, "{dispatch}");
+
+        let chosen = body_between(&src, "    fn academic_course_chosen(", "\n    }\n");
+        assert!(chosen.contains("academic::course_label("), "{chosen}");
+        assert!(chosen.contains("self.persist_diff("), "{chosen}");
+        assert!(
+            chosen.contains("self.turn_academic_on(AcademicLevel::Advanced, &course)"),
+            "{chosen}"
+        );
+
+        let sync = body_between(&src, "    fn sync_academic_tray(", "\n    }\n");
+        assert!(sync.contains("academic::until_line_for("), "{sync}");
+
+        let worker = body_between(&src, "fn academic_worker(", "\n}\n");
+        assert!(
+            worker.contains("academic::outcome_difficulty(&other)"),
+            "{worker}"
+        );
+        assert!(worker.contains("&settings.course"), "{worker}");
+        let start = lf(include_str!("app.rs"));
+        assert!(
+            start.contains("academic::run_settings(&self.config.academic, &self.academic_course)")
+        );
+    }
+
+    /// Academic mode: only an answer card is dismissed by the key; every
+    /// other phase runs the round.
+    #[test]
+    fn academic_key_dismisses_only_an_answer_card() {
+        use super::academic_key_dismisses;
+        use crate::keypress::Phase;
+        assert!(academic_key_dismisses(Phase::Answer));
+        assert!(!academic_key_dismisses(Phase::Other));
+        assert!(!academic_key_dismisses(Phase::Looking { early: false }));
+    }
+
     /// Every `SetTimer` id used on the main window must be distinct: two
     /// one-shot timers sharing an id would silently replace each other.
     /// (The card's own ids live on the card window and do not count.)
     #[test]
     fn main_window_timer_ids_are_distinct() {
-        use super::{KEY_WINDOW_TIMER_ID, PAUSE_TIMER_ID, RELOAD_TIMER_ID, STUCK_TIMER_ID};
+        use super::{
+            ACADEMIC_TIMER_ID, KEY_WINDOW_TIMER_ID, PAUSE_TIMER_ID, RELOAD_TIMER_ID, STUCK_TIMER_ID,
+        };
         use crate::ui::overlay::OVERLAY_TIMER_ID;
         let ids = [
             ("PAUSE_TIMER_ID", PAUSE_TIMER_ID),
             ("STUCK_TIMER_ID", STUCK_TIMER_ID),
             ("KEY_WINDOW_TIMER_ID", KEY_WINDOW_TIMER_ID),
             ("RELOAD_TIMER_ID", RELOAD_TIMER_ID),
+            ("ACADEMIC_TIMER_ID", ACADEMIC_TIMER_ID),
             ("OVERLAY_TIMER_ID", OVERLAY_TIMER_ID),
         ];
         for (i, (a, x)) in ids.iter().enumerate() {
