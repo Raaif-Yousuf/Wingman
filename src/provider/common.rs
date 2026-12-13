@@ -187,6 +187,7 @@ pub(crate) struct RawResponse {
 /// reached the vendor -- and, for a billed completion API, was almost
 /// certainly already processed/charged -- so a failure reading the body
 /// after that point must never be treated the same as "never connected".
+#[derive(Debug)]
 pub(crate) enum TransportError {
     /// DNS, connect, TLS, or send failed -- no response was ever received.
     /// Safe to retry per [`RetryPolicy`].
@@ -669,6 +670,48 @@ pub(crate) fn http_error(tag: &str, status: u16, body: &str) -> anyhow::Error {
     }
 }
 
+/// #1285: the error a 2xx body carries in place of a completion, if any.
+///
+/// Some gateways answer 200 with `{"error":{...}}`, Anthropic and Gemini put
+/// the same shape in their error bodies, and the Responses API reports a
+/// `status: "failed"` run through its `error` object. Only a non-empty object
+/// or string counts: `"error": null` (a normal Responses success) and any
+/// other shape are not an error. The text goes through [`http_error`], so it
+/// is redacted, cut by chars and kind-tagged like a non-2xx answer; the status
+/// is `error.code` when numeric (a number or numeric string in 400..=599),
+/// else a `(200)` marker that says the reply was an HTTP 200. A stringly
+/// `insufficient_quota` code is read as the 429 it names. No retry: this runs
+/// after the transport returned, so there is no `Retry-After` and the vendor's
+/// answer is final; the fallback chain still moves to the next provider. Pure.
+pub(crate) fn error_in_ok_body(tag: &str, value: &Value) -> Option<anyhow::Error> {
+    let error = value.get("error")?;
+    // Re-wrapped under `error` so `failure_kind` reads it like a real body.
+    let text = match error {
+        Value::Object(o) if !o.is_empty() => json!({ "error": error }).to_string(),
+        Value::String(s) if !s.trim().is_empty() => {
+            json!({ "error": { "message": s } }).to_string()
+        }
+        _ => return None,
+    };
+    let code = error.get("code");
+    let from_code = code
+        .and_then(|c| match c {
+            Value::Number(n) => n.as_u64(),
+            Value::String(s) => s.trim().parse::<u64>().ok(),
+            _ => None,
+        })
+        .filter(|c| (400..=599).contains(c))
+        .map(|c| c as u16);
+    let status = from_code.or_else(|| failure_kind(429, &text).map(|_| 429));
+    Some(match status {
+        Some(status) => HttpStatus::wrap(http_error(tag, status, &text), status),
+        None => anyhow!(
+            "{tag}: HTTP 200 with an error: {}",
+            redact_and_truncate(&text)
+        ),
+    })
+}
+
 /// #253: the one place network-derived text becomes user-facing text.
 ///
 /// [`egress::build_entry`] already redacts key-shaped tokens out of the
@@ -816,16 +859,20 @@ pub(crate) fn post_json_with(
             // as a fresh attempt; surfaces immediately, naming the status
             // that was received so the card is honest about what's known.
             Err(TransportError::BodyReadFailed { status, error }) => {
+                count_unconfirmed(tag, url, body);
                 return Err(anyhow!(
-                    "{tag}: HTTP {status} received, then failed reading the response body: {}",
+                    "{tag}: HTTP {status} received, then failed reading the response body{}: {}",
+                    billed_note(tag, url),
                     redact_detail(&error)
                 ));
             }
             // #727: the request may have arrived and been billed; a second
             // send could charge again, so this surfaces as a card at once.
             Err(TransportError::TimedOut(e)) => {
+                count_unconfirmed(tag, url, body);
                 return Err(anyhow!(
-                    "{tag}: the connection failed after the request may have been sent, so it was not sent again: {}",
+                    "{tag}: the connection failed after the request may have been sent, so it was not sent again{}: {}",
+                    billed_note(tag, url),
                     redact_detail(&e)
                 ));
             }
@@ -895,6 +942,30 @@ pub(crate) fn post_json_with(
     }
 }
 
+/// #1284: counts a request that failed after it may have been sent, once.
+fn count_unconfirmed(tag: &str, url: &str, request: &Value) {
+    let model = egress::model_from(url, request);
+    crate::usage::record_unconfirmed(tag, url, model.as_deref());
+}
+
+/// #1284: the egress row's note that the failed request was counted.
+fn egress_counted_note(tag: &str, url: &str) -> &'static str {
+    if crate::usage::can_be_billed(tag, url) {
+        " (counted as one unpriced request)"
+    } else {
+        ""
+    }
+}
+
+/// #1284: the card text for a paid request that failed after it was sent.
+fn billed_note(tag: &str, url: &str) -> &'static str {
+    if crate::usage::can_be_billed(tag, url) {
+        " (it may have been billed and was counted in today's spend)"
+    } else {
+        ""
+    }
+}
+
 /// #487: what a successful response cost, for its egress row.
 fn success_cost(tag: &str, url: &str, request: &Value, response: &str) -> Option<f64> {
     let model = egress::model_from(url, request);
@@ -956,7 +1027,10 @@ fn log_attempt(
             bytes_sent,
             0,
             egress::Outcome::Failure,
-            Some(&format!("failed after send: {e}")),
+            Some(&format!(
+                "failed after send: {e}{}",
+                egress_counted_note(tag, url)
+            )),
         ),
         Err(TransportError::BodyReadFailed { status, error }) => egress::build_entry(
             tag,
@@ -966,7 +1040,10 @@ fn log_attempt(
             bytes_sent,
             0,
             egress::Outcome::Failure,
-            Some(&format!("HTTP {status} then body read failed: {error}")),
+            Some(&format!(
+                "HTTP {status} then body read failed: {error}{}",
+                egress_counted_note(tag, url)
+            )),
         ),
     };
     record_entry(entry, redactions);
@@ -2429,6 +2506,96 @@ mod tests {
         assert!(!text.contains('\u{2014}'), "{text}");
     }
 
+    // -- #1284: a request that failed after it may have been sent is billed
+    // by the vendor, so it counts once toward today's spend -----------------
+
+    fn run_url(
+        url: &str,
+        transport: &ScriptedTransport,
+    ) -> (
+        Result<String>,
+        crate::usage::DayTotal,
+        crate::usage::DayTotal,
+    ) {
+        let _u = crate::usage::lock_usage_test();
+        let before = crate::usage::day_total_today_for_test();
+        let sleeper = RecordingSleeper::new();
+        let clock = FixedClock(0);
+        let policy = RetryPolicy::default();
+        let env = RetryEnv {
+            transport,
+            sleeper: &sleeper,
+            clock: &clock,
+            policy: &policy,
+        };
+        let result = post_json_with(
+            &env,
+            url,
+            &[],
+            json!({"model": "no-such-priced-model"}),
+            Duration::from_secs(1),
+            "anthropic",
+        );
+        (result, before, crate::usage::day_total_today_for_test())
+    }
+
+    #[test]
+    fn a_timeout_after_send_counts_one_unpriced_cloud_request() {
+        let _g = network_guard();
+        let t = ScriptedTransport::new(vec![timed_out("timeout: global"), ok("done")]);
+        let (res, before, after) = run_url("https://example.invalid/", &t);
+        let text = res.unwrap_err().to_string();
+        assert!(text.contains("may have been billed"), "{text}");
+        assert!(!text.contains('\u{2014}'), "{text}");
+        assert_eq!(t.call_count(), 1);
+        assert_eq!(after.requests, before.requests + 1, "counted once");
+        assert_eq!(after.unpriced, before.unpriced + 1, "as unpriced");
+    }
+
+    #[test]
+    fn a_body_read_failure_counts_one_unpriced_cloud_request() {
+        let _g = network_guard();
+        let t = ScriptedTransport::new(vec![body_read_failed(200, "reset")]);
+        let (res, before, after) = run_url("https://example.invalid/", &t);
+        let text = res.unwrap_err().to_string();
+        assert!(text.contains("may have been billed"), "{text}");
+        assert_eq!(after.requests, before.requests + 1, "counted once");
+        assert_eq!(after.unpriced, before.unpriced + 1, "as unpriced");
+    }
+
+    #[test]
+    fn a_loopback_failure_after_send_counts_nothing() {
+        let _g = network_guard();
+        let t = ScriptedTransport::new(vec![timed_out("timeout: global")]);
+        let (res, before, after) = run_url("http://127.0.0.1:11434/api/chat", &t);
+        assert!(res.is_err());
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn a_failure_before_any_send_counts_nothing() {
+        let _g = network_guard();
+        let t = ScriptedTransport::new(vec![
+            no_response("refused"),
+            no_response("refused"),
+            no_response("refused"),
+            no_response("refused"),
+        ]);
+        let (res, before, after) = run_url("https://example.invalid/", &t);
+        assert!(res.is_err());
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn a_retried_unsent_request_is_counted_once_when_it_then_times_out() {
+        let _g = network_guard();
+        let t = ScriptedTransport::new(vec![no_response("refused"), timed_out("reset")]);
+        let (res, before, after) = run_url("https://example.invalid/", &t);
+        assert!(res.is_err());
+        assert_eq!(t.call_count(), 2);
+        assert_eq!(after.requests, before.requests + 1);
+    }
+
     #[test]
     fn the_real_transport_reports_a_silent_server_as_timed_out() {
         // The wiring check for #727: a server that accepts and never answers
@@ -2943,6 +3110,53 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Reads one whole HTTP request (headers, then `Content-Length` bytes of
+    /// body) so a test server never closes with unread data. On Windows that
+    /// close sends a reset, and the client can see it before the reply (#1326).
+    fn read_whole_request(s: &mut std::net::TcpStream) {
+        use std::io::Read;
+        let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut req = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            if let Some(end) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&req[..end]).to_ascii_lowercase();
+                let want = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if req.len() >= end + 4 + want {
+                    return;
+                }
+            }
+            match s.read(&mut buf) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => req.extend_from_slice(&buf[..n]),
+            }
+        }
+    }
+
+    #[test]
+    fn read_whole_request_waits_for_the_body() {
+        use std::io::Write;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let client = std::thread::spawn(move || {
+            let mut c = std::net::TcpStream::connect(addr).unwrap();
+            c.write_all(b"POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\n")
+                .unwrap();
+            c.flush().unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+            c.write_all(b"hello").unwrap();
+        });
+        let (mut s, _) = l.accept().unwrap();
+        let started = std::time::Instant::now();
+        read_whole_request(&mut s);
+        assert!(started.elapsed() >= Duration::from_millis(150));
+        client.join().unwrap();
+    }
+
     /// Both process-wide gates `post_json_with` consults, taken together in
     /// one fixed order, by every test in this module that can reach it.
     ///
@@ -3187,13 +3401,12 @@ mod tests {
     /// config, not the environment, so parallel tests are not affected.
     #[test]
     fn loopback_request_ignores_a_dead_proxy_and_a_remote_one_does_not() {
-        use std::io::{Read, Write};
+        use std::io::Write;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 1024];
-            let _ = s.read(&mut buf);
+            read_whole_request(&mut s);
             let _ =
                 s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
         });
@@ -3220,7 +3433,7 @@ mod tests {
     /// connection and the caller must get the 302 as a plain response.
     #[test]
     fn a_redirect_is_not_followed_and_the_key_header_goes_nowhere() {
-        use std::io::{Read, Write};
+        use std::io::Write;
         let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         other.set_nonblocking(true).unwrap();
         let other_port = other.local_addr().unwrap().port();
@@ -3228,8 +3441,7 @@ mod tests {
         let first_port = first.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
             let (mut s, _) = first.accept().unwrap();
-            let mut buf = [0u8; 4096];
-            let _ = s.read(&mut buf);
+            read_whole_request(&mut s);
             let reply = format!(
                 "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{other_port}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             );
@@ -3243,7 +3455,7 @@ mod tests {
                 &serde_json::json!({"a": 1}),
                 Duration::from_secs(5),
             )
-            .unwrap_or_else(|_| panic!("a 302 is a response, not a transport error"));
+            .unwrap_or_else(|e| panic!("a 302 is a response, not a transport error: {e:?}"));
         server.join().unwrap();
         assert_eq!(raw.status, 302);
         std::thread::sleep(Duration::from_millis(300));
