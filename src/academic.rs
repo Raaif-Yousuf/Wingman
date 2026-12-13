@@ -2376,4 +2376,372 @@ mod live {
         assert!(outcome_difficulty(&basic).is_none(), "{basic:?}");
         println!("calls: {:#?}", log.borrow());
     }
+
+    // ---- hard question set -------------------------------------------------
+
+    /// One hard question screen. `rows` are (text, font px); `diagram` is
+    /// (hypotenuse label, angle label) for the drawn right triangle.
+    struct Hard {
+        name: &'static str,
+        rows: &'static [(&'static str, i32)],
+        diagram: Option<(&'static str, &'static str)>,
+        /// Each entry is `alt|alt`; one alternative of every entry must be
+        /// in the answer. Numeric alternatives match within 1 percent.
+        expect: &'static [&'static str],
+        user: UserAnswer,
+    }
+
+    const N: UserAnswer = UserAnswer::NotShown;
+    const R: UserAnswer = UserAnswer::Right;
+    const W: UserAnswer = UserAnswer::Wrong;
+
+    fn hard_cases() -> Vec<Hard> {
+        vec![
+            Hard { name: "calc chain rule", rows: &[("Differentiate f(x) = sin(3x^2) with respect to x.", 26)], diagram: None, expect: &["6xcos(3x^2)|6xcos(3x2)|6xcos3x^2"], user: N },
+            Hard { name: "calc integral (student wrong)", rows: &[("Evaluate the definite integral of (3x^2 + 2x) dx from x = 0 to x = 2.", 26), ("My answer: 10", 26)], diagram: None, expect: &["12"], user: W },
+            Hard { name: "calc limit (student right)", rows: &[("Find the limit of sin(5x) / x as x approaches 0.", 26), ("My answer: 5", 26)], diagram: None, expect: &["5"], user: R },
+            Hard { name: "linalg determinant", rows: &[("Find the determinant of the 2x2 matrix with rows (3, 4) and (2, 5).", 26)], diagram: None, expect: &["7"], user: N },
+            Hard { name: "linalg system (student wrong)", rows: &[("Solve for x and y:   2x + 3y = 12   and   x - y = 1", 26), ("My answer: x = 2, y = 3", 26)], diagram: None, expect: &["x=3", "y=2"], user: W },
+            Hard { name: "projectile range", rows: &[("A ball is launched at 20 m/s at 30 degrees above the horizontal on level ground.", 24), ("Ignoring air resistance, find its horizontal range. (g = 9.8 m/s^2)", 24)], diagram: None, expect: &["35.3", "m"], user: N },
+            Hard { name: "incline with friction (student wrong)", rows: &[("A 2.0 kg block slides from rest 5.0 m down a 30 degree incline. The coefficient of", 24), ("kinetic friction is 0.20. What is its speed at the bottom? (g = 9.8 m/s^2)", 24), ("My answer: 7.0 m/s", 24)], diagram: None, expect: &["5.66", "m/s"], user: W },
+            Hard { name: "circuit series+parallel (student right)", rows: &[("A 12 V battery drives a 4 ohm resistor in series with a parallel pair of 6 ohm and 3 ohm resistors.", 22), ("What current does the battery supply?", 22), ("My answer: 2 A", 22)], diagram: None, expect: &["2"], user: R },
+            Hard { name: "ideal gas", rows: &[("2.0 mol of an ideal gas is held at 300 K in a 10 L container.", 24), ("What is the pressure? (R = 8.314 J/(mol K))", 24)], diagram: None, expect: &["499|498840|498.8|4.99e5|4.92|4.9"], user: N },
+            Hard { name: "diagram hypotenuse", rows: &[("Find the length x of the hypotenuse in the triangle below.", 26)], diagram: Some(("x", "")), expect: &["15", "cm"], user: N },
+            Hard { name: "diagram angle (student wrong)", rows: &[("Find the angle theta at the left corner of the triangle below, in degrees.", 26), ("My answer: theta = 53.1 degrees", 26)], diagram: Some(("", "theta")), expect: &["36.9"], user: W },
+            Hard { name: "chem limiting reagent", rows: &[("4.0 g of hydrogen gas reacts with 16.0 g of oxygen gas to form water (2 H2 + O2 -> 2 H2O).", 22), ("Which reagent is limiting, and what mass of water forms? (H = 1.008, O = 16.00)", 22)], diagram: None, expect: &["oxygen|o2", "18"], user: N },
+            Hard { name: "chem pH (student right)", rows: &[("What is the pH of a 0.0050 M solution of hydrochloric acid?", 26), ("My answer: 2.3", 26)], diagram: None, expect: &["2.3"], user: R },
+            Hard { name: "chem balance (student wrong)", rows: &[("Balance the equation:  Fe + O2 -> Fe2O3", 26), ("My answer: 2 Fe + 3 O2 -> 2 Fe2O3", 26)], diagram: None, expect: &["4fe+3o2", "2fe2o3"], user: W },
+            Hard { name: "stats mean median sd", rows: &[("For the data set 2, 4, 4, 4, 5, 5, 7, 9 find the mean, the median and the population standard deviation.", 22)], diagram: None, expect: &["5", "4.5", "2"], user: N },
+            Hard { name: "stats binomial", rows: &[("A fair coin is flipped 5 times. What is the probability of exactly 2 heads?", 26)], diagram: None, expect: &["0.3125|31.25|10/32|5/16"], user: N },
+            Hard { name: "history date (student wrong)", rows: &[("In which year was the Treaty of Versailles signed, formally ending the First World War?", 26), ("My answer: 1918", 26)], diagram: None, expect: &["1919"], user: W },
+            Hard { name: "geography river", rows: &[("Which is the longest river in Africa?", 26)], diagram: None, expect: &["nile"], user: N },
+            Hard { name: "literature (student right)", rows: &[("Who wrote the novel One Hundred Years of Solitude?", 26), ("My answer: Gabriel Garcia Marquez", 26)], diagram: None, expect: &["marquez|márquez"], user: R },
+            Hard { name: "cs big-o", rows: &[("What is the time complexity of this code in Big-O terms?", 22), ("for i in range(n):", 20), ("    for j in range(i):", 20), ("        work()", 20)], diagram: None, expect: &["n^2|n2|nsquared|quadratic"], user: N },
+            Hard { name: "cs binary", rows: &[("Write the decimal number 45 in binary.", 26)], diagram: None, expect: &["101101"], user: N },
+            Hard { name: "dense multiple choice (student wrong)", rows: &[("Q7. Which of the following is the SI unit of electric charge?", 18), ("   A) ampere      B) coulomb      C) volt      D) farad", 18), ("Student circled: A", 18)], diagram: None, expect: &["coulomb"], user: W },
+            Hard { name: "four questions at once", rows: &[("1) What is 15 x 12?", 20), ("2) What is the chemical symbol for sodium?", 20), ("3) In what year did humans first land on the Moon?", 20), ("4) Solve for x:  3x + 5 = 20", 20)], diagram: None, expect: &["180", "na", "1969", "5"], user: N },
+            Hard { name: "car braking force (student right)", rows: &[("A 1500 kg car moving at 20 m/s brakes to a stop in 25 m. Find the average braking force.", 17), ("My answer: 12 kN", 17)], diagram: None, expect: &["12000|12"], user: R },
+        ]
+    }
+
+    struct Canvas {
+        w: u32,
+        h: u32,
+        rgba: Vec<u8>,
+    }
+
+    impl Canvas {
+        fn new(w: u32, h: u32) -> Self {
+            Self {
+                w,
+                h,
+                rgba: vec![255; (w * h * 4) as usize],
+            }
+        }
+
+        fn blit(&mut self, x: u32, y: u32, bw: u32, bh: u32, px: &[u8]) {
+            for row in 0..bh {
+                if y + row >= self.h {
+                    break;
+                }
+                let n = bw.min(self.w.saturating_sub(x)) as usize * 4;
+                let d = (((y + row) * self.w + x) * 4) as usize;
+                let s = (row * bw * 4) as usize;
+                self.rgba[d..d + n].copy_from_slice(&px[s..s + n]);
+            }
+        }
+
+        /// Text with its left edge near `x`, at font size `font`.
+        fn text(&mut self, x: u32, y: u32, s: &str, font: i32) {
+            let bw = ((s.chars().count() as f32 * font as f32 * 0.62) as u32 + 40).min(self.w - x);
+            let bh = (font as u32) * 2;
+            let px = unsafe {
+                crate::ocr::tests::render_gdi_text_rgba_styled(s, bw, bh, font, "Segoe UI")
+            };
+            self.blit(x, y, bw, bh, &px);
+        }
+
+        /// A 3 px thick black line.
+        fn line(&mut self, (x0, y0): (i32, i32), (x1, y1): (i32, i32)) {
+            let steps = (x1 - x0).abs().max((y1 - y0).abs()).max(1);
+            for i in 0..=steps {
+                let x = x0 + (x1 - x0) * i / steps;
+                let y = y0 + (y1 - y0) * i / steps;
+                for dx in -1..=1 {
+                    for dy in -1..=1 {
+                        let (px, py) = (x + dx, y + dy);
+                        if px >= 0 && py >= 0 && (px as u32) < self.w && (py as u32) < self.h {
+                            let d = ((py as u32 * self.w + px as u32) * 4) as usize;
+                            self.rgba[d..d + 3].fill(0);
+                        }
+                    }
+                }
+            }
+        }
+
+        fn png(&self) -> Vec<u8> {
+            let img = image::RgbaImage::from_raw(self.w, self.h, self.rgba.clone()).expect("size");
+            let mut png = Vec::new();
+            img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                .expect("png encode");
+            png
+        }
+    }
+
+    /// Right triangle 12 cm by 9 cm (hypotenuse 15), right angle at the lower
+    /// right, drawn with lines and labelled with text.
+    fn draw_triangle(c: &mut Canvas, top: u32, hyp: &str, angle: &str) {
+        let t = top as i32;
+        let (a, b, d) = ((150, t + 300), (550, t + 300), (550, t));
+        c.line(a, b);
+        c.line(b, d);
+        c.line(d, a);
+        c.line((530, t + 300), (530, t + 280));
+        c.line((530, t + 280), (550, t + 280));
+        c.text(310, top + 305, "12 cm", 26);
+        c.text(575, top + 130, "9 cm", 26);
+        if !hyp.is_empty() {
+            c.text(290, top + 120, hyp, 30);
+        }
+        if !angle.is_empty() {
+            c.text(215, top + 250, angle, 24);
+        }
+    }
+
+    fn hard_screenshot(h: &Hard) -> Vec<u8> {
+        let rows: u32 = h.rows.iter().map(|(_, f)| *f as u32 * 2).sum();
+        let diagram = if h.diagram.is_some() { 380 } else { 0 };
+        let mut c = Canvas::new(1500, rows + diagram + 30);
+        let mut y = 15;
+        for (s, f) in h.rows {
+            c.text(20, y, s, *f);
+            y += *f as u32 * 2;
+        }
+        if let Some((hyp, angle)) = h.diagram {
+            draw_triangle(&mut c, y + 20, hyp, angle);
+        }
+        c.png()
+    }
+
+    /// Numbers in `s` (unsigned; thousands commas removed first).
+    fn numbers_in(s: &str) -> Vec<f64> {
+        let s = s.replace(',', "");
+        let cs: Vec<char> = s.chars().collect();
+        let (mut out, mut i) = (Vec::new(), 0);
+        while i < cs.len() {
+            if cs[i].is_ascii_digit()
+                || (cs[i] == '.' && cs.get(i + 1).is_some_and(|c| c.is_ascii_digit()))
+            {
+                let st = i;
+                while i < cs.len()
+                    && (cs[i].is_ascii_digit()
+                        || (cs[i] == '.' && cs.get(i + 1).is_some_and(|c| c.is_ascii_digit())))
+                {
+                    i += 1;
+                }
+                if let Ok(v) = cs[st..i].iter().collect::<String>().parse::<f64>() {
+                    out.push(v);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        out
+    }
+
+    fn compact(s: &str) -> String {
+        s.to_lowercase()
+            .replace('\u{b2}', "^2")
+            .replace('\u{2212}', "-")
+            .replace(['*', '\u{b7}', '\u{d7}', '\u{b0}'], "")
+            .split_whitespace()
+            .collect()
+    }
+
+    /// True when one `|` alternative of `expect` is in `hay`. A numeric
+    /// alternative matches any number in `hay` within 1 percent (exactly for
+    /// an integer, so years do not blur); a short
+    /// letters-only one must be a whole word.
+    fn hard_matches(hay: &str, expect: &str) -> bool {
+        expect.split('|').any(|alt| {
+            let alt = alt.trim();
+            if let Ok(v) = alt.parse::<f64>() {
+                let tol = if !alt.contains('.') {
+                    0.0
+                } else if v == 0.0 {
+                    0.005
+                } else {
+                    v.abs() * 0.01
+                };
+                return numbers_in(hay).iter().any(|n| (n - v).abs() <= tol);
+            }
+            if alt.len() <= 3 && alt.chars().all(|c| c.is_ascii_alphabetic()) {
+                return hay
+                    .to_lowercase()
+                    .split(|c: char| !c.is_alphanumeric())
+                    .any(|t| t == alt);
+            }
+            compact(hay).contains(&compact(alt))
+        })
+    }
+
+    fn answer_of(out: &AcademicOutcome) -> Option<&Answer> {
+        match out {
+            AcademicOutcome::Answered { answer, .. }
+            | AcademicOutcome::Unchecked { answer, .. }
+            | AcademicOutcome::Checked { answer, .. }
+            | AcademicOutcome::Disagreed { answer, .. }
+            | AcademicOutcome::CheckFailed { answer, .. }
+            | AcademicOutcome::NotChecked { answer, .. } => Some(answer),
+            AcademicOutcome::Failed { .. } => None,
+        }
+    }
+
+    /// (content right, student verdict right).
+    fn hard_grade(h: &Hard, out: &AcademicOutcome) -> (bool, bool) {
+        let Some(a) = answer_of(out) else {
+            return (false, false);
+        };
+        let hay = format!("{} {}", a.headline, a.detail);
+        (
+            h.expect.iter().all(|e| hard_matches(&hay, e)),
+            a.user_answer == h.user,
+        )
+    }
+
+    fn headline_of(out: &AcademicOutcome) -> String {
+        match out {
+            AcademicOutcome::Failed { reason } => format!("FAILED: {reason}"),
+            o => card_text(o).0,
+        }
+    }
+
+    #[test]
+    fn academic_live_hard_matcher_is_tolerant_but_not_loose() {
+        assert!(hard_matches("The range is 35.35 m", "35.3"));
+        assert!(hard_matches("P is about 499 kPa", "499"));
+        assert!(!hard_matches("The answer is 36", "35.3"));
+        assert!(hard_matches("x = 3, y = 2", "x=3"));
+        assert!(hard_matches("The symbol is Na.", "na"));
+        assert!(!hard_matches("and then", "na"));
+        assert!(hard_matches("f'(x) = 6x cos(3x\u{b2})", "6xcos(3x^2)"));
+        assert!(hard_matches("It is 1,919 now", "1919"));
+        assert!(!hard_matches("1918", "1919"));
+    }
+
+    #[test]
+    fn academic_live_hard_questions_are_well_formed_and_render() {
+        let cases = hard_cases();
+        assert!(cases.len() >= 20, "{}", cases.len());
+        let with_student = cases.iter().filter(|c| c.user != N).count();
+        assert!((8..=16).contains(&with_student), "{with_student}");
+        for c in &cases {
+            assert!(!c.expect.is_empty() && !c.rows.is_empty(), "{}", c.name);
+            let png = hard_screenshot(c);
+            let img = image::load_from_memory(&png).expect("decodes").to_luma8();
+            let dark = img.pixels().filter(|p| p.0[0] < 100).count();
+            assert!(dark > 500, "{}: only {dark} dark pixels", c.name);
+        }
+        let tri = cases.iter().find(|c| c.diagram.is_some()).expect("diagram");
+        let img = image::load_from_memory(&hard_screenshot(tri))
+            .expect("png")
+            .to_luma8();
+        let low_rows = (img.height() - 380..img.height())
+            .filter(|y| {
+                (150..550)
+                    .filter(|x| img.get_pixel(*x, *y).0[0] < 100)
+                    .count()
+                    > 300
+            })
+            .count();
+        assert!(low_rows >= 3, "the triangle base line is missing");
+    }
+
+    #[test]
+    #[ignore = "live: Anthropic haiku and sonnet on 24 questions, then Advanced on the misses; ~60 calls"]
+    fn academic_live_hard_accuracy_basic_then_advanced() {
+        let p = providers();
+        assert_ready(&p);
+        let cases = hard_cases();
+        let shots: Vec<Vec<u8>> = cases.iter().map(hard_screenshot).collect();
+        let log: Log = RefCell::new(Vec::new());
+        let mut haiku_miss = Vec::new();
+        for model in [HAIKU, SONNET] {
+            let side = Side::new("anthropic", model);
+            let (mut ok, mut user_ok, mut students) = (0, 0, 0);
+            println!("\n##### BASIC {model} #####");
+            println!("{:<42} {:<5} {:<5} headline", "question", "ans", "stud");
+            for (i, c) in cases.iter().enumerate() {
+                let out = run_basic(&side, &shots[i], |s, r| live_call(&p, &log, s, r));
+                let (a, u) = hard_grade(c, &out);
+                ok += a as u32;
+                if c.user != N {
+                    students += 1;
+                    user_ok += u as u32;
+                }
+                if !a && model == HAIKU {
+                    haiku_miss.push(i);
+                }
+                let head = headline_of(&out);
+                println!(
+                    "{:<42} {:<5} {:<5} {head}",
+                    c.name,
+                    if a { "ok" } else { "MISS" },
+                    if c.user == N {
+                        "-"
+                    } else if u {
+                        "ok"
+                    } else {
+                        "MISS"
+                    }
+                );
+                if !a || (c.user != N && !u) {
+                    println!(
+                        "   MISS q={:?} expected={:?} student={:?} got_student={:?}\n   detail: {}",
+                        c.rows,
+                        c.expect,
+                        c.user,
+                        answer_of(&out).map(|x| x.user_answer),
+                        card_text(&out).1.replace('\n', " / ")
+                    );
+                }
+            }
+            println!(
+                "ACCURACY {model}: {ok}/{} ; student verdicts {user_ok}/{students}",
+                cases.len()
+            );
+        }
+        println!(
+            "\n##### ADVANCED haiku + qwen checker, 1 escalation, on {} Haiku misses #####",
+            haiku_miss.len()
+        );
+        for i in haiku_miss {
+            let c = &cases[i];
+            let before = log.borrow().len();
+            let out = run_advanced(
+                &haiku(),
+                Some(&qwen()),
+                1,
+                |n| p.models_for(n),
+                &shots[i],
+                "",
+                |s, r| live_call(&p, &log, s, r),
+            );
+            let (a, u) = hard_grade(c, &out);
+            println!(
+                "{}: fixed={a} student_ok={u} variant={} headline={}\n   calls: {:?}",
+                c.name,
+                format!("{out:?}").split(' ').next().unwrap_or(""),
+                headline_of(&out),
+                &log.borrow()[before..]
+            );
+        }
+        let l = log.borrow();
+        println!(
+            "API calls total {} (anthropic {}, ollama {})",
+            l.len(),
+            l.iter().filter(|x| x.contains("anthropic")).count(),
+            l.iter().filter(|x| x.contains("ollama")).count()
+        );
+    }
 }
