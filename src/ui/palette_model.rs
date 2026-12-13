@@ -133,7 +133,9 @@ pub const NO_ACTION_MATCH_HINT: &str =
 /// empty-query view, which never calls this for ranking but does for the
 /// `requires_model` filter's "does this row exist at all" check).
 pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
-    if query.trim().is_empty() {
+    // #1260: a stray leading or trailing space is not part of the match.
+    let query = query.trim();
+    if query.is_empty() {
         return Some(0);
     }
 
@@ -371,6 +373,22 @@ pub fn scroll_by(offset: usize, delta_rows: i32, total_rows: usize, visible_rows
     (offset as i32 + delta_rows).clamp(0, max_offset) as usize
 }
 
+/// #1260: one wheel message's delta, folded into `remainder` (the part of a
+/// notch not yet scrolled), returning whole rows to move (positive = wheel up).
+pub fn wheel_notches(remainder: &mut i32, delta: i32) -> i32 {
+    /// `WHEEL_DELTA` (winuser.h): one notch.
+    const WHEEL_DELTA: i32 = 120;
+    // A change of direction starts afresh, so a few ticks up never eat the
+    // first ticks down.
+    if (*remainder > 0 && delta < 0) || (*remainder < 0 && delta > 0) {
+        *remainder = 0;
+    }
+    *remainder += delta;
+    let notches = *remainder / WHEEL_DELTA;
+    *remainder -= notches * WHEEL_DELTA;
+    notches
+}
+
 /// The scroll thumb for a list scrolled to `offset` (#883), in the pixels of a
 /// track `track_len` long: `(top, length)`, or `None` when every row fits and
 /// there is nothing to say. The thumb is the visible share of the track, never
@@ -553,6 +571,8 @@ pub enum DispatchTarget {
     ReadQr,
     AddToCalendar,
     ReviewEmail,
+    /// "Fix spelling and grammar" (#1274): shares the review flow, own cards.
+    FixSpelling,
     FillForm,
     CalculateSelection,
     CopyRegion,
@@ -585,6 +605,7 @@ pub fn dispatch_target_for(action_id: &str) -> Option<DispatchTarget> {
         crate::actions::READ_QR_ACTION_ID => Some(DispatchTarget::ReadQr),
         crate::actions::calendar::ACTION_ID => Some(DispatchTarget::AddToCalendar),
         crate::actions::review_email::ACTION_ID => Some(DispatchTarget::ReviewEmail),
+        crate::actions::fix_spelling::ACTION_ID => Some(DispatchTarget::FixSpelling),
         crate::actions::fill_form::ACTION_ID => Some(DispatchTarget::FillForm),
         crate::actions::relative_dates::ACTION_ID => Some(DispatchTarget::ResolveDates),
         CALCULATE_SELECTION_ACTION_ID => Some(DispatchTarget::CalculateSelection),
@@ -1291,6 +1312,46 @@ mod tests {
     }
 
     #[test]
+    fn four_small_wheel_deltas_make_one_notch() {
+        let mut r = 0;
+        assert_eq!(wheel_notches(&mut r, 30), 0);
+        assert_eq!(wheel_notches(&mut r, 30), 0);
+        assert_eq!(wheel_notches(&mut r, 30), 0);
+        assert_eq!(wheel_notches(&mut r, 30), 1);
+        assert_eq!(r, 0);
+    }
+
+    #[test]
+    fn a_whole_notch_and_big_deltas_still_work() {
+        let mut r = 0;
+        assert_eq!(wheel_notches(&mut r, 120), 1);
+        assert_eq!(wheel_notches(&mut r, -120), -1);
+        assert_eq!(wheel_notches(&mut r, 240), 2);
+        assert_eq!(wheel_notches(&mut r, -150), -1);
+        assert_eq!(r, -30, "the leftover is kept");
+    }
+
+    #[test]
+    fn a_wheel_direction_change_drops_the_leftover() {
+        let mut r = 0;
+        assert_eq!(wheel_notches(&mut r, 90), 0);
+        // Down 60 must not first cancel the 90 up: it starts afresh.
+        assert_eq!(wheel_notches(&mut r, -60), 0);
+        assert_eq!(r, -60);
+        assert_eq!(wheel_notches(&mut r, -60), -1);
+    }
+
+    #[test]
+    fn a_trailing_or_leading_space_does_not_change_the_match() {
+        assert_eq!(
+            fuzzy_score("check my work ", "Check my work"),
+            fuzzy_score("check my work", "Check my work")
+        );
+        assert!(fuzzy_score(" check my work", "Check my work").is_some());
+        assert_eq!(fuzzy_score("  ", "Check my work"), Some(0));
+    }
+
+    #[test]
     fn scroll_by_is_zero_when_everything_fits() {
         assert_eq!(scroll_by(0, 5, 10, 12), 0);
     }
@@ -1372,6 +1433,7 @@ mod tests {
             crate::actions::rewrite_tone::SHORTER_ID,
             crate::actions::rewrite_tone::FRIENDLIER_ID,
             crate::actions::rewrite_tone::FORMAL_ID,
+            crate::actions::rewrite_tone::SIMPLIFY_ID,
             crate::actions::page_summary::ACTION_ID,
             crate::actions::describe_image::ACTION_ID,
             crate::actions::explain_screen::ACTION_ID,
@@ -1408,6 +1470,10 @@ mod tests {
         assert_eq!(
             dispatch_target_for(crate::actions::review_email::ACTION_ID),
             Some(DispatchTarget::ReviewEmail)
+        );
+        assert_eq!(
+            dispatch_target_for(crate::actions::fix_spelling::ACTION_ID),
+            Some(DispatchTarget::FixSpelling)
         );
         assert_eq!(
             dispatch_target_for(crate::actions::fill_form::ACTION_ID),
