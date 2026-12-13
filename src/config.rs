@@ -942,6 +942,10 @@ pub struct AcademicConfig {
     /// Rounds after the first that Advanced may run when the checker
     /// disagrees. `0` never escalates.
     pub max_escalations: u32,
+    /// The class Advanced rates difficulty against ("2000 level history").
+    /// Plain text, no secret. Asked each time Advanced is turned on, with the
+    /// last answer prefilled. Empty rates against the global scale.
+    pub course: String,
 }
 
 /// The most extra rounds Advanced academic may run (Settings accepts 0 to this).
@@ -952,6 +956,7 @@ impl Default for AcademicConfig {
         Self {
             checker: "auto".to_string(),
             max_escalations: 1,
+            course: String::new(),
         }
     }
 }
@@ -2780,6 +2785,7 @@ mod tests {
         let d = Config::default().academic;
         assert_eq!(d.checker, "auto");
         assert_eq!(d.max_escalations, 1);
+        assert_eq!(d.course, "");
         let cfg: Config = toml::from_str("").unwrap();
         assert_eq!(cfg.academic, AcademicConfig::default());
         let cfg: Config =
@@ -2788,6 +2794,11 @@ mod tests {
         assert_eq!(cfg.academic.max_escalations, 0);
         let back: Config = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
         assert_eq!(back.academic, cfg.academic);
+        let cfg: Config = toml::from_str("[academic]\ncourse = \"2000 level history\"\n").unwrap();
+        assert_eq!(cfg.academic.course, "2000 level history");
+        assert_eq!(cfg.academic.checker, "auto");
+        let back: Config = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+        assert_eq!(back.academic.course, "2000 level history");
     }
 
     // -- overlay.* (issue #809) ----------------------------------------------
