@@ -119,6 +119,10 @@ max_annotations = 20
 auto_dismiss_secs = 30
 capturable = false
 
+[academic]
+checker = "auto"
+max_escalations = 1
+
 [forms]
 require_tick_for = "sensitive"
 

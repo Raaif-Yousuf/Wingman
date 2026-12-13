@@ -153,6 +153,9 @@ pub struct Config {
     pub options: Options,
     /// #809: the in-place overlay's settings (`[overlay]`).
     pub overlay: OverlayConfig,
+    /// Academic mode's settings (`[academic]`). The mode itself is a tray
+    /// switch and is never persisted.
+    pub academic: AcademicConfig,
     /// Provider names (`"openai"`, `"anthropic"`) [`Config::hydrate_secrets`]
     /// could not read a stored credential for (#175). Load-time diagnostic
     /// only -- never persisted (`#[serde(skip)]`), so a caller with access to
@@ -926,6 +929,27 @@ impl OverlayConfig {
     /// The overlay's age cap in milliseconds.
     pub fn auto_dismiss_ms(&self) -> u64 {
         self.auto_dismiss_secs.clamp(5, 300) * 1000
+    }
+}
+
+/// Academic mode (`[academic]`). Holds no key: `checker` is a provider name.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct AcademicConfig {
+    /// `"auto"` (the first ready provider that is not the primary) or a
+    /// provider name from `providers.order`.
+    pub checker: String,
+    /// Rounds after the first that Advanced may run when the checker
+    /// disagrees. `0` never escalates.
+    pub max_escalations: u32,
+}
+
+impl Default for AcademicConfig {
+    fn default() -> Self {
+        Self {
+            checker: "auto".to_string(),
+            max_escalations: 1,
+        }
     }
 }
 
@@ -2744,6 +2768,23 @@ mod tests {
         let text = toml::to_string(&cfg).unwrap();
         let back: Config = toml::from_str(&text).unwrap();
         assert_eq!(back.options, cfg.options);
+    }
+
+    // -- academic.* ---------------------------------------------------------
+
+    #[test]
+    fn academic_table_defaults_and_round_trips() {
+        let d = Config::default().academic;
+        assert_eq!(d.checker, "auto");
+        assert_eq!(d.max_escalations, 1);
+        let cfg: Config = toml::from_str("").unwrap();
+        assert_eq!(cfg.academic, AcademicConfig::default());
+        let cfg: Config =
+            toml::from_str("[academic]\nchecker = \"openai\"\nmax_escalations = 0\n").unwrap();
+        assert_eq!(cfg.academic.checker, "openai");
+        assert_eq!(cfg.academic.max_escalations, 0);
+        let back: Config = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+        assert_eq!(back.academic, cfg.academic);
     }
 
     // -- overlay.* (issue #809) ----------------------------------------------

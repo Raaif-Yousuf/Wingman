@@ -607,6 +607,17 @@ pub fn cheapest_router_target(
     })
 }
 
+/// A model id split into lowercase alphanumeric segments (`gpt-5.4-mini` is
+/// `gpt`, `5`, `4`, `mini`). Tier markers are matched against whole segments,
+/// never substrings, because "mini" is inside "gemini". Shared with
+/// `academic::next_tier`.
+pub(crate) fn name_segments(m: &str) -> Vec<String> {
+    m.to_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .map(str::to_string)
+        .collect()
+}
+
 /// Heuristic "cheapest-sounding" model name from a provider's configured
 /// list (`ProviderConfig::models`, authored newest/flagship-first -- see
 /// `config.rs`'s `Providers::default` comment on `openai.models`).
@@ -638,15 +649,9 @@ fn smallest_model(models: &[String]) -> Option<String> {
         &["flash"],
         &["lite"],
     ];
-    let segments = |m: &str| -> Vec<String> {
-        m.to_lowercase()
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .map(str::to_string)
-            .collect()
-    };
     for marker in CHEAP_MARKERS {
         let found = models.iter().find(|m| {
-            let segs = segments(m);
+            let segs = name_segments(m);
             marker.iter().all(|w| segs.iter().any(|s| s == w))
         });
         if let Some(m) = found {
