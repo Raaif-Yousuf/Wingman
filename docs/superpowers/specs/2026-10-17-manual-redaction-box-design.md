@@ -146,6 +146,7 @@ encode_for_chain -> Request (PNG) -> gate: preview, user draws boxes
   covered words are not read back as text. UIA field values, selection and
   clipboard text are not covered, exactly as the text-path note in the parent
   spec says (#505).
+- **When no image is sent.** Two paths send text and no picture: text-first input (#1324) and the OCR text block that #1290 builds. When a press sends no image there is nothing to paint on, so the "Hide an area" box is not shown on that preview. When the user does paint a box on a press that also sends OCR text, the OCR text is rebuilt after the paint, from the painted image, so words under a box are not sent as text. The text-first and #1290 pipelines call the same rebuild step as the non-vision fallback above.
 - A fallback to a second provider reuses the same painted bytes. The boxes are not
   asked for again within one request (one preview per request, as today).
 
