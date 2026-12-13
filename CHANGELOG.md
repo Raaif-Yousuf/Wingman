@@ -7,16 +7,51 @@ tagged release.
 
 ## [Unreleased]
 
-### Added
+## [0.4.0] - 2026-12-13
+
+Changes since 0.3.0, grouped by what you notice. The release page has the
+download and its checksums.
+
+### Highlights
 
 - Academic mode. Turn it on from the tray (**Actions**, then **Academic mode**)
   and the key does one thing: it answers the questions on your screen, and says
-  whether your own answer is right. **Advanced academic** also asks a second
-  provider to check the answer, and if the two disagree both move up one model
-  and try again. Everything else is off while it is on (the options card, Quick
-  Ask, the actions), and it turns itself off after 3 hours. A restart turns it
-  off too. The checker and the number of extra rounds are on the General page
-  of Settings.
+  whether your own answer is right. **Advanced academic** first asks "What
+  class is this for?", shows a difficulty badge rated for that class (5 average,
+  7 hard, 10 extremely hard), and also asks a second provider to check the
+  answer. If the two disagree both move up one model and try again. Everything
+  else is off while it is on (the options card, Quick Ask, the actions), and it
+  turns itself off after 3 hours. A restart turns it off too. The checker and
+  the number of extra rounds are on the Privacy page of Settings.
+- New actions: Simplify this text, and Fix spelling and grammar. Every writing
+  action keeps its last undo.
+
+### Privacy and safety
+
+- Copy region to clipboard now honours Pause.
+- Provider requests no longer follow redirects.
+- A request is sent again only when it provably never left your computer.
+- Old knowledge indexes are masked again when a mask rule changes.
+
+### Fixes and polish
+
+- A reply that was cut off at the token limit now shows a clear card.
+- A 200 reply that holds an error now shows that error, not a parse failure.
+- A typed key check no longer rejects a key on a bare 403.
+- Ollama: whether a model can see images or think is read from the server.
+- A cloud request that failed after it was sent is now counted.
+- Settings: General and Privacy have titled, rounded section cards.
+- The region picker skips hidden windows, fails clearly on a monitor it cannot
+  capture, uses the right DPI for each monitor, and samples more points for
+  marks. Copilot key presses that queue up while it is open are dropped, and
+  mouse Back and Forward hide the marks and the card.
+- The palette sizes and centres itself for the DPI it ends up at, fits its
+  height to its rows, and the thumb strip and side margins no longer run a row.
+  It also has small input follow-ups.
+- The options card shows the action name under each button label.
+- Card links use the accent colour, and the tray menu has one arrow on submenu
+  rows.
+- The README screenshots were retaken over a real practice page.
 
 ## [0.3.0] - 2026-11-01
 
