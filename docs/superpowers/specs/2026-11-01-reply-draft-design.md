@@ -4,7 +4,7 @@ Status: **proposed, 2026-11-01** (AGENTS.md rule 12: written before any code,
 waits for the owner). Covers #56. Builds on the
 [executor spec](2026-09-17-executor-design.md) (`Confirmed<P>`, `Undo`), the
 `replace_text` executor (#32) and its shared `executors/target.rs` machinery, and
-the single "Undo last action" slot (PR #1310, not merged when this was written).
+the single "Undo last action" slot (PR #1310, merged).
 Where they disagree on what an executor may do, they win.
 
 ## The problem
@@ -133,8 +133,8 @@ The write returns an `Undo::recording` through the single "Undo last action" slo
 (`Undo::remember`, PR #1310). Its restore re-resolves the field, checks the text still
 equals what this executor wrote, and refuses otherwise, then restores the prior text.
 A clipboard copy keeps no undo, as PR #1310 decides (the restore could overwrite
-something the user copied later), and its card never promises one. This spec depends on
-#1310 merging first for the tray item and slot; the executor itself returns the `Undo`
+something the user copied later), and its card never promises one. This spec builds on
+#1310 (merged) for the tray item and slot; the executor itself returns the `Undo`
 either way.
 
 ## The preview card
@@ -215,4 +215,4 @@ No new crate or `windows` feature. THEORY (unverified): about 10 KB.
 3. With text already in the box, insert at the caret, or only ever fill an empty box and otherwise copy?
 4. Add a signature or greeting line, or leave the draft as the model wrote it?
 5. New action `reply-to-message`, or extend the existing review-email action?
-6. This waits on PR #1310 for the Undo slot: merge it first, or ship without tray Undo?
+6. PR #1310 (merged) provides the Undo slot: use it for tray Undo.
