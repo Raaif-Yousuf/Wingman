@@ -64,6 +64,8 @@ Exported: mode, `ui` (theme, text scale, card corner, and the like), `palette`,
 `options`, `forms`, `egress_preview`, `budget`, `capture` options that are about
 behaviour, the provider order, and per-provider model names.
 
+Named explicitly, because each one changes what leaves the machine: `capture.redact`, `egress_preview` and `mode` are exported. They are exactly the settings an import must not change quietly.
+
 Left out, on purpose:
 
 - Anything secret: every `api_key`, and anything `Config::hydrate_secrets` fills
@@ -92,6 +94,8 @@ deciding on purpose whether it travels.
    other keys, and refuses if the file changed while the card was open. Esc or a
    click away writes nothing.
 5. The running app picks the change up the way a Settings change does.
+
+The preview flags any change that weakens privacy with a warning on its line: `capture.redact` turned off, `egress_preview` turned off, or `mode` moved from a more private mode (offline or local) to cloud. The warning is plain text beside the key, not a second dialog.
 
 If nothing would change, the card says so and offers no Apply button.
 
