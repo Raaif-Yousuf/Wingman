@@ -3211,8 +3211,6 @@ const PAGE_CONTROLS: [(Page, &[i32]); 5] = [
             ID_CARD_CORNER,
             ID_CARD_MONITOR_LABEL,
             ID_CARD_MONITOR,
-            ID_ACADEMIC_CHECKER,
-            ID_ACADEMIC_ROUNDS,
         ],
     ),
     (
@@ -3252,6 +3250,8 @@ const PAGE_CONTROLS: [(Page, &[i32]); 5] = [
             ID_REDACT,
             ID_REDACT_HINT,
             ID_REQUIRE_TICK_FOR,
+            ID_ACADEMIC_CHECKER,
+            ID_ACADEMIC_ROUNDS,
         ],
     ),
     (
@@ -8217,35 +8217,6 @@ fn build_ui_recorded(
     );
     ctx.end_row(&mut r, &g, None);
 
-    // Academic mode: who checks the answer at the Advanced level, and how many
-    // extra rounds a disagreement may run. The tray turns the mode on.
-    let g = ctx.begin_row(&mut r, ACADEMIC_CHECKER_LABEL, 0, 1);
-    ctx.create(
-        WC_EDIT,
-        &config.academic.checker,
-        ES_AUTOHSCROLL as u32,
-        WS_EX_CLIENTEDGE,
-        r.control_x(),
-        g.control_y(),
-        CONTROL_W,
-        ROW_H,
-        ID_ACADEMIC_CHECKER,
-    );
-    ctx.end_row(&mut r, &g, Some((ACADEMIC_CHECKER_NOTE, ID_ROW_DESC)));
-
-    let g = ctx.begin_row(&mut r, ACADEMIC_ROUNDS_LABEL, 0, 1);
-    ctx.create(
-        WC_EDIT,
-        &config.academic.max_escalations.to_string(),
-        (ES_NUMBER | ES_AUTOHSCROLL) as u32,
-        WS_EX_CLIENTEDGE,
-        r.control_x(),
-        g.control_y(),
-        CARD_SECONDS_EDIT_W,
-        ROW_H,
-        ID_ACADEMIC_ROUNDS,
-    );
-    ctx.end_row(&mut r, &g, Some((ACADEMIC_ROUNDS_NOTE, ID_ROW_DESC)));
     page_bottom[Page::General.index()] = r.y;
 
     // -- Privacy -------------------------------------------------------------
@@ -8336,6 +8307,35 @@ fn build_ui_recorded(
         require_tick_for_label(config.forms.require_tick_for),
     );
     ctx.end_row(&mut r, &g, None);
+    // -- Academic mode: who checks the answer at the Advanced level, and how many
+    // extra rounds a disagreement may run. The tray turns the mode on.
+    let g = ctx.begin_row(&mut r, ACADEMIC_CHECKER_LABEL, 0, 1);
+    ctx.create(
+        WC_EDIT,
+        &config.academic.checker,
+        ES_AUTOHSCROLL as u32,
+        WS_EX_CLIENTEDGE,
+        r.control_x(),
+        g.control_y(),
+        CONTROL_W,
+        ROW_H,
+        ID_ACADEMIC_CHECKER,
+    );
+    ctx.end_row(&mut r, &g, Some((ACADEMIC_CHECKER_NOTE, ID_ROW_DESC)));
+
+    let g = ctx.begin_row(&mut r, ACADEMIC_ROUNDS_LABEL, 0, 1);
+    ctx.create(
+        WC_EDIT,
+        &config.academic.max_escalations.to_string(),
+        (ES_NUMBER | ES_AUTOHSCROLL) as u32,
+        WS_EX_CLIENTEDGE,
+        r.control_x(),
+        g.control_y(),
+        CARD_SECONDS_EDIT_W,
+        ROW_H,
+        ID_ACADEMIC_ROUNDS,
+    );
+    ctx.end_row(&mut r, &g, Some((ACADEMIC_ROUNDS_NOTE, ID_ROW_DESC)));
     page_bottom[Page::Privacy.index()] = r.y;
 
     // -- Actions (#872): no setting yet, so one note, never an empty page ---
@@ -10388,11 +10388,9 @@ fn label_to_key_mode(label: &str) -> Option<crate::keypress::KeyMode> {
 
 /// The press-time row's title, unit and note, and the click-away row's title.
 const ACADEMIC_CHECKER_LABEL: &str = "Academic chec&ker";
-const ACADEMIC_CHECKER_NOTE: &str =
-    "Advanced academic only. auto, or a provider name such as gemini.";
-const ACADEMIC_ROUNDS_LABEL: &str = "Academic e&xtra rounds";
-const ACADEMIC_ROUNDS_NOTE: &str =
-    "Advanced academic only. How many times a disagreement moves up a model. 0 never does.";
+const ACADEMIC_CHECKER_NOTE: &str = "Advanced only. auto, or a provider name.";
+const ACADEMIC_ROUNDS_LABEL: &str = "E&xtra rounds";
+const ACADEMIC_ROUNDS_NOTE: &str = "Advanced only. 0 means no extra rounds.";
 const DOUBLE_PRESS_LABEL: &str = "Dou&ble press time";
 const DOUBLE_PRESS_UNIT: &str = "milliseconds";
 const DOUBLE_PRESS_NOTE: &str = "Two presses this close pick option 2. 0 is off.";
