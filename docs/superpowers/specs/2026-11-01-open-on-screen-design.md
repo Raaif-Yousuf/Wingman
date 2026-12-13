@@ -245,7 +245,8 @@ detected and its URL builder is not reachable from `open_url`.
 | OCR missing language pack or timeout | The existing OCR messages |
 | URL fails `validate` or differs from the card | Error card "Wingman would not open that link." Nothing opens |
 | `ShellExecuteW` returns 32 or less | Error card with the shell's reason ("No browser is set up") |
-| User presses Esc, the key, or clicks away | Dismissed, nothing opens |
+| User presses Esc or the key | Dismissed, nothing opens |
+| User clicks away or switches window | The Do it preview stays, as `2026-10-16-options-card-design.md` decides for a preview that can hold edits. It closes on Esc or the key. Nothing opens until Do it is pressed |
 
 ## Testing
 
