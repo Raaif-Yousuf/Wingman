@@ -496,7 +496,7 @@ What leaves the machine, when, and how to wipe local state is in
 ## How Wingman is built
 
 Wingman is built by me with Claude Code as a coding assistant. I decide what
-gets built, review every change, and read every message before it's posted.
+gets built, review changes, and read every message before it's posted.
 If something reads wrong, that's on me, and I'd like to hear about it.
 
 ## Contributing
