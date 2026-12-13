@@ -2249,7 +2249,10 @@ mod tests {
             }
             let mut ls = Vec::new();
             labels(&tree, &mut ls);
-            assert!(ls.len() > 20, "walker saw only {} labels", ls.len());
+            // Academic mode hides the action items on purpose, so its menu
+            // is far shorter; the floor only guards a walker that sees nothing.
+            let floor = if academic { 8 } else { 20 };
+            assert!(ls.len() > floor, "walker saw only {} labels", ls.len());
             assert!(ls.iter().all(|l| !l.contains('\u{2014}')), "{ls:?}");
             ids_under(&tree, &mut all);
         }
