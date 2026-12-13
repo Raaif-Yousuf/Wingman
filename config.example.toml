@@ -122,8 +122,6 @@ capturable = false
 [academic]
 checker = "auto"
 max_escalations = 1
-# The class Advanced academic rates difficulty against, asked each time you
-# turn it on. Empty uses the general scale.
 course = ""
 
 [forms]
