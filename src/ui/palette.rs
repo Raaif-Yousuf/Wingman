@@ -310,6 +310,7 @@ impl Palette {
             dpi_forced: false,
             tracking_leave: false,
             suppress_en_change: false,
+            cue: QUERY_CUE,
             theme,
             sys,
             colors: palette_colors(theme, &sys, live_accent(theme, &sys)),
@@ -448,7 +449,7 @@ impl Palette {
         footer_text: String,
     ) {
         self.inner
-            .show(catalogue, model_configured, footer_text, "");
+            .show(catalogue, model_configured, footer_text, "", QUERY_CUE);
     }
 
     /// [`Palette::show`] with `query` already typed and selected, so typing
@@ -461,8 +462,13 @@ impl Palette {
         footer_text: String,
         query: &str,
     ) {
-        self.inner
-            .show(catalogue, model_configured, footer_text, query);
+        self.inner.show(
+            catalogue,
+            model_configured,
+            footer_text,
+            query,
+            crate::ui::palette_model::ACADEMIC_COURSE_CUE,
+        );
     }
 
     pub fn hide(&mut self) {
@@ -1548,6 +1554,8 @@ struct PaletteInner {
     /// redundant `rebuild_state` (`show` already calls it with the real,
     /// empty query right after).
     suppress_en_change: bool,
+    /// The empty query box's placeholder: [`QUERY_CUE`] unless the course prompt set its own.
+    cue: &'static str,
     /// #579: the theme the palette is drawn in, the system colours it was
     /// built from, and the colours themselves. Read when the window is made and
     /// again on every message that can change them (`refresh_theme`), never per
@@ -1582,7 +1590,9 @@ impl PaletteInner {
         model_configured: bool,
         footer_text: String,
         query: &str,
+        cue: &'static str,
     ) {
+        self.cue = cue;
         self.catalogue = catalogue;
         self.model_configured = model_configured;
         self.footer_text = footer_text;
@@ -1753,7 +1763,7 @@ impl PaletteInner {
             SetTextColor(hdc, COLORREF(self.colors.cue));
             draw_text_line(
                 hdc,
-                QUERY_CUE,
+                self.cue,
                 rc,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
@@ -2861,6 +2871,25 @@ mod tests {
             p.hide();
             p.show(free_actions(), true, String::new());
             assert_eq!(p.inner.current_query(), "");
+        }
+
+        /// The course prompt asks its own question in the empty box; a plain
+        /// `show` afterwards is back to the generic cue.
+        #[test]
+        fn the_course_prompt_has_its_own_placeholder_and_show_resets_it() {
+            let mut p = Palette::new_for_test(instance()).unwrap();
+            p.show_prefilled(
+                crate::ui::palette_model::academic_course_catalogue(),
+                true,
+                crate::ui::palette_model::ACADEMIC_COURSE_PROMPT.to_string(),
+                "",
+            );
+            assert_eq!(p.inner.cue, crate::ui::palette_model::ACADEMIC_COURSE_CUE);
+            assert!(p.inner.cue.starts_with("What class is this for?"));
+            assert!(p.inner.cue.contains("2000 level history"));
+            p.hide();
+            p.show(free_actions(), true, String::new());
+            assert_eq!(p.inner.cue, "Type to filter");
         }
 
         #[test]

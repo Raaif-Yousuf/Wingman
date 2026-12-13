@@ -506,22 +506,65 @@ fn text_field(v: &Value, key: &str) -> String {
         .to_string()
 }
 
+/// The answer schema's own field names: small models sometimes write them
+/// into the answer text as `name: value` lines.
+const SCHEMA_FIELDS: [&str; 4] = ["user_answer_correct", "difficulty", "headline", "detail"];
+
+/// Drops trailing lines that are only `<schema field>: <value>`, returning the
+/// cleaned text and the leaked pairs (lowercase name, value), last line first.
+fn strip_schema_lines(text: &str) -> (String, Vec<(String, String)>) {
+    let mut lines: Vec<&str> = text.lines().collect();
+    let mut leaked = Vec::new();
+    while let Some(last) = lines.last() {
+        let Some((name, value)) = last.split_once(':') else {
+            break;
+        };
+        let name = name.trim().to_lowercase();
+        if !SCHEMA_FIELDS.contains(&name.as_str()) {
+            break;
+        }
+        leaked.push((name, value.trim().to_string()));
+        lines.pop();
+    }
+    (lines.join("\n").trim().to_string(), leaked)
+}
+
+fn leaked_value(leaked: &[(String, String)], name: &str) -> String {
+    leaked
+        .iter()
+        .find(|(n, _)| n == name)
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default()
+}
+
 pub fn parse_answer(text: &str) -> anyhow::Result<Answer> {
     let v = json_object(text)?;
-    let detail = sanitize_model_text(&text_field(&v, "detail"), MAX_ACADEMIC_DETAIL_CHARS);
-    let headline = sanitize_model_text(&text_field(&v, "headline"), MAX_HEADLINE_CHARS);
+    let (detail_raw, mut leaked) = strip_schema_lines(&text_field(&v, "detail"));
+    let (headline_raw, leaked_head) = strip_schema_lines(&text_field(&v, "headline"));
+    leaked.extend(leaked_head);
+    let one_line = headline_raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let detail = sanitize_model_text(&detail_raw, MAX_ACADEMIC_DETAIL_CHARS);
+    let headline = sanitize_model_text(&one_line, MAX_HEADLINE_CHARS);
     if detail.is_empty() && headline.is_empty() {
         anyhow::bail!("the reply has no answer in it");
     }
-    let user_answer = match text_field(&v, "user_answer_correct")
-        .to_lowercase()
-        .as_str()
-    {
+    let mut verdict = text_field(&v, "user_answer_correct");
+    if verdict.is_empty() {
+        verdict = leaked_value(&leaked, "user_answer_correct");
+    }
+    let user_answer = match verdict.to_lowercase().as_str() {
         "yes" | "true" | "correct" | "right" => UserAnswer::Right,
         "no" | "false" | "incorrect" | "wrong" => UserAnswer::Wrong,
         _ => UserAnswer::NotShown,
     };
-    let difficulty = Difficulty::parse(&text_field(&v, "difficulty"));
+    let mut rating = text_field(&v, "difficulty");
+    if rating.is_empty() {
+        rating = leaked_value(&leaked, "difficulty");
+    }
+    let difficulty = Difficulty::parse(&rating);
     Ok(Answer {
         detail,
         headline,
@@ -1208,6 +1251,46 @@ mod tests {
         assert!(parse_answer("no json here").is_err());
         assert!(parse_answer("{not json}").is_err());
         assert!(parse_answer(r#"{"detail":"","headline":""}"#).is_err());
+    }
+
+    const LEAKED: &str =
+        "Correct: 1648 | Mistake: Off by ten years\nuser_answer_correct: no\ndifficulty: 7";
+
+    #[test]
+    fn parse_answer_strips_schema_lines_leaked_into_the_headline() {
+        let v = serde_json::json!({"detail": "work", "headline": LEAKED, "user_answer_correct": "no", "difficulty": "7"});
+        let a = parse_answer(&v.to_string()).unwrap();
+        assert_eq!(a.headline, "Correct: 1648 | Mistake: Off by ten years");
+        assert_eq!(a.user_answer, UserAnswer::Wrong);
+    }
+
+    #[test]
+    fn parse_answer_recovers_missing_fields_from_leaked_lines() {
+        let v = serde_json::json!({"detail": "work", "headline": LEAKED});
+        let a = parse_answer(&v.to_string()).unwrap();
+        assert_eq!(a.headline, "Correct: 1648 | Mistake: Off by ten years");
+        assert_eq!(a.user_answer, UserAnswer::Wrong);
+        assert_eq!(a.difficulty, Some(crate::provider::Difficulty::Level(7)));
+    }
+
+    #[test]
+    fn parse_answer_keeps_the_headline_one_line_and_cleans_detail_too() {
+        let v = serde_json::json!({
+            "detail": "step one\nstep two\nheadline: 4\nuser_answer_correct: yes",
+            "headline": "4\nsecond line\nDifficulty: 3",
+            "user_answer_correct": "none"
+        });
+        let a = parse_answer(&v.to_string()).unwrap();
+        assert_eq!(a.headline, "4 second line");
+        assert_eq!(a.detail, "step one\nstep two");
+        assert_eq!(a.user_answer, UserAnswer::NotShown);
+    }
+
+    #[test]
+    fn a_real_line_that_merely_mentions_a_field_is_kept() {
+        let v = serde_json::json!({"detail": "the difficulty: is high, see below", "headline": "ok", "user_answer_correct": "none"});
+        let a = parse_answer(&v.to_string()).unwrap();
+        assert_eq!(a.detail, "the difficulty: is high, see below");
     }
 
     #[test]

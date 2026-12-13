@@ -111,11 +111,14 @@ pub const ACADEMIC_COURSE_ACTION_ID: &str = "academic-course";
 pub const ACADEMIC_COURSE_PROMPT: &str =
     "What class is this for? For example 2000 level history. Enter starts, Esc cancels.";
 
+/// The empty query box's placeholder for the course prompt only.
+pub const ACADEMIC_COURSE_CUE: &str = "What class is this for? e.g. 2000 level history";
+
 /// The course prompt's catalogue: one row, always selected, whatever is typed.
 pub fn academic_course_catalogue() -> Vec<PaletteAction> {
     vec![PaletteAction {
         id: ACADEMIC_COURSE_ACTION_ID.to_string(),
-        name: "Turn on Advanced academic".to_string(),
+        name: "Start Advanced academic for this class".to_string(),
         group: None,
         requires_model: false,
         effect: Effect::None,
@@ -1842,6 +1845,11 @@ mod tests {
         let cat = academic_course_catalogue();
         assert!(!cat[0].name.contains('\u{2014}'));
         assert!(!ACADEMIC_COURSE_PROMPT.contains('\u{2014}'));
+        assert_eq!(
+            academic_course_catalogue()[0].name,
+            "Start Advanced academic for this class"
+        );
+        assert!(!ACADEMIC_COURSE_CUE.contains('\u{2014}'));
         assert!(ACADEMIC_COURSE_PROMPT.starts_with("What class is this for?"));
         assert!(ACADEMIC_COURSE_PROMPT.contains("2000 level history"));
         assert!(!catalogue(&[])
