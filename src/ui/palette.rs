@@ -447,7 +447,22 @@ impl Palette {
         model_configured: bool,
         footer_text: String,
     ) {
-        self.inner.show(catalogue, model_configured, footer_text);
+        self.inner
+            .show(catalogue, model_configured, footer_text, "");
+    }
+
+    /// [`Palette::show`] with `query` already typed and selected, so typing
+    /// replaces it and Enter accepts it (the Advanced academic course prompt
+    /// prefills the last answer).
+    pub fn show_prefilled(
+        &mut self,
+        catalogue: Vec<crate::ui::palette_model::PaletteAction>,
+        model_configured: bool,
+        footer_text: String,
+        query: &str,
+    ) {
+        self.inner
+            .show(catalogue, model_configured, footer_text, query);
     }
 
     pub fn hide(&mut self) {
@@ -1566,6 +1581,7 @@ impl PaletteInner {
         catalogue: Vec<crate::ui::palette_model::PaletteAction>,
         model_configured: bool,
         footer_text: String,
+        query: &str,
     ) {
         self.catalogue = catalogue;
         self.model_configured = model_configured;
@@ -1579,10 +1595,10 @@ impl PaletteInner {
         // rebuilds the rows normally.
         self.suppress_en_change = true;
         unsafe {
-            let _ = SetWindowTextW(self.edit_hwnd, PCWSTR(wide_z("").as_ptr()));
+            let _ = SetWindowTextW(self.edit_hwnd, PCWSTR(wide_z(query).as_ptr()));
         }
         self.suppress_en_change = false;
-        self.rebuild_state("");
+        self.rebuild_state(query);
         self.reposition_centered();
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOW);
@@ -1604,6 +1620,15 @@ impl PaletteInner {
             );
             let _ = SetForegroundWindow(self.hwnd);
             let _ = SetFocus(Some(self.edit_hwnd));
+            if !query.is_empty() {
+                // Select it all: typing replaces, Enter accepts.
+                let _ = SendMessageW(
+                    self.edit_hwnd,
+                    windows::Win32::UI::Controls::EM_SETSEL,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(-1)),
+                );
+            }
         }
         self.visible = true;
         self.invalidate();
@@ -2815,6 +2840,27 @@ mod tests {
             p.force_theme_for_gallery(Theme::Dark);
             p.show(free_actions(), true, String::new());
             p
+        }
+
+        /// The course prompt's prefill is really in the edit box, the one row is
+        /// selected, and a plain `show` after it starts empty again.
+        #[test]
+        fn show_prefilled_puts_the_last_answer_in_the_box_and_selects_the_row() {
+            let mut p = Palette::new_for_test(instance()).unwrap();
+            p.show_prefilled(
+                crate::ui::palette_model::academic_course_catalogue(),
+                true,
+                crate::ui::palette_model::ACADEMIC_COURSE_PROMPT.to_string(),
+                "2000 level history",
+            );
+            assert_eq!(p.inner.current_query(), "2000 level history");
+            assert_eq!(
+                p.selected_action_id().as_deref(),
+                Some(crate::ui::palette_model::ACADEMIC_COURSE_ACTION_ID)
+            );
+            p.hide();
+            p.show(free_actions(), true, String::new());
+            assert_eq!(p.inner.current_query(), "");
         }
 
         #[test]

@@ -102,6 +102,27 @@ pub const CALCULATE_SELECTION_ACTION_ID: &str = "calculate-selection";
 /// reasoning as [`CALCULATE_SELECTION_ACTION_ID`].
 pub const COPY_REGION_ACTION_ID: &str = "copy-region";
 
+/// Advanced academic's course prompt reuses the palette's typed line (#92's
+/// surface): a catalogue of this one row, whose run carries the line. Not
+/// part of [`catalogue`], so it never appears in the normal palette.
+pub const ACADEMIC_COURSE_ACTION_ID: &str = "academic-course";
+
+/// The footer the course prompt shows. No em dash (rule 11).
+pub const ACADEMIC_COURSE_PROMPT: &str =
+    "What class is this for? For example 2000 level history. Enter starts, Esc cancels.";
+
+/// The course prompt's catalogue: one row, always selected, whatever is typed.
+pub fn academic_course_catalogue() -> Vec<PaletteAction> {
+    vec![PaletteAction {
+        id: ACADEMIC_COURSE_ACTION_ID.to_string(),
+        name: "Turn on Advanced academic".to_string(),
+        group: None,
+        requires_model: false,
+        effect: Effect::None,
+        takes_text: true,
+    }]
+}
+
 /// #132's exact hint text. No em dash (rule 11).
 pub const NO_MODEL_HINT: &str = "Add a model in Settings to unlock more actions.";
 
@@ -173,6 +194,16 @@ pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
 /// whether a provider is configured and ready (`model_configured`). See the
 /// design spec's "Grouping and ranking" section.
 pub fn build_rows(actions: &[PaletteAction], query: &str, model_configured: bool) -> Vec<Row> {
+    // The course prompt: the typed line is the answer, not a name to match.
+    if let [only] = actions {
+        if only.id == ACADEMIC_COURSE_ACTION_ID {
+            return vec![Row::Action {
+                id: only.id.clone(),
+                name: only.name.clone(),
+                score: 0,
+            }];
+        }
+    }
     if query.trim().is_empty() {
         grouped_rows(actions, model_configured)
     } else {
@@ -1773,5 +1804,62 @@ mod tests {
     #[test]
     fn fallback_footer_has_no_em_dash() {
         assert!(!fallback_footer("ollama:x", "openai:y").contains('\u{2014}'));
+    }
+
+    // -- the course prompt (Advanced academic) ----------------------------------
+
+    #[test]
+    fn the_course_prompt_is_one_selected_row_whatever_is_typed() {
+        let cat = academic_course_catalogue();
+        assert_eq!(cat.len(), 1);
+        assert_eq!(cat[0].id, ACADEMIC_COURSE_ACTION_ID);
+        for query in ["", "   ", "2000 level history", "zzz qqq", "Advanced"] {
+            let state = PaletteState::new(build_rows(&cat, query, true));
+            assert_eq!(state.rows.len(), 1, "{query:?}");
+            assert_eq!(
+                state.selected_action_id(),
+                Some(ACADEMIC_COURSE_ACTION_ID),
+                "Enter must run on {query:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_course_prompt_runs_on_enter_and_hides_on_escape() {
+        let mut state = PaletteState::new(build_rows(&academic_course_catalogue(), "", true));
+        assert_eq!(
+            handle_key(&mut state, PaletteKey::Escape),
+            PaletteOutcome::Hide
+        );
+        assert_eq!(
+            handle_key(&mut state, PaletteKey::Enter),
+            PaletteOutcome::Run(ACADEMIC_COURSE_ACTION_ID.to_string())
+        );
+    }
+
+    #[test]
+    fn the_course_prompt_text_is_plain_and_the_row_is_not_in_the_normal_catalogue() {
+        let cat = academic_course_catalogue();
+        assert!(!cat[0].name.contains('\u{2014}'));
+        assert!(!ACADEMIC_COURSE_PROMPT.contains('\u{2014}'));
+        assert!(ACADEMIC_COURSE_PROMPT.starts_with("What class is this for?"));
+        assert!(ACADEMIC_COURSE_PROMPT.contains("2000 level history"));
+        assert!(!catalogue(&[])
+            .iter()
+            .any(|a| a.id == ACADEMIC_COURSE_ACTION_ID));
+    }
+
+    #[test]
+    fn a_normal_single_action_catalogue_is_still_filtered_by_the_query() {
+        let one = vec![PaletteAction {
+            id: "x".into(),
+            name: "Advanced academic".into(),
+            group: None,
+            requires_model: true,
+            effect: Effect::None,
+            takes_text: false,
+        }];
+        let rows = build_rows(&one, "zzz", true);
+        assert!(!rows.iter().any(|r| matches!(r, Row::Action { .. })));
     }
 }
