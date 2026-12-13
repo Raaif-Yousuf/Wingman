@@ -67,7 +67,7 @@ pub fn set_current(state: AcademicState);
 - Tray menu: an **Academic mode** submenu with `Academic`, `Advanced
   academic`, and, while on, `Turn off academic mode` plus a disabled line
   `On until 3:42 PM`. While on, the other tray action items are hidden.
-- Settings: an "Academic mode" group on General: the checker provider
+- Settings: two rows on the Privacy page (General has no room): the checker provider
   (`Automatic` or a provider name) and the escalation cap. No on/off switch in
   Settings (default): the tray is the switch, so it is one click and visibly
   temporary.
