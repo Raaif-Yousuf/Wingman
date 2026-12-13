@@ -61,6 +61,7 @@ of `action_items`. It is default-off, so a new proposal kind restores nothing
 until its author says which fields are text. A test walks `PROPOSAL_KINDS` and
 fails when a kind has no restorable string property and is not on a short
 allow-list of kinds that carry no text (this keeps the flag from being forgotten).
+The `text`, `message` and `answer` proposal kinds that specs #1315 (reply draft), #1316 (set reminder) and #1317 add must set `restorable` on the string properties the user reads or edits (the draft text, the message body, the answer text). Without it the new kinds fail the `PROPOSAL_KINDS` test above, and their markers would show in the preview as raw placeholders.
 Like `editable`, it lives on the schema the provider is sent, so "which fields
 exist" and "which fields restore" cannot drift. Providers ignore unknown schema
 keywords, as they do `editable` (confirm per provider in the first slice).
