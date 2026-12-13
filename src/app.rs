@@ -17597,6 +17597,105 @@ mod tests {
         assert!(drop < show, "{refuse}");
     }
 
+    /// Academic mode: the tray commands refused while it is on are every one
+    /// except its own three, Pause, Settings and Quit, and Pause wins.
+    #[test]
+    fn academic_mode_refuses_every_tray_command_but_its_own_pause_settings_and_quit() {
+        use super::{academic_tray_blocked, MenuChoice};
+        use crate::ui::tray::cmd;
+        for id in [
+            cmd::ACADEMIC_BASIC,
+            cmd::ACADEMIC_ADVANCED,
+            cmd::ACADEMIC_OFF,
+            cmd::PAUSE_1H,
+            cmd::PAUSE_UNTIL_TOMORROW,
+            cmd::PAUSE_UNTIL_RESUMED,
+            cmd::RESUME,
+            cmd::OPEN_SETTINGS,
+            cmd::QUIT,
+        ] {
+            assert!(!academic_tray_blocked(
+                &MenuChoice::Command(id),
+                true,
+                false
+            ));
+        }
+        for id in [
+            cmd::ASK_NOW,
+            cmd::QUICK_ASK,
+            cmd::WHAT_CAN_I_DO,
+            cmd::EXTRACT_TEXT,
+            cmd::COPY_REGION,
+            cmd::CALCULATE_SELECTION,
+            cmd::FILL_FORM,
+            cmd::MODE_OFFLINE,
+            cmd::RELOAD,
+        ] {
+            assert!(academic_tray_blocked(&MenuChoice::Command(id), true, false));
+            // Off: nothing is refused. Paused: the command's own Paused
+            // handling decides.
+            assert!(!academic_tray_blocked(
+                &MenuChoice::Command(id),
+                false,
+                false
+            ));
+            assert!(!academic_tray_blocked(&MenuChoice::Command(id), true, true));
+        }
+        assert!(academic_tray_blocked(
+            &MenuChoice::OpenAiModel(0),
+            true,
+            false
+        ));
+        assert!(academic_tray_blocked(
+            &MenuChoice::ExportAction(0),
+            true,
+            false
+        ));
+    }
+
+    /// Academic mode's wiring, both ends: the key branch decides before the
+    /// double-press machinery, every other entry asks the refusal, and the
+    /// one-shot timer is armed, killed and handled.
+    #[test]
+    fn academic_mode_is_wired_to_the_key_the_entries_and_the_timer() {
+        let src = lf(include_str!("app.rs"));
+        let key = body_between(&src, "    fn on_primary_key(", "\n    }\n");
+        let expired = key
+            .find("end_academic_if_expired()")
+            .expect("no expiry check");
+        let dispatch = key.find("academic::dispatch(").expect("no key dispatch");
+        let step = key.find("key_press_step(").expect("moved");
+        assert!(expired < dispatch && dispatch < step, "{key}");
+        assert!(key.contains("self.academic_key_press(trigger)"));
+        for head in [
+            "    fn toggle_palette(",
+            "    fn dispatch_palette_action(",
+            "    fn show_options_card(",
+        ] {
+            let body = body_between(&src, head, "\n    }\n");
+            assert!(body.contains("self.refuse_for_academic()"), "{head}");
+        }
+        let on = body_between(&src, "    fn turn_academic_on(", "\n    }\n");
+        assert!(on.contains("academic::set_current(self.academic)"));
+        assert!(on.contains("self.arm_academic_timer(now)"));
+        assert!(on.contains("self.sync_academic_tray()"));
+        let clear = body_between(&src, "    fn clear_academic(", "\n    }\n");
+        assert!(clear.contains("KillTimer(Some(self.hwnd()), ACADEMIC_TIMER_ID)"));
+        assert!(clear.contains("academic::set_current(self.academic)"));
+        let timer = body_between(&src, "    fn on_academic_timer(", "\n    }\n");
+        assert!(timer.find("KillTimer").unwrap() < timer.find("reevaluate_academic").unwrap());
+        // The message loop reaches the handler, and a modal window kills the
+        // timer instead of letting it repeat.
+        assert!(src.contains("app.on_academic_timer(hwnd)"));
+        assert!(src.contains("msg == WM_TIMER && wparam.0 == ACADEMIC_TIMER_ID"));
+        // The worker runs through a one-provider chain per call, so the
+        // Offline guard, the send preview and the usage count all apply.
+        let worker = body_between(&src, "fn academic_worker(", "\n}\n");
+        assert!(worker.contains("Chain::new(vec![provider])"));
+        assert!(worker.contains("complete_parsed_with_fallback_attributed"));
+        assert!(worker.contains("run_basic") && worker.contains("run_advanced"));
+    }
+
     /// Every `SetTimer` id used on the main window must be distinct: two
     /// one-shot timers sharing an id would silently replace each other.
     /// (The card's own ids live on the card window and do not count.)
