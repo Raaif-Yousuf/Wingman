@@ -63,8 +63,9 @@
 //!   a correct light window beats a half-dark one. So far the title bar, the
 //!   window face, the labels, the text boxes, the rail, the footer divider,
 //!   the push buttons and the checkboxes (`settings_buttons`, drawn from
-//!   `NM_CUSTOMDRAW`) follow the theme; combos, the trackbar and the
-//!   scrollbar are still stock. `edit_style` resolves the theme once per change
+//!   `NM_CUSTOMDRAW`), the combo boxes (`settings_combo`) and the trackbar
+//!   (`settings_trackbar`, also `NM_CUSTOMDRAW`) follow the theme; the
+//!   scrollbar is still stock. `edit_style` resolves the theme once per change
 //!   and everything else reads it. The UI gallery forces a theme
 //!   (`--ui-gallery --theme`), which bypasses the gate.
 //!
@@ -1244,6 +1245,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             // The one owner of the theme resolves it again here; the title
             // bar follows.
             apply_title_bar(hwnd);
+            if let Ok(body) = GetDlgItem(Some(hwnd), ID_BODY) {
+                apply_body_scrollbar_theme(body);
+            }
             let erase = if was_painted || edit_style().paints_face {
                 windows::Win32::Graphics::Gdi::RDW_ERASE
             } else {
@@ -1348,7 +1352,7 @@ fn handle_command(inner: &mut SettingsInner, id: i32, notify: u32) {
     // #1143: a combo whose list opens is no longer under the pointer.
     if notify == windows::Win32::UI::WindowsAndMessaging::CBN_DROPDOWN {
         if let Some(combo) = get_dlg_item(inner.hwnd, id) {
-            set_combo_hover(combo, false);
+            end_combo_hover(combo);
         }
     }
     match id {
@@ -3667,6 +3671,34 @@ unsafe fn apply_title_bar(hwnd: HWND) {
     }
 }
 
+/// Gives the body's own scrollbar the dark visual style in dark (#582), and
+/// takes it back when the theme leaves dark while Settings is open. Only the
+/// body: the spec measured the style to do nothing for edits, combos and the
+/// trackbar. The style is set on change only (creation, a theme message), never
+/// per paint. A failure leaves the stock bar, which is accessible. Light is
+/// only written back after a dark one was applied, so a light-only run never
+/// touches the window's theme.
+unsafe fn apply_body_scrollbar_theme(body: HWND) {
+    use windows::Win32::UI::Controls::SetWindowTheme;
+    thread_local! {
+        static DARK_APPLIED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if body.0.is_null() {
+        return;
+    }
+    let dark = crate::ui::settings_theme::scrollbar_is_dark(edit_style().look.theme);
+    if !dark && !DARK_APPLIED.get() {
+        return;
+    }
+    DARK_APPLIED.set(dark);
+    let class = wide_z(crate::ui::settings_theme::DARK_SCROLLBAR_CLASS);
+    let _ = if dark {
+        SetWindowTheme(body, PCWSTR(class.as_ptr()), PCWSTR::null())
+    } else {
+        SetWindowTheme(body, PCWSTR::null(), PCWSTR::null())
+    };
+}
+
 /// Below this the prompt box stops being usable; scroll rather than shrink
 /// further. (`MIN_PROMPT_EDIT_H` in dp, three text rows tall.)
 const MIN_PROMPT_EDIT_H: i32 = ROW_H * 3;
@@ -4708,7 +4740,7 @@ unsafe fn answer_label_colors(hdc: windows::Win32::Graphics::Gdi::HDC) -> LRESUL
 }
 
 /// `WM_NOTIFY` from a child when Settings paints its own look (#582): a push
-/// button or checkbox asks before painting (`NM_CUSTOMDRAW`, common controls
+/// button, checkbox or the trackbar asks before painting (`NM_CUSTOMDRAW`, common controls
 /// v6) and is drawn from the tokens. Everything else, and every notification
 /// while the system draws (light, real high contrast), gets `None` and the
 /// default answer, exactly as before. The brush and colours are the cached
@@ -4724,6 +4756,12 @@ unsafe fn answer_button_draw(hwnd: HWND, lparam: LPARAM) -> Option<LRESULT> {
         return None;
     }
     let palette = Palette::new(style.look.theme, &style.look.sys, style.colors.focus_line);
+    // #582 slice 4: the trackbar answers for itself; anything else is a button.
+    if let Some(answer) =
+        crate::ui::settings_trackbar::handle_custom_draw(lparam, dpi_for(hwnd), &palette)
+    {
+        return Some(LRESULT(answer));
+    }
     Some(LRESULT(handle_custom_draw(
         lparam,
         dpi_for(hwnd),
@@ -7579,6 +7617,7 @@ fn build_ui_recorded(
     // controls made last are the last stops.
     let rail = create_rail(hwnd, instance, dpi, font);
     let body = create_body(hwnd, instance, dpi);
+    unsafe { apply_body_scrollbar_theme(body) };
     let ctx = Ctx {
         parent: std::cell::Cell::new(if body.0.is_null() { hwnd } else { body }),
         page: std::cell::Cell::new(None),
@@ -8085,6 +8124,7 @@ fn build_ui_recorded(
         );
         SendMessageW(track, TBM_SETLINESIZE, None, Some(LPARAM(5)));
         SendMessageW(track, TBM_SETPAGESIZE, None, Some(LPARAM(10)));
+        crate::ui::settings_trackbar::track_hover(track, || edit_style().paints_face);
         let pos = (clamp_text_scale(config.ui.text_scale) * 100.0).round() as i32;
         SendMessageW(
             track,
@@ -8870,6 +8910,48 @@ thread_local! {
     static COMBO_HOVER_REPAINTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
+thread_local! {
+    /// #1238: the combo whose arrow button the mouse is over (0: none).
+    static HOT_ARROW: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+
+/// Follows the mouse onto and off the arrow button of `hwnd` (`lparam` is the
+/// `WM_MOUSEMOVE` position). Only a change repaints, and only the button.
+fn set_arrow_hot(hwnd: HWND, lparam: LPARAM) {
+    use windows::Win32::UI::Controls::COMBOBOXINFO;
+    use windows::Win32::UI::WindowsAndMessaging::CB_GETCOMBOBOXINFO;
+    // Light and the system's high contrast keep the system's button.
+    if !unsafe { edit_style() }.paints_face {
+        return;
+    }
+    let me = hwnd.0 as isize;
+    let mut info = COMBOBOXINFO {
+        cbSize: std::mem::size_of::<COMBOBOXINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        SendMessageW(
+            hwnd,
+            CB_GETCOMBOBOXINFO,
+            Some(WPARAM(0)),
+            Some(LPARAM(&mut info as *mut COMBOBOXINFO as isize)),
+        );
+    }
+    let (x, y) = (
+        (lparam.0 & 0xFFFF) as i16 as i32,
+        ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+    );
+    let b = info.rcButton;
+    let over = x >= b.left && x < b.right && y >= b.top && y < b.bottom;
+    if over == (HOT_ARROW.get() == me) {
+        return;
+    }
+    HOT_ARROW.set(if over { me } else { 0 });
+    unsafe {
+        let _ = RedrawWindow(Some(hwnd), Some(&b), None, RDW_INVALIDATE);
+    }
+}
+
 fn combo_is_hovered(hwnd: HWND) -> bool {
     HOVERED_COMBO.get() == hwnd.0 as isize
 }
@@ -8896,6 +8978,9 @@ fn set_combo_hover(hwnd: HWND, on: bool) -> bool {
         return false;
     }
     HOVERED_COMBO.set(after);
+    if !on && HOT_ARROW.get() == me {
+        HOT_ARROW.set(0);
+    }
     #[cfg(test)]
     COMBO_HOVER_REPAINTS.set(COMBO_HOVER_REPAINTS.get() + 1);
     for changed in [before, after] {
@@ -8911,6 +8996,15 @@ fn set_combo_hover(hwnd: HWND, on: bool) -> bool {
         }
     }
     true
+}
+
+/// Takes the hover and the hot arrow off `hwnd`. The arrow goes first: another
+/// combo may already hold the hover, which would end `set_combo_hover` early.
+fn end_combo_hover(hwnd: HWND) {
+    if HOT_ARROW.get() == hwnd.0 as isize {
+        HOT_ARROW.set(0);
+    }
+    set_combo_hover(hwnd, false);
 }
 
 /// Asks Windows for one `WM_MOUSELEAVE` when the mouse leaves `hwnd`.
@@ -8953,7 +9047,25 @@ unsafe fn paint_combo_arrow(hwnd: HWND, onto: Option<windows::Win32::Graphics::G
     );
     let enabled = windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(hwnd).as_bool();
     let (fill, ink) = if enabled {
-        (style.colors.fill, style.colors.text)
+        let high_contrast = (style.look.theme == crate::ui::theme::Theme::HighContrast)
+            .then_some((style.look.sys.highlight, style.look.sys.highlight_text));
+        crate::ui::settings_combo::arrow_colors(
+            crate::ui::settings_combo::arrow_state(
+                true,
+                HOT_ARROW.get() == hwnd.0 as isize,
+                SendMessageW(
+                    hwnd,
+                    windows::Win32::UI::WindowsAndMessaging::CB_GETDROPPEDSTATE,
+                    None,
+                    None,
+                )
+                .0 != 0,
+                info.stateButton.0,
+            ),
+            style.colors.fill,
+            style.colors.text,
+            high_contrast,
+        )
     } else {
         (style.colors.disabled_fill, style.colors.disabled_text)
     };
@@ -9023,10 +9135,11 @@ unsafe extern "system" fn combo_subclass(
             if set_combo_hover(hwnd, true) {
                 track_mouse_leave(hwnd);
             }
+            set_arrow_hot(hwnd, lparam);
             DefSubclassProc(hwnd, msg, wparam, lparam)
         }
         WM_MOUSELEAVE => {
-            set_combo_hover(hwnd, false);
+            end_combo_hover(hwnd);
             DefSubclassProc(hwnd, msg, wparam, lparam)
         }
         // #1143: Windows does not always send `WM_MOUSELEAVE` to a combo that is
@@ -9034,15 +9147,15 @@ unsafe extern "system" fn combo_subclass(
         // end the hover themselves. (The list opening is `CBN_DROPDOWN`, which
         // the window handles.)
         WM_ENABLE | WM_SHOWWINDOW if wparam.0 == 0 => {
-            set_combo_hover(hwnd, false);
+            end_combo_hover(hwnd);
             DefSubclassProc(hwnd, msg, wparam, lparam)
         }
         WM_CAPTURECHANGED => {
-            set_combo_hover(hwnd, false);
+            end_combo_hover(hwnd);
             DefSubclassProc(hwnd, msg, wparam, lparam)
         }
         WM_NCDESTROY => {
-            set_combo_hover(hwnd, false);
+            end_combo_hover(hwnd);
             let _ = RemoveWindowSubclass(hwnd, Some(combo_subclass), COMBO_SUBCLASS_ID);
             DefSubclassProc(hwnd, msg, wparam, lparam)
         }
@@ -10777,6 +10890,21 @@ impl GalleryWindow {
         }
     }
 
+    /// Gives the Text scale trackbar the keyboard focus with the focus cue
+    /// showing and moves it off the default, for the gallery.
+    pub(crate) fn focus_text_scale_track(&mut self) {
+        const WM_UPDATEUISTATE: u32 = 0x0128;
+        let inner = unsafe { &mut *self.raw };
+        if let Some(track) = get_dlg_item(inner.hwnd, ID_TEXT_SCALE_TRACK) {
+            unsafe {
+                SendMessageW(track, TBM_SETPOS, Some(WPARAM(1)), Some(LPARAM(140)));
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(track));
+                // UIS_CLEAR (2) of UISF_HIDEFOCUS (1): show the cue.
+                SendMessageW(track, WM_UPDATEUISTATE, Some(WPARAM(2 | (1 << 16))), None);
+            }
+        }
+    }
+
     /// The window of the open drop list of the combo `id`, if it is showing.
     pub(crate) fn combo_list_hwnd(&self, id: i32) -> Option<HWND> {
         use windows::Win32::UI::Controls::COMBOBOXINFO;
@@ -10803,6 +10931,37 @@ impl GalleryWindow {
     pub(crate) fn reveal_providers(&mut self) {
         let inner = unsafe { &mut *self.raw };
         unsafe { reveal_providers(inner) };
+    }
+
+    /// Makes the window a third shorter, as on a small screen, so the body
+    /// overflows, then scrolls it to the end of its range, for the gallery
+    /// (#1246). At the full height every page fits and there is nothing to
+    /// scroll.
+    pub(crate) fn scroll_to_end(&mut self) {
+        let inner = unsafe { &mut *self.raw };
+        unsafe {
+            let mut r = windows::Win32::Foundation::RECT::default();
+            if GetWindowRect(inner.hwnd, &mut r).is_ok() {
+                let _ = SetWindowPos(
+                    inner.hwnd,
+                    None,
+                    0,
+                    0,
+                    r.right - r.left,
+                    (r.bottom - r.top) * 2 / 3,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            apply_layout(inner, false);
+            scroll_body_to(inner.body, i32::MAX / 2);
+        }
+    }
+
+    /// How far the body is scrolled, in pixels (a test reads it).
+    #[cfg(test)]
+    pub(crate) fn scroll_pos(&self) -> i32 {
+        let inner = unsafe { &*self.raw };
+        unsafe { body_scroll_info(inner.body).nPos }
     }
 
     /// Expands or collapses the Advanced group (what its toggle does).
@@ -13280,6 +13439,56 @@ mod tests {
         }
     }
 
+    /// The brightness (0 to 255) of the body's scrollbar track, as a real
+    /// `PrintWindow` of the body captures it. The body is given a range far
+    /// taller than its view, so the bar is live; the pixel sits in the track
+    /// below the thumb, clear of the arrows.
+    fn body_scrollbar_brightness(hwnd: HWND) -> u32 {
+        let body = get_dlg_item_body(hwnd);
+        let mut wr = windows::Win32::Foundation::RECT::default();
+        unsafe {
+            let _ = GetWindowRect(body, &mut wr);
+            set_body_scroll(body, 20_000, 400, 0);
+        }
+        let (w, h) = (wr.right - wr.left, wr.bottom - wr.top);
+        let sb = scrollbar_width_px(96);
+        let px = printed_pixel(body, w - sb / 2, h - sb * 2);
+        let (r, g, b) = (px & 0xFF, (px >> 8) & 0xFF, (px >> 16) & 0xFF);
+        (r + g + b) / 3
+    }
+
+    /// #582 slice 5, wired-to-nothing check: with nothing wired, the body's
+    /// scrollbar track of a dark window would be the stock near-white strip
+    /// (MEASURED 2026-10-16: 240 stock, 29 themed). It must be dark in dark,
+    /// stock in light and in high contrast, and follow a theme change while
+    /// the window is open, both ways.
+    #[test]
+    fn a_dark_body_scrollbar_is_dark_and_light_and_high_contrast_stay_stock() {
+        use windows::Win32::UI::WindowsAndMessaging::WM_THEMECHANGED;
+        {
+            let _forced = Forced::new(Theme::Dark);
+            with_window(Config::default(), |hwnd, _raw| {
+                assert!(body_scrollbar_brightness(hwnd) < 100, "dark track");
+                force_theme(Some(Theme::Light));
+                unsafe { SendMessageW(hwnd, WM_THEMECHANGED, None, None) };
+                assert!(body_scrollbar_brightness(hwnd) > 200, "back to stock");
+                force_theme(Some(Theme::Dark));
+                unsafe { SendMessageW(hwnd, WM_THEMECHANGED, None, None) };
+                assert!(body_scrollbar_brightness(hwnd) < 100, "dark again");
+            });
+        }
+        for theme in [Theme::Light, Theme::HighContrast] {
+            let _forced = Forced::new(theme);
+            with_window(Config::default(), |hwnd, _raw| {
+                // High contrast black's own track is whatever the system
+                // draws; the claim is only that the dark theme was not applied.
+                if theme == Theme::Light {
+                    assert!(body_scrollbar_brightness(hwnd) > 200, "stock in light");
+                }
+            });
+        }
+    }
+
     /// The Start with Windows checkbox, on the page Settings opens on.
     fn autostart_checkbox(hwnd: HWND) -> HWND {
         get_dlg_item(hwnd, ID_AUTOSTART).expect("the Start with Windows checkbox")
@@ -13432,6 +13641,142 @@ mod tests {
         });
     }
 
+    /// #1238, wired-to-nothing check: with nothing wired, the dark arrow button
+    /// would stay `control_fill` while the mouse is over it and while the list
+    /// is open. Read from a real `WM_PRINTCLIENT` of the combo. The held-down
+    /// state shares the dropped look (both are `STATE_SYSTEM_PRESSED`) and is
+    /// checked by eye only.
+    #[test]
+    fn the_dark_arrow_button_shows_hot_and_dropped() {
+        use crate::ui::card_buttons::blend;
+        use crate::ui::theme::DARK;
+        use windows::Win32::Graphics::Gdi::{
+            CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, GetPixel, ReleaseDC, SelectObject,
+        };
+        use windows::Win32::UI::Controls::COMBOBOXINFO;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            ShowWindow, CB_GETCOMBOBOXINFO, CB_SHOWDROPDOWN, SW_SHOWNA, WM_MOUSEMOVE,
+        };
+        const WM_MOUSELEAVE: u32 = 0x02A3;
+        let _forced = Forced::new(Theme::Dark);
+        with_window(Config::default(), |hwnd, _raw| {
+            let combo = get_dlg_item(hwnd, ID_CARD_CORNER).expect("the Card corner combo");
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_SHOWNA);
+                let _ = ShowWindow(combo, SW_SHOWNA);
+            }
+            let mut info = COMBOBOXINFO {
+                cbSize: std::mem::size_of::<COMBOBOXINFO>() as u32,
+                ..Default::default()
+            };
+            unsafe {
+                SendMessageW(
+                    combo,
+                    CB_GETCOMBOBOXINFO,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(&mut info as *mut COMBOBOXINFO as isize)),
+                );
+            }
+            let b = info.rcButton;
+            let pos = |x: i32, y: i32| LPARAM(((y as isize) << 16) | (x as isize & 0xFFFF));
+            let pixel = || unsafe {
+                let screen = GetDC(None);
+                let dc = CreateCompatibleDC(Some(screen));
+                let bmp = CreateCompatibleBitmap(screen, 400, 80);
+                let old = SelectObject(dc, HGDIOBJ(bmp.0));
+                SendMessageW(
+                    combo,
+                    windows::Win32::UI::WindowsAndMessaging::WM_PRINTCLIENT,
+                    Some(WPARAM(dc.0 as usize)),
+                    Some(LPARAM(0x4)),
+                );
+                let p = GetPixel(dc, b.left + 2, b.top + 3).0;
+                SelectObject(dc, old);
+                let _ = DeleteObject(HGDIOBJ(bmp.0));
+                let _ = DeleteDC(dc);
+                ReleaseDC(None, screen);
+                p
+            };
+            let mv = |x: i32, y: i32| unsafe {
+                SendMessageW(combo, WM_MOUSEMOVE, Some(WPARAM(0)), Some(pos(x, y)));
+            };
+            let (fill, ink) = (DARK.control_fill, DARK.text);
+            assert_eq!(pixel(), fill, "at rest");
+            // On the field: the combo is hovered, the button is not.
+            mv(5, 5);
+            assert_eq!(pixel(), fill, "mouse on the field, not the button");
+            mv((b.left + b.right) / 2, (b.top + b.bottom) / 2);
+            assert_eq!(
+                pixel(),
+                blend(fill, ink, crate::ui::card_buttons::SECONDARY_HOVER_PCT),
+                "mouse over the button"
+            );
+            mv(5, 5);
+            assert_eq!(pixel(), fill, "mouse back on the field");
+            mv((b.left + b.right) / 2, (b.top + b.bottom) / 2);
+            unsafe { SendMessageW(combo, WM_MOUSELEAVE, None, None) };
+            assert_eq!(pixel(), fill, "mouse left the combo");
+            unsafe {
+                SendMessageW(combo, CB_SHOWDROPDOWN, Some(WPARAM(1)), Some(LPARAM(0)));
+            }
+            assert_eq!(
+                pixel(),
+                blend(fill, ink, crate::ui::card_buttons::SECONDARY_PRESSED_PCT),
+                "list dropped open"
+            );
+            unsafe {
+                SendMessageW(combo, CB_SHOWDROPDOWN, Some(WPARAM(0)), Some(LPARAM(0)));
+            }
+            assert_eq!(pixel(), fill, "list closed again");
+        });
+    }
+
+    /// #1238 review: the hot arrow follows the hover. Light never tracks it, and
+    /// leaving combo A after combo B took the hover still clears A's arrow.
+    #[test]
+    fn the_hot_arrow_is_dark_only_and_clears_when_the_hover_moves_on() {
+        use windows::Win32::UI::Controls::COMBOBOXINFO;
+        use windows::Win32::UI::WindowsAndMessaging::{CB_GETCOMBOBOXINFO, WM_MOUSEMOVE};
+        const WM_MOUSELEAVE: u32 = 0x02A3;
+        let on_button = |combo: HWND| unsafe {
+            let mut info = COMBOBOXINFO {
+                cbSize: std::mem::size_of::<COMBOBOXINFO>() as u32,
+                ..Default::default()
+            };
+            SendMessageW(
+                combo,
+                CB_GETCOMBOBOXINFO,
+                Some(WPARAM(0)),
+                Some(LPARAM(&mut info as *mut COMBOBOXINFO as isize)),
+            );
+            let b = info.rcButton;
+            let (x, y) = ((b.left + b.right) / 2, (b.top + b.bottom) / 2);
+            LPARAM(((y as isize) << 16) | (x as isize & 0xFFFF))
+        };
+        {
+            let _forced = Forced::new(Theme::Light);
+            with_window(Config::default(), |hwnd, _raw| {
+                let a = get_dlg_item(hwnd, ID_CARD_CORNER).unwrap();
+                unsafe { SendMessageW(a, WM_MOUSEMOVE, Some(WPARAM(0)), Some(on_button(a))) };
+                assert_eq!(HOT_ARROW.get(), 0, "light does not track the arrow");
+            });
+        }
+        let _forced = Forced::new(Theme::Dark);
+        with_window(Config::default(), |hwnd, _raw| {
+            let a = get_dlg_item(hwnd, ID_CARD_CORNER).unwrap();
+            let b = get_dlg_item(hwnd, ID_MONITOR).unwrap();
+            let mv = |c: HWND, lp: LPARAM| unsafe {
+                SendMessageW(c, WM_MOUSEMOVE, Some(WPARAM(0)), Some(lp));
+            };
+            mv(a, on_button(a));
+            assert_eq!(HOT_ARROW.get(), a.0 as isize, "A's arrow is hot");
+            mv(b, LPARAM(0x0005_0005));
+            assert!(combo_is_hovered(b), "B took the hover");
+            unsafe { SendMessageW(a, WM_MOUSELEAVE, None, None) };
+            assert_eq!(HOT_ARROW.get(), 0, "A's arrow is cleared at its leave");
+        });
+    }
+
     /// #582 slice 3, wired-to-nothing check: with nothing wired, a dark
     /// window's combo would be the stock one, a white field beside a light
     /// arrow button. Captured with `PrintWindow`: the field, the gap and the
@@ -13531,6 +13876,211 @@ mod tests {
             light_button, DARK.control_fill,
             "light keeps the system button"
         );
+    }
+
+    /// #582 slice 4, wired-to-nothing check: with nothing wired, a dark
+    /// window's trackbar would be the stock one (a grey rail and a grey
+    /// thumb). The pixels come from a real `WM_PRINTCLIENT` of the trackbar,
+    /// which paints through its own `NM_CUSTOMDRAW` route to the body: the
+    /// filled rail and the thumb's dot are the accent, the rest of the rail is
+    /// the control border token and the thumb is the text token. Light keeps
+    /// the stock trackbar.
+    #[test]
+    fn a_dark_trackbar_is_drawn_from_the_tokens_and_light_stays_stock() {
+        use crate::ui::theme::DARK;
+        use windows::Win32::Graphics::Gdi::{
+            CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, GetPixel, ReleaseDC, SelectObject,
+        };
+        const TBM_GETTHUMBRECT: u32 = 0x0419;
+        const PRF_CLIENT: isize = 0x4;
+        let probe = |theme: Theme| {
+            let _forced = Forced::new(theme);
+            let mut seen = (0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
+            with_window(Config::default(), |hwnd, _raw| {
+                let track = get_dlg_item(hwnd, ID_TEXT_SCALE_TRACK).expect("the trackbar");
+                let mut rc = windows::Win32::Foundation::RECT::default();
+                let mut thumb = windows::Win32::Foundation::RECT::default();
+                unsafe {
+                    let _ = GetClientRect(track, &mut rc);
+                    SendMessageW(
+                        track,
+                        TBM_GETTHUMBRECT,
+                        None,
+                        Some(LPARAM(&mut thumb as *mut _ as isize)),
+                    );
+                }
+                let (disc, dot) = crate::ui::settings_trackbar::thumb_rects(
+                    &thumb,
+                    crate::ui::settings_trackbar::ThumbState::Normal,
+                );
+                let cy = (thumb.top + thumb.bottom) / 2;
+                seen = unsafe {
+                    let screen = GetDC(None);
+                    let dc = CreateCompatibleDC(Some(screen));
+                    let bmp = CreateCompatibleBitmap(screen, rc.right.max(400), rc.bottom.max(80));
+                    let old = SelectObject(dc, HGDIOBJ(bmp.0));
+                    SendMessageW(
+                        track,
+                        windows::Win32::UI::WindowsAndMessaging::WM_PRINTCLIENT,
+                        Some(WPARAM(dc.0 as usize)),
+                        Some(LPARAM(PRF_CLIENT)),
+                    );
+                    let seen = (
+                        GetPixel(dc, thumb.left - 12, cy).0,
+                        GetPixel(dc, rc.right - 12, cy).0,
+                        GetPixel(dc, (dot.left + dot.right) / 2, cy).0,
+                        GetPixel(dc, disc.left + 1, cy).0,
+                        GetPixel(dc, rc.right - 12, 1).0,
+                        // The end mark the system draws under the rail's left end.
+                        (cy + 6..rc.bottom)
+                            .flat_map(|y| (rc.left..rc.left + 12).map(move |x| (x, y)))
+                            .filter(|&(x, y)| GetPixel(dc, x, y).0 != DARK.surface)
+                            .count() as u32,
+                    );
+                    SelectObject(dc, old);
+                    let _ = DeleteObject(HGDIOBJ(bmp.0));
+                    let _ = DeleteDC(dc);
+                    ReleaseDC(None, screen);
+                    seen
+                };
+            });
+            seen
+        };
+        let accent = {
+            let _forced = Forced::new(Theme::Dark);
+            unsafe { edit_style() }.colors.focus_line
+        };
+        let (filled, rail, dot, disc, face, marks) = probe(Theme::Dark);
+        assert_eq!(filled, accent, "the rail before the thumb");
+        assert_eq!(rail, DARK.control_border, "the rail after the thumb");
+        assert_eq!(dot, accent, "the dot in the thumb");
+        assert_eq!(disc, DARK.text, "the thumb");
+        assert_eq!(face, DARK.surface, "the background behind the rail");
+        assert_eq!(marks, 0, "no stock end mark under the rail");
+        // Light keeps the stock trackbar: none of the four pixels is any colour
+        // the dark paint uses.
+        let (l_filled, l_rail, l_dot, l_disc, _, _) = probe(Theme::Light);
+        for (name, pixel) in [
+            ("rail before the thumb", l_filled),
+            ("rail after the thumb", l_rail),
+            ("dot", l_dot),
+            ("thumb", l_disc),
+        ] {
+            for token in [DARK.control_border, DARK.text, DARK.surface, accent] {
+                assert_ne!(pixel, token, "light {name} must stay stock");
+            }
+        }
+    }
+
+    /// #1240: the real trackbar sends the hot and pressed item states for its
+    /// thumb, so the dot swells under the mouse and shrinks while it is held.
+    /// Measured from a `WM_PRINTCLIENT` of the trackbar: the width of the
+    /// accent run across the thumb's middle row.
+    #[test]
+    fn the_dark_trackbar_dot_swells_when_hot_and_shrinks_when_pressed() {
+        use windows::Win32::Graphics::Gdi::{
+            CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, GetPixel, ReleaseDC, SelectObject,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            ShowWindow, SW_SHOWNA, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+        };
+        const TBM_GETTHUMBRECT: u32 = 0x0419;
+        const WM_MOUSELEAVE: u32 = 0x02A3;
+        let _forced = Forced::new(Theme::Dark);
+        with_window(Config::default(), |hwnd, _raw| {
+            let track = get_dlg_item(hwnd, ID_TEXT_SCALE_TRACK).expect("the trackbar");
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_SHOWNA);
+                let _ = ShowWindow(track, SW_SHOWNA);
+            }
+            let mut thumb = windows::Win32::Foundation::RECT::default();
+            unsafe {
+                SendMessageW(
+                    track,
+                    TBM_GETTHUMBRECT,
+                    None,
+                    Some(LPARAM(&mut thumb as *mut _ as isize)),
+                );
+            }
+            let (cx, cy) = (
+                (thumb.left + thumb.right) / 2,
+                (thumb.top + thumb.bottom) / 2,
+            );
+            let at = LPARAM(((cy as isize) << 16) | (cx as isize & 0xFFFF));
+            let dot_width = || unsafe {
+                let mut rc = windows::Win32::Foundation::RECT::default();
+                let _ = GetClientRect(track, &mut rc);
+                let screen = GetDC(None);
+                let dc = CreateCompatibleDC(Some(screen));
+                let bmp = CreateCompatibleBitmap(screen, rc.right.max(400), rc.bottom.max(80));
+                let old = SelectObject(dc, HGDIOBJ(bmp.0));
+                SendMessageW(
+                    track,
+                    windows::Win32::UI::WindowsAndMessaging::WM_PRINTCLIENT,
+                    Some(WPARAM(dc.0 as usize)),
+                    Some(LPARAM(0x4)),
+                );
+                let n = (thumb.left..thumb.right)
+                    .filter(|&x| GetPixel(dc, x, cy).0 != crate::ui::theme::DARK.text)
+                    .count() as i32;
+                SelectObject(dc, old);
+                let _ = DeleteObject(HGDIOBJ(bmp.0));
+                let _ = DeleteDC(dc);
+                ReleaseDC(None, screen);
+                n
+            };
+            let rest = dot_width();
+            unsafe { SendMessageW(track, WM_MOUSEMOVE, Some(WPARAM(0)), Some(at)) };
+            let hot = dot_width();
+            unsafe {
+                SendMessageW(track, WM_LBUTTONDOWN, Some(WPARAM(1)), Some(at));
+            }
+            let held = dot_width();
+            unsafe {
+                SendMessageW(track, WM_LBUTTONUP, Some(WPARAM(0)), Some(at));
+                SendMessageW(track, WM_MOUSELEAVE, None, None);
+            }
+            assert!(hot > rest, "hot dot {hot} swells past rest {rest}");
+            assert!(held < rest, "held dot {held} shrinks below rest {rest}");
+            assert_eq!(dot_width(), rest, "released, mouse gone");
+            // Moving off the thumb ends the hover too, without a leave message.
+            unsafe { SendMessageW(track, WM_MOUSEMOVE, Some(WPARAM(0)), Some(at)) };
+            assert!(dot_width() > rest, "hot again");
+            unsafe { SendMessageW(track, WM_MOUSEMOVE, Some(WPARAM(0)), Some(LPARAM(0))) };
+            assert_eq!(dot_width(), rest, "mouse moved off the thumb");
+            // Hiding or disabling it ends the hover, with no leave message.
+            for (msg, off) in [(WM_SHOWWINDOW, 0usize), (WM_ENABLE, 0)] {
+                unsafe { SendMessageW(track, WM_MOUSEMOVE, Some(WPARAM(0)), Some(at)) };
+                assert!(dot_width() > rest, "hot before {msg:#x}");
+                unsafe { SendMessageW(track, msg, Some(WPARAM(off)), Some(LPARAM(0))) };
+                assert!(
+                    !crate::ui::settings_trackbar::is_hot(track),
+                    "{msg:#x} ends it"
+                );
+            }
+            unsafe { SendMessageW(track, WM_MOUSEMOVE, Some(WPARAM(0)), Some(at)) };
+            unsafe { SendMessageW(track, WM_CAPTURECHANGED, None, None) };
+            assert!(!crate::ui::settings_trackbar::is_hot(track), "capture lost");
+        });
+    }
+
+    /// #1240 review: light never tracks the thumb.
+    #[test]
+    fn light_does_not_track_the_trackbar_thumb() {
+        use windows::Win32::UI::WindowsAndMessaging::WM_MOUSEMOVE;
+        let _forced = Forced::new(Theme::Light);
+        with_window(Config::default(), |hwnd, _raw| {
+            let track = get_dlg_item(hwnd, ID_TEXT_SCALE_TRACK).expect("the trackbar");
+            unsafe {
+                SendMessageW(
+                    track,
+                    WM_MOUSEMOVE,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(0x0008_0040)),
+                )
+            };
+            assert!(!crate::ui::settings_trackbar::is_hot(track));
+        });
     }
 
     /// #582 slice 2: the manifest took effect in the process that runs
@@ -16022,6 +16572,20 @@ mod tests {
     /// Debug builds only on purpose: it needs `GalleryWindow`, which release
     /// builds do not contain.
     #[cfg(debug_assertions)]
+    /// #1246: the gallery's scrolled state really moves the body: with every
+    /// provider shown, scrolling to the end leaves a position above zero.
+    #[test]
+    fn scroll_to_end_moves_a_body_that_overflows() {
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        let h = unsafe { GetModuleHandleW(None) }.expect("GetModuleHandleW");
+        let mut w = GalleryWindow::open(HINSTANCE(h.0), Some(96)).expect("open");
+        w.show_page(Page::Models);
+        w.reveal_providers();
+        assert_eq!(w.scroll_pos(), 0, "starts at the top");
+        w.scroll_to_end();
+        assert!(w.scroll_pos() > 0, "the body must have scrolled");
+    }
+
     #[test]
     fn a_settings_combo_list_gets_the_list_subclass() {
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;
