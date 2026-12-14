@@ -1148,6 +1148,9 @@ struct App {
     /// The course Advanced academic is rating against, shown in the tray's
     /// "until" line. Empty for Basic and for no course. Cleared with the mode.
     academic_course: String,
+    /// The ticks that came with the course prompt's Enter, held for
+    /// [`App::academic_course_chosen`] (which the shared palette dispatch calls).
+    academic_options_chosen: Option<palette_model::AcademicOptions>,
     /// Issue #112: the `(slot, chord)` last warned about by
     /// `hotkey_conflicts::decide`, so capturing the SAME conflicting chord
     /// twice in a row applies it instead of warning forever. `None` after a
@@ -1490,6 +1493,7 @@ pub fn run() -> Result<()> {
         pause: PauseState::Running,
         academic: AcademicState::Off,
         academic_course: String::new(),
+        academic_options_chosen: None,
         pending_conflict: None,
         pending_preview: None,
         pending_preview_generation: 0,
@@ -7724,6 +7728,9 @@ impl App {
             true,
             palette_model::ACADEMIC_COURSE_PROMPT.to_string(),
             &last,
+            Some(palette_model::AcademicOptions::from_config(
+                &self.config.academic,
+            )),
         );
     }
 
@@ -7732,11 +7739,17 @@ impl App {
     /// line turns it on with the global rubric.
     fn academic_course_chosen(&mut self, line: &str) {
         let course = academic::course_label(line);
-        if course != self.config.academic.course {
-            let before = self.config.clone();
-            self.config.academic.course = course.clone();
+        let chosen = self.academic_options_chosen.take();
+        let before = self.config.clone();
+        self.config.academic.course = course.clone();
+        if let Some(o) = chosen {
+            self.config.academic.check = o.check;
+            self.config.academic.escalate = o.escalate;
+            self.config.academic.difficulty = o.difficulty;
+        }
+        if self.config.academic != before.academic {
             let mut outcome = crate::config_writer::Outcome::quiet("Course");
-            outcome.fail_headline = "Course: not saved".to_string();
+            outcome.fail_headline = "Advanced options: not saved".to_string();
             outcome.fail_note = "It will work until you quit.".to_string();
             self.persist_diff(&before, outcome);
         }
@@ -8425,15 +8438,12 @@ fn academic_worker(
             let checker =
                 academic::pick_checker_provider(&settings.checker, &primary.provider, &ready)
                     .and_then(|n| side_for(&n));
-            academic::run_advanced(
+            academic::run_advanced_with(
                 &primary,
                 checker.as_ref(),
-                settings
-                    .max_escalations
-                    .min(crate::config::MAX_ACADEMIC_ROUNDS),
+                settings,
                 |p| providers.models_for(p),
                 png,
-                &settings.course,
                 &mut call,
             )
         }
@@ -11848,7 +11858,9 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
             // through the same dispatch table the palette's rows were built
             // from.
             let run = unsafe { *Box::from_raw(lparam.0 as *mut palette_model::PaletteRun) };
+            app.academic_options_chosen = run.options;
             app.dispatch_palette_action(&run.id, &run.line, Trigger::Palette);
+            app.academic_options_chosen = None;
             LRESULT(0)
         }
         WM_APP_FIRST_RUN => {
@@ -15031,6 +15043,7 @@ mod tests {
         let boxed = Box::into_raw(Box::new(crate::ui::palette_model::PaletteRun {
             id: "palette action".to_string(),
             line: "typed line".to_string(),
+            options: None,
         }));
         assert!(super::free_boxed_payload(
             WM_APP_PALETTE_RUN,
@@ -17887,6 +17900,22 @@ mod tests {
             "{chosen}"
         );
 
+        // The ticks travel palette -> run message -> config -> the worker.
+        assert!(
+            chosen.contains("self.academic_options_chosen.take()"),
+            "{chosen}"
+        );
+        assert!(
+            chosen.contains("self.config.academic.check = o.check"),
+            "{chosen}"
+        );
+        let handler = body_between(&src, "        WM_APP_PALETTE_RUN => {", "\n        }\n");
+        assert!(
+            handler.contains("app.academic_options_chosen = run.options"),
+            "{handler}"
+        );
+        assert!(ask.contains("AcademicOptions::from_config("), "{ask}");
+
         let sync = body_between(&src, "    fn sync_academic_tray(", "\n    }\n");
         assert!(sync.contains("academic::until_line_for("), "{sync}");
 
@@ -17895,7 +17924,7 @@ mod tests {
             worker.contains("academic::outcome_difficulty(&other)"),
             "{worker}"
         );
-        assert!(worker.contains("&settings.course"), "{worker}");
+        assert!(worker.contains("run_advanced_with("), "{worker}");
         let start = lf(include_str!("app.rs"));
         assert!(
             start.contains("academic::run_settings(&self.config.academic, &self.academic_course)")

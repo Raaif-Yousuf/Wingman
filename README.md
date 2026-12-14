@@ -418,6 +418,9 @@ which one.
 | `ui.prompt` | see file | the system prompt, edit it to change what it checks |
 | `academic.checker` | `"auto"` | Advanced academic: `"auto"` (the first ready provider that is not the one answering) or a provider name from `providers.order` |
 | `academic.max_escalations` | `1` | Advanced academic: how many times a disagreement may move both models up one step (0 to 3). 0 never does |
+| `academic.check` | `true` | Advanced academic: ask a second provider to check the answer. Set from the tick boxes when you start Advanced |
+| `academic.escalate` | `true` | Advanced academic: try a bigger model when the two disagree. Only matters while `academic.check` is on |
+| `academic.difficulty` | `true` | Advanced academic: rate the problem against your class and show the difficulty badge |
 | `hotkeys.pause` | unset (absent from the file) | optional third chord: toggles Pause until resumed / Resume; no default, learnable from Settings, General, see [Hotkeys](#hotkeys) |
 
 Roughly 1-2 cents and 3-8 seconds per check at the defaults.

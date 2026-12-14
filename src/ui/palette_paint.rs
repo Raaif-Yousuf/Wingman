@@ -16,10 +16,13 @@
 
 use windows::Win32::Foundation::RECT;
 
+use crate::ui::card_buttons::State as ButtonState;
 use crate::ui::palette_model::{Row, MAX_VISIBLE_ROWS};
+use crate::ui::settings_buttons::{check_look, CheckLook, Palette as CheckPalette};
 use crate::ui::theme::{
-    ensure_contrast, SysColors, Theme, Tokens, CONTROL_RADIUS_DP, GLYPH_SEARCH, ICON_BOX_DP,
-    SPACE_MD_DP, SPACE_SM_DP, SPACE_XS_DP, TYPE_CAPTION_LINE_PX,
+    ensure_contrast, SysColors, Theme, Tokens, CHECK_BOX_DP, CHECK_TEXT_GAP_DP, CONTROL_RADIUS_DP,
+    GLYPH_CHECK, GLYPH_SEARCH, ICON_BOX_DP, SPACE_MD_DP, SPACE_SM_DP, SPACE_XS_DP,
+    TYPE_CAPTION_LINE_PX,
 };
 
 pub(super) const WINDOW_WIDTH: i32 = 560;
@@ -107,6 +110,25 @@ pub(super) struct PaletteColors {
     /// The bar on the selected row. `None` in high contrast, where the whole
     /// row is the system highlight and a bar would be a decoration.
     pub(super) bar: Option<u32>,
+    /// The tick boxes of the Advanced academic options, drawn as the Settings
+    /// checkboxes are: `[off, on]` for an enabled row, `[off, on]` for a
+    /// greyed one.
+    pub(super) check: [CheckLook; 2],
+    pub(super) check_disabled: [CheckLook; 2],
+}
+
+fn check_looks(theme: Theme, sys: &SysColors, accent: u32) -> ([CheckLook; 2], [CheckLook; 2]) {
+    let p = CheckPalette::new(theme, sys, accent);
+    (
+        [
+            check_look(ButtonState::Normal, false, &p),
+            check_look(ButtonState::Normal, true, &p),
+        ],
+        [
+            check_look(ButtonState::Disabled, false, &p),
+            check_look(ButtonState::Disabled, true, &p),
+        ],
+    )
 }
 
 /// The palette's colours in `theme`. High contrast uses the system colours
@@ -114,8 +136,11 @@ pub(super) struct PaletteColors {
 pub(super) fn palette_colors(theme: Theme, sys: &SysColors, accent: u32) -> PaletteColors {
     use crate::ui::card_buttons::blend;
     let t = Tokens::for_theme(theme, sys);
+    let (check, check_disabled) = check_looks(theme, sys, accent);
     if theme == Theme::HighContrast {
         return PaletteColors {
+            check,
+            check_disabled,
             background: t.surface,
             box_fill: t.control_fill,
             border: t.border,
@@ -158,6 +183,8 @@ pub(super) fn palette_colors(theme: Theme, sys: &SysColors, accent: u32) -> Pale
         selected_fill: blend(t.surface, t.text, 12),
         selected_text: t.text,
         bar: Some(bar),
+        check,
+        check_disabled,
     }
 }
 
@@ -277,6 +304,25 @@ pub(super) fn row_slot(dpi: u32, pos: i32) -> RECT {
 fn text_slot(dpi: u32, slot: RECT) -> RECT {
     RECT {
         left: slot.left + px(TEXT_INSET_DP, dpi),
+        right: slot.right - px(TEXT_INSET_DP, dpi),
+        ..slot
+    }
+}
+
+/// The tick box of a row whose slot is `slot`: a square at the text edge,
+/// centred top to bottom.
+pub(super) fn check_box_rect(dpi: u32, slot: RECT) -> RECT {
+    let side = px(CHECK_BOX_DP, dpi);
+    let left = slot.left + px(TEXT_INSET_DP, dpi);
+    let top = slot.top + (slot.bottom - slot.top - side) / 2;
+    rect(left, top, left + side, top + side)
+}
+
+/// Where a tick row's label goes: after the box and its gap.
+fn check_label_slot(dpi: u32, slot: RECT) -> RECT {
+    let b = check_box_rect(dpi, slot);
+    RECT {
+        left: b.right + px(CHECK_TEXT_GAP_DP + SPACE_XS_DP, dpi),
         right: slot.right - px(TEXT_INSET_DP, dpi),
         ..slot
     }
@@ -560,7 +606,7 @@ pub(super) fn build_ops(dpi: u32, input: &PaintInput) -> Vec<Op> {
                 color: c.hint,
                 face: Face::Body,
             }),
-            Row::Action { name, .. } => {
+            Row::Action { .. } | Row::Option { .. } => {
                 let fill = row_fill(dpi, pos);
                 let selected = i == input.selected;
                 // The selected row has the strong fill and the bar; a row only
@@ -598,12 +644,60 @@ pub(super) fn build_ops(dpi: u32, input: &PaintInput) -> Vec<Op> {
                         color: bar,
                     });
                 }
-                ops.push(Op::Text {
-                    rect: text_slot(dpi, slot),
-                    text: name.clone(),
-                    color: if selected { c.selected_text } else { c.text },
-                    face: Face::Body,
-                });
+                match row {
+                    Row::Option {
+                        label,
+                        checked,
+                        enabled,
+                        ..
+                    } => {
+                        let looks = if *enabled {
+                            &c.check
+                        } else {
+                            &c.check_disabled
+                        };
+                        let look = looks[usize::from(*checked)];
+                        let b = check_box_rect(dpi, slot);
+                        let r = px(CONTROL_RADIUS_DP, dpi).min(px(4, dpi));
+                        ops.push(Op::FillRound {
+                            rect: b,
+                            radius: r,
+                            color: look.fill,
+                        });
+                        ops.push(Op::StrokeRound {
+                            rect: b,
+                            radius: r,
+                            width: line,
+                            color: look.border,
+                        });
+                        if *checked {
+                            ops.push(Op::Text {
+                                rect: b,
+                                text: GLYPH_CHECK.to_string(),
+                                color: look.glyph,
+                                face: Face::Icon,
+                            });
+                        }
+                        let color = match (*enabled, selected) {
+                            (false, _) => look.label,
+                            (true, true) => c.selected_text,
+                            (true, false) => c.text,
+                        };
+                        ops.push(Op::Text {
+                            rect: check_label_slot(dpi, slot),
+                            text: label.clone(),
+                            color,
+                            face: Face::Body,
+                        });
+                    }
+                    Row::Action { name, .. } => ops.push(Op::Text {
+                        rect: text_slot(dpi, slot),
+                        text: name.clone(),
+                        color: if selected { c.selected_text } else { c.text },
+                        face: Face::Body,
+                    }),
+                    _ => {}
+                }
             }
         }
     }
@@ -733,6 +827,84 @@ mod tests {
                     "dpi {dpi}: room between rows"
                 );
             }
+        }
+    }
+
+    fn tick_rows(checked: bool, enabled: bool) -> Vec<Row> {
+        vec![
+            Row::Option {
+                id: "o".into(),
+                label: "Check it".into(),
+                checked,
+                enabled,
+            },
+            action("Start"),
+        ]
+    }
+
+    #[test]
+    fn a_tick_row_draws_a_16_dp_box_a_tick_only_when_on_and_the_label_after_it() {
+        for dpi in DPIS {
+            let on = ops_for(dpi, &tick_rows(true, true), 0, 1, None);
+            let off = ops_for(dpi, &tick_rows(false, true), 0, 1, None);
+            let tick = |ops: &[Op]| {
+                ops.iter().any(|op| {
+                    matches!(op, Op::Text { text, face: Face::Icon, .. } if *text == GLYPH_CHECK.to_string())
+                })
+            };
+            assert!(tick(&on), "dpi {dpi}");
+            assert!(!tick(&off), "dpi {dpi}");
+            let slot = row_slot(dpi, 0);
+            let b = check_box_rect(dpi, slot);
+            assert_eq!(b.right - b.left, px(CHECK_BOX_DP, dpi), "dpi {dpi}");
+            assert_eq!(b.bottom - b.top, px(CHECK_BOX_DP, dpi), "dpi {dpi}");
+            assert!(b.top >= slot.top && b.bottom <= slot.bottom, "dpi {dpi}");
+            let label = on
+                .iter()
+                .find_map(|op| match op {
+                    Op::Text { rect, text, .. } if text == "Check it" => Some(*rect),
+                    _ => None,
+                })
+                .unwrap();
+            assert!(label.left > b.right, "dpi {dpi}: the label clears the box");
+            // The box is accent filled when on and the face when off.
+            let c = colors(Theme::Dark);
+            let fill = |ops: &[Op]| {
+                ops.iter().find_map(|op| match op {
+                    Op::FillRound { rect, color, .. } if *rect == b => Some(*color),
+                    _ => None,
+                })
+            };
+            assert_eq!(fill(&on), Some(c.check[1].fill));
+            assert_eq!(fill(&off), Some(c.check[0].fill));
+        }
+    }
+
+    #[test]
+    fn a_greyed_tick_row_uses_the_disabled_look_in_every_theme() {
+        for theme in [Theme::Light, Theme::Dark, Theme::HighContrast] {
+            let c = colors(theme);
+            let ops = build_ops(
+                96,
+                &PaintInput {
+                    rows: &tick_rows(false, false),
+                    offset: 0,
+                    selected: 1,
+                    hover: None,
+                    thumb_hot: false,
+                    footer: "",
+                    colors: &c,
+                },
+            );
+            let label = ops.iter().find_map(|op| match op {
+                Op::Text { text, color, .. } if text == "Check it" => Some(*color),
+                _ => None,
+            });
+            assert_eq!(label, Some(c.check_disabled[0].label), "{theme:?}");
+            assert_ne!(
+                c.check_disabled[0].label, c.text,
+                "{theme:?}: greyed reads as greyed"
+            );
         }
     }
 

@@ -735,6 +735,7 @@ pub fn run_basic(
 /// previous round's answer. Every answer round also rates the problem against
 /// `course` (empty: the global rubric); the checker does not rate, so the
 /// rating on the card is the one from the round whose answer it shows.
+#[cfg(test)]
 pub fn run_advanced(
     primary: &Side,
     checker: Option<&Side>,
@@ -742,6 +743,69 @@ pub fn run_advanced(
     models_for: impl Fn(&str) -> Vec<String>,
     image_png: &[u8],
     course: &str,
+    call: impl FnMut(&Side, &Request) -> anyhow::Result<Completion>,
+) -> AcademicOutcome {
+    advanced_loop(
+        primary,
+        checker,
+        max_escalations,
+        models_for,
+        image_png,
+        Some(course),
+        call,
+    )
+}
+
+/// Advanced academic with the user's ticks ([`crate::config::AcademicConfig`]'s
+/// `check`, `escalate` and `difficulty`) applied; `checker` is the provider
+/// picked for the second opinion, used only while `check` is on.
+///
+/// - `check` off: one answer call, no checker call, and the card is a plain
+///   answer ([`AcademicOutcome::Answered`]) since nothing was left out by
+///   accident.
+/// - `escalate` off, or `check` off: no escalation rounds.
+/// - `difficulty` off: the Basic answer request, so no rating and no badge.
+///
+/// All three off makes the one call [`run_basic`] makes.
+pub fn run_advanced_with(
+    primary: &Side,
+    checker: Option<&Side>,
+    settings: &crate::config::AcademicConfig,
+    models_for: impl Fn(&str) -> Vec<String>,
+    image_png: &[u8],
+    mut call: impl FnMut(&Side, &Request) -> anyhow::Result<Completion>,
+) -> AcademicOutcome {
+    let rate = settings.difficulty.then_some(settings.course.as_str());
+    if !settings.check {
+        return match ask_answer(primary, image_png, rate, &mut call) {
+            Ok(answer) => AcademicOutcome::Answered {
+                answer,
+                by: primary.clone(),
+            },
+            Err(e) => AcademicOutcome::Failed {
+                reason: reason_of(&e),
+            },
+        };
+    }
+    let rounds = if settings.escalate {
+        settings
+            .max_escalations
+            .min(crate::config::MAX_ACADEMIC_ROUNDS)
+    } else {
+        0
+    };
+    advanced_loop(primary, checker, rounds, models_for, image_png, rate, call)
+}
+
+/// The loop behind [`run_advanced`] and [`run_advanced_with`]; `rate` is the
+/// course to rate against, or `None` for no rating.
+fn advanced_loop(
+    primary: &Side,
+    checker: Option<&Side>,
+    max_escalations: u32,
+    models_for: impl Fn(&str) -> Vec<String>,
+    image_png: &[u8],
+    rate: Option<&str>,
     mut call: impl FnMut(&Side, &Request) -> anyhow::Result<Completion>,
 ) -> AcademicOutcome {
     let mut primary = primary.clone();
@@ -749,7 +813,7 @@ pub fn run_advanced(
     let mut previous: Option<(Answer, Side)> = None;
     let mut round = 0u32;
     loop {
-        let answer = match ask_answer(&primary, image_png, Some(course), &mut call) {
+        let answer = match ask_answer(&primary, image_png, rate, &mut call) {
             Ok(a) => a,
             Err(e) => {
                 return match previous {
@@ -1741,6 +1805,107 @@ mod tests {
             assert!(!h.contains('\u{2014}') && !d.contains('\u{2014}'), "{o:?}");
         }
         assert!(!ENDED_CARD_TEXT.contains('\u{2014}'));
+    }
+
+    // -- Advanced options (check, escalate, difficulty) ----------------------
+
+    fn opts(check: bool, escalate: bool, difficulty: bool) -> crate::config::AcademicConfig {
+        crate::config::AcademicConfig {
+            check,
+            escalate,
+            difficulty,
+            max_escalations: 2,
+            course: "2000 level history".into(),
+            ..Default::default()
+        }
+    }
+
+    /// (calls made as (is_check, asked_for_a_rating), outcome) for `settings`
+    /// when the checker always disagrees, so escalation would run if allowed.
+    fn run_with(settings: &crate::config::AcademicConfig) -> (AcademicOutcome, Vec<(bool, bool)>) {
+        let log = RefCell::new(Vec::new());
+        let out = run_advanced_with(
+            &primary(),
+            Some(&second()),
+            settings,
+            models_for,
+            b"png",
+            |_, r| {
+                let props = &r.schema.as_ref().unwrap()["properties"];
+                let chk = props.get("agrees").is_some();
+                log.borrow_mut()
+                    .push((chk, props.get("difficulty").is_some()));
+                Ok(completion(&if chk {
+                    check_json(false, "5")
+                } else {
+                    answer_json("4")
+                }))
+            },
+        );
+        (out, log.into_inner())
+    }
+
+    #[test]
+    fn every_combination_of_ticks_makes_the_calls_it_names() {
+        for check in [false, true] {
+            for escalate in [false, true] {
+                for difficulty in [false, true] {
+                    let (out, log) = run_with(&opts(check, escalate, difficulty));
+                    let answers = log.iter().filter(|(c, _)| !c).count();
+                    let checks = log.iter().filter(|(c, _)| *c).count();
+                    let tag = format!("check {check} escalate {escalate} difficulty {difficulty}");
+                    if check {
+                        // The checker always disagrees: one round, plus two
+                        // more only when escalation is allowed.
+                        let rounds = if escalate { 3 } else { 1 };
+                        assert_eq!((answers, checks), (rounds, rounds), "{tag}");
+                    } else {
+                        assert_eq!((answers, checks), (1, 0), "{tag}");
+                        assert!(matches!(out, AcademicOutcome::Answered { .. }), "{tag}");
+                    }
+                    for (is_check, rated) in &log {
+                        assert_eq!(*rated, difficulty && !is_check, "{tag}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn with_everything_ticked_the_run_is_the_plain_advanced_run() {
+        let (out, log) = run_with(&opts(true, true, true));
+        assert_eq!(log.len(), 6);
+        assert!(matches!(out, AcademicOutcome::Disagreed { .. }));
+        assert!(log[0] == (false, true));
+    }
+
+    #[test]
+    fn with_everything_unticked_advanced_makes_basics_one_call() {
+        let (out, log) = run_with(&opts(false, false, false));
+        assert_eq!(log, vec![(false, false)]);
+        let basic = run_basic(&primary(), b"png", |_, _| Ok(completion(&answer_json("4"))));
+        assert_eq!(card_text(&out), card_text(&basic));
+        assert_eq!(outcome_difficulty(&out), None);
+    }
+
+    #[test]
+    fn unticking_the_check_leaves_no_second_provider_card_text() {
+        let (out, _) = run_with(&opts(false, true, true));
+        let (_, detail) = card_text(&out);
+        assert!(!detail.contains("not checked"), "{detail}");
+    }
+
+    #[test]
+    fn a_failed_answer_without_the_check_is_a_failure_card() {
+        let out = run_advanced_with(
+            &primary(),
+            Some(&second()),
+            &opts(false, true, true),
+            models_for,
+            b"png",
+            |_, _| Err(anyhow::anyhow!("boom")),
+        );
+        assert!(matches!(out, AcademicOutcome::Failed { .. }));
     }
 
     // -- course difficulty (Advanced only) -----------------------------------
