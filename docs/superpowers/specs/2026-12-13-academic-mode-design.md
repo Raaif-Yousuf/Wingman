@@ -207,3 +207,33 @@ the user's class rather than the global rubric.
 - **Card.** The badge renders exactly as it does for Check my work today; the
   tray "On until" line also names the course ("Advanced, 2000 level history,
   until 3:42 PM").
+
+## Advanced options
+
+Owner request 2026-12-14: the class prompt also lists what Advanced turns on,
+each with a tick box, all ticked by default, so the user can drop any of them
+before starting.
+
+- **What Advanced adds over Basic.** Three things, one tick each, in this order
+  under the class line:
+  1. "Check the answer with a second provider" (the checker call).
+  2. "Try a bigger model when they disagree" (escalation rounds).
+  3. "Show a difficulty badge for this class" (the course rating and badge).
+- **Dependency.** Escalation only follows a check. With 1 unticked, row 2 is
+  shown greyed and unticked, cannot be selected or toggled, and has no effect.
+  Its stored choice is kept, so ticking 1 again brings it back as it was.
+- **Kept.** `[academic]` gains `check`, `escalate` and `difficulty`, all `true`
+  by default; a config without them behaves as Advanced does today. They are
+  saved when Start is pressed, like `course`. Settings is not changed.
+- **Effect on a run.** No `check`: no checker call, the card is the unchecked
+  answer. No `escalate` (or no `check`): `max_escalations` is 0 for the run.
+  No `difficulty`: the answer request is the Basic one (no rating field, no
+  rubric), so no badge shows; the class line is then optional and may be empty.
+  All three unticked: Advanced makes exactly the one call Basic makes.
+- **Keys.** The class field keeps typing. Up and Down, or Tab and Shift+Tab,
+  move between the tick rows and the Start row. Space on a tick row toggles it
+  (on the Start row it types a space). Enter starts from anywhere, Esc cancels.
+  A click on a tick row toggles it; a click on the Start row starts.
+- **Look.** The rows use the palette row look. The box is the Settings
+  checkbox (16 dp, accent fill and a tick when on, a control-border outline
+  when off, system colours in high contrast), a greyed one when disabled.
