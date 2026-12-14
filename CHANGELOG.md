@@ -7,6 +7,14 @@ tagged release.
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-14
+
+### Fixes and polish
+
+- The working card ("Asking ...", "Still working.") now goes away when you
+  click somewhere else. The request keeps going, and its answer still shows
+  when it arrives.
+
 ## [0.4.0] - 2026-12-13
 
 Changes since 0.3.0, grouped by what you notice. The release page has the
