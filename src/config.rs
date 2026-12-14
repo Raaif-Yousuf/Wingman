@@ -946,6 +946,13 @@ pub struct AcademicConfig {
     /// Plain text, no secret. Asked each time Advanced is turned on, with the
     /// last answer prefilled. Empty rates against the global scale.
     pub course: String,
+    /// Advanced option: ask a second provider to check the answer.
+    pub check: bool,
+    /// Advanced option: try a bigger model when the check disagrees. Only
+    /// has an effect while `check` is on; its own value is kept either way.
+    pub escalate: bool,
+    /// Advanced option: rate the problem against `course` and show the badge.
+    pub difficulty: bool,
 }
 
 /// The most extra rounds Advanced academic may run (Settings accepts 0 to this).
@@ -957,6 +964,9 @@ impl Default for AcademicConfig {
             checker: "auto".to_string(),
             max_escalations: 1,
             course: String::new(),
+            check: true,
+            escalate: true,
+            difficulty: true,
         }
     }
 }
@@ -2799,6 +2809,22 @@ mod tests {
         assert_eq!(cfg.academic.checker, "auto");
         let back: Config = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
         assert_eq!(back.academic.course, "2000 level history");
+    }
+
+    #[test]
+    fn academic_options_default_on_and_round_trip() {
+        let d = Config::default().academic;
+        assert!(d.check && d.escalate && d.difficulty);
+        // A config written before the options existed keeps them all on.
+        let old: Config =
+            toml::from_str("[academic]\ncourse = \"x\"\nmax_escalations = 2\n").unwrap();
+        assert!(old.academic.check && old.academic.escalate && old.academic.difficulty);
+        let cfg: Config =
+            toml::from_str("[academic]\ncheck = false\nescalate = true\ndifficulty = false\n")
+                .unwrap();
+        assert!(!cfg.academic.check && cfg.academic.escalate && !cfg.academic.difficulty);
+        let back: Config = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(back.academic, cfg.academic);
     }
 
     // -- overlay.* (issue #809) ----------------------------------------------

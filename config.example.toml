@@ -123,6 +123,9 @@ capturable = false
 checker = "auto"
 max_escalations = 1
 course = ""
+check = true
+escalate = true
+difficulty = true
 
 [forms]
 require_tick_for = "sensitive"

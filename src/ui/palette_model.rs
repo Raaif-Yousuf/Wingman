@@ -91,6 +91,14 @@ pub enum Row {
         name: String,
         score: i32,
     },
+    /// A tick box row (the Advanced academic options). `enabled` false is
+    /// shown greyed and cannot be selected or toggled.
+    Option {
+        id: String,
+        label: String,
+        checked: bool,
+        enabled: bool,
+    },
 }
 
 /// The tray-only "Calculate selection" utility's palette id. Not a built-in
@@ -109,7 +117,85 @@ pub const ACADEMIC_COURSE_ACTION_ID: &str = "academic-course";
 
 /// The footer the course prompt shows. No em dash (rule 11).
 pub const ACADEMIC_COURSE_PROMPT: &str =
-    "What class is this for? For example 2000 level history. Enter starts, Esc cancels.";
+    "What class is this for? For example 2000 level history. Space ticks, Enter starts, Esc cancels.";
+
+/// The tick rows' ids and labels, in order. No em dash (rule 11).
+pub const OPTION_CHECK_ID: &str = "option-check";
+pub const OPTION_ESCALATE_ID: &str = "option-escalate";
+pub const OPTION_DIFFICULTY_ID: &str = "option-difficulty";
+pub const OPTION_CHECK_LABEL: &str = "Check the answer with a second provider";
+pub const OPTION_ESCALATE_LABEL: &str = "Try a bigger model when they disagree";
+pub const OPTION_DIFFICULTY_LABEL: &str = "Show a difficulty badge for this class";
+/// The course prompt's Start row.
+pub const ACADEMIC_COURSE_START_NAME: &str = "Start Advanced academic for this class";
+
+/// What the user ticked on the course prompt: the three things Advanced turns
+/// on. `escalate` is kept as chosen even while `check` is off (it is then
+/// greyed and has no effect); [`AcademicOptions::escalates`] is the effective
+/// value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AcademicOptions {
+    pub check: bool,
+    pub escalate: bool,
+    pub difficulty: bool,
+}
+
+impl AcademicOptions {
+    pub fn from_config(c: &crate::config::AcademicConfig) -> Self {
+        Self {
+            check: c.check,
+            escalate: c.escalate,
+            difficulty: c.difficulty,
+        }
+    }
+
+    /// Escalation is possible only after a check.
+    pub fn escalates(&self) -> bool {
+        self.check && self.escalate
+    }
+
+    /// Flips the tick named `id`. A greyed or unknown row changes nothing.
+    /// Returns whether anything changed.
+    pub fn toggle(&mut self, id: &str) -> bool {
+        match id {
+            OPTION_CHECK_ID => self.check = !self.check,
+            OPTION_ESCALATE_ID if self.check => self.escalate = !self.escalate,
+            OPTION_DIFFICULTY_ID => self.difficulty = !self.difficulty,
+            _ => return false,
+        }
+        true
+    }
+}
+
+/// The course prompt's rows: the three ticks, then the Start row.
+pub fn course_rows(o: &AcademicOptions) -> Vec<Row> {
+    let tick = |id: &str, label: &str, checked: bool, enabled: bool| Row::Option {
+        id: id.to_string(),
+        label: label.to_string(),
+        checked,
+        enabled,
+    };
+    vec![
+        tick(OPTION_CHECK_ID, OPTION_CHECK_LABEL, o.check, true),
+        tick(
+            OPTION_ESCALATE_ID,
+            OPTION_ESCALATE_LABEL,
+            o.escalates(),
+            o.check,
+        ),
+        tick(
+            OPTION_DIFFICULTY_ID,
+            OPTION_DIFFICULTY_LABEL,
+            o.difficulty,
+            true,
+        ),
+        Row::Action {
+            id: ACADEMIC_COURSE_ACTION_ID.to_string(),
+            name: ACADEMIC_COURSE_START_NAME.to_string(),
+            score: 0,
+        },
+    ]
+}
 
 /// The empty query box's placeholder for the course prompt only.
 pub const ACADEMIC_COURSE_CUE: &str = "What class is this for? e.g. 2000 level history";
@@ -118,7 +204,7 @@ pub const ACADEMIC_COURSE_CUE: &str = "What class is this for? e.g. 2000 level h
 pub fn academic_course_catalogue() -> Vec<PaletteAction> {
     vec![PaletteAction {
         id: ACADEMIC_COURSE_ACTION_ID.to_string(),
-        name: "Start Advanced academic for this class".to_string(),
+        name: ACADEMIC_COURSE_START_NAME.to_string(),
         group: None,
         requires_model: false,
         effect: Effect::None,
@@ -343,6 +429,15 @@ pub enum PaletteKey {
     Escape,
 }
 
+/// What Tab means in the palette: Down, and Shift+Tab is Up.
+pub fn palette_key_for_tab(shift: bool) -> PaletteKey {
+    if shift {
+        PaletteKey::Up
+    } else {
+        PaletteKey::Down
+    }
+}
+
 /// Maps a raw virtual-key code to the palette command it means, or `None`
 /// for anything the palette does not handle as a command (ordinary typing
 /// keys fall through to the edit control unchanged).
@@ -461,7 +556,7 @@ pub struct PaletteState {
 }
 
 fn is_selectable(row: &Row) -> bool {
-    matches!(row, Row::Action { .. })
+    matches!(row, Row::Action { .. } | Row::Option { enabled: true, .. })
 }
 
 impl PaletteState {
@@ -524,6 +619,45 @@ impl PaletteState {
         );
     }
 
+    /// The course prompt's state: the tick rows and the Start row, with the
+    /// Start row selected so Enter starts at once.
+    pub fn for_course(o: &AcademicOptions) -> Self {
+        let rows = course_rows(o);
+        let selected = rows.len() - 1;
+        Self {
+            rows,
+            selected,
+            offset: 0,
+        }
+    }
+
+    /// The selected row's tick id, when it is a tick row.
+    pub fn selected_option_id(&self) -> Option<&str> {
+        match self.rows.get(self.selected) {
+            Some(Row::Option { id, .. }) => Some(id.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Space: flips the selected tick row in `o` and rebuilds the rows with
+    /// the selection kept. `false` (and nothing changes) when the selected row
+    /// is not a tick row, so Space then types a space.
+    pub fn toggle_selected(&mut self, o: &mut AcademicOptions) -> bool {
+        let Some(id) = self.selected_option_id().map(str::to_string) else {
+            return false;
+        };
+        self.toggle_option(&id, o)
+    }
+
+    /// A click on the tick row `id` (also what Space does for the selected one).
+    pub fn toggle_option(&mut self, id: &str, o: &mut AcademicOptions) -> bool {
+        if !o.toggle(id) {
+            return false;
+        }
+        self.rows = course_rows(o);
+        true
+    }
+
     pub fn selected_action_id(&self) -> Option<&str> {
         match self.rows.get(self.selected) {
             Some(Row::Action { id, .. }) => Some(id.as_str()),
@@ -539,6 +673,8 @@ impl PaletteState {
 pub struct PaletteRun {
     pub id: String,
     pub line: String,
+    /// The ticks, from the Advanced academic course prompt only.
+    pub options: Option<AcademicOptions>,
 }
 
 /// What handling a key should cause the caller (the Win32 layer) to do.
@@ -580,6 +716,11 @@ pub fn handle_key(state: &mut PaletteState, key: PaletteKey) -> PaletteOutcome {
         }
         PaletteKey::Enter => match state.selected_action_id() {
             Some(id) => PaletteOutcome::Run(id.to_string()),
+            // Enter on a tick row starts too (the Start row is the only thing
+            // the course prompt runs).
+            None if state.selected_option_id().is_some() => {
+                PaletteOutcome::Run(ACADEMIC_COURSE_ACTION_ID.to_string())
+            }
             None => PaletteOutcome::None,
         },
         PaletteKey::Escape => PaletteOutcome::Hide,
@@ -1838,6 +1979,126 @@ mod tests {
             handle_key(&mut state, PaletteKey::Enter),
             PaletteOutcome::Run(ACADEMIC_COURSE_ACTION_ID.to_string())
         );
+    }
+
+    fn all_on() -> AcademicOptions {
+        AcademicOptions {
+            check: true,
+            escalate: true,
+            difficulty: true,
+        }
+    }
+
+    fn option_rows(state: &PaletteState) -> Vec<(String, bool, bool)> {
+        state
+            .rows
+            .iter()
+            .filter_map(|r| match r {
+                Row::Option {
+                    id,
+                    checked,
+                    enabled,
+                    ..
+                } => Some((id.clone(), *checked, *enabled)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_course_prompt_lists_three_ticks_all_on_then_the_start_row_selected() {
+        let state = PaletteState::for_course(&all_on());
+        assert_eq!(
+            option_rows(&state),
+            vec![
+                (OPTION_CHECK_ID.to_string(), true, true),
+                (OPTION_ESCALATE_ID.to_string(), true, true),
+                (OPTION_DIFFICULTY_ID.to_string(), true, true),
+            ]
+        );
+        assert_eq!(state.rows.len(), 4);
+        assert_eq!(state.selected_action_id(), Some(ACADEMIC_COURSE_ACTION_ID));
+    }
+
+    #[test]
+    fn unticking_the_check_greys_escalate_but_keeps_its_choice() {
+        let mut o = all_on();
+        let mut state = PaletteState::for_course(&o);
+        assert!(state.toggle_option(OPTION_CHECK_ID, &mut o));
+        assert_eq!(
+            option_rows(&state)[1],
+            (OPTION_ESCALATE_ID.to_string(), false, false)
+        );
+        // Greyed: a click or a key changes nothing, and Up skips it.
+        assert!(!state.toggle_option(OPTION_ESCALATE_ID, &mut o));
+        assert!(o.escalate && !o.escalates());
+        state.selected = 3;
+        state.move_selection(-1);
+        assert_eq!(state.selected, 2, "Up from Start lands on difficulty");
+        state.move_selection(-1);
+        assert_eq!(state.selected, 0, "the greyed row is skipped");
+        // Ticking the check again brings escalate back as it was.
+        assert!(state.toggle_option(OPTION_CHECK_ID, &mut o));
+        assert_eq!(
+            option_rows(&state)[1],
+            (OPTION_ESCALATE_ID.to_string(), true, true)
+        );
+    }
+
+    #[test]
+    fn space_toggles_only_a_selected_tick_row() {
+        let mut o = all_on();
+        let mut state = PaletteState::for_course(&o);
+        // On the Start row Space is just a space in the class line.
+        assert!(!state.toggle_selected(&mut o));
+        assert_eq!(o, all_on());
+        handle_key(&mut state, PaletteKey::Up);
+        assert_eq!(state.selected_option_id(), Some(OPTION_DIFFICULTY_ID));
+        assert!(state.toggle_selected(&mut o));
+        assert!(!o.difficulty);
+        assert_eq!(state.selected_option_id(), Some(OPTION_DIFFICULTY_ID));
+        assert!(state.toggle_selected(&mut o));
+        assert_eq!(o, all_on());
+    }
+
+    #[test]
+    fn enter_on_a_tick_row_starts_and_esc_cancels() {
+        let mut state = PaletteState::for_course(&all_on());
+        handle_key(&mut state, PaletteKey::Up);
+        assert!(state.selected_option_id().is_some());
+        assert_eq!(
+            handle_key(&mut state, PaletteKey::Enter),
+            PaletteOutcome::Run(ACADEMIC_COURSE_ACTION_ID.to_string())
+        );
+        assert_eq!(
+            handle_key(&mut state, PaletteKey::Escape),
+            PaletteOutcome::Hide
+        );
+    }
+
+    #[test]
+    fn tab_is_down_and_shift_tab_is_up() {
+        assert_eq!(palette_key_for_tab(false), PaletteKey::Down);
+        assert_eq!(palette_key_for_tab(true), PaletteKey::Up);
+    }
+
+    #[test]
+    fn the_options_follow_the_config_and_the_labels_are_plain() {
+        let c = crate::config::AcademicConfig {
+            check: false,
+            difficulty: false,
+            ..Default::default()
+        };
+        let o = AcademicOptions::from_config(&c);
+        assert!(!o.check && o.escalate && !o.difficulty && !o.escalates());
+        for t in [
+            OPTION_CHECK_LABEL,
+            OPTION_ESCALATE_LABEL,
+            OPTION_DIFFICULTY_LABEL,
+            ACADEMIC_COURSE_PROMPT,
+        ] {
+            assert!(!t.contains('\u{2014}'), "{t}");
+        }
     }
 
     #[test]

@@ -207,6 +207,15 @@ const QUERY_CUE: &str = "Type to filter";
 /// placeholder drawn into the DC it just painted (`wParam` is the HDC, `lParam`
 /// the edit). `WM_USER` range: private to this window class.
 const WM_PALETTE_DRAW_CUE: u32 = WM_USER + 1;
+/// Sent (not posted) by the edit's subclass on Space: the answer is 1 when the
+/// palette toggled a tick row with it, so the space must not be typed.
+const WM_PALETTE_SPACE: u32 = WM_USER + 2;
+/// A character the edit must drop because its key just did something else
+/// (`TranslateMessage` queues the `WM_CHAR` before the key is dispatched).
+static SWALLOW_CHAR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+const VK_SPACE_KEY: usize = 0x20;
+const VK_TAB_KEY: usize = 0x09;
+const VK_SHIFT_KEY: i32 = 0x10;
 /// `EM_GETMARGINS`: the low word of the result is the left margin.
 const EM_GETMARGINS: u32 = 0x00D4;
 /// #217: rows beyond `crate::ui::palette_model::MAX_VISIBLE_ROWS` are
@@ -306,6 +315,7 @@ impl Palette {
             thumb_hot: false,
             wheel_remainder: 0,
             pressed: None,
+            options: None,
             #[cfg(test)]
             wheel_cursor_for_test: None,
             ignore_mouse: false,
@@ -450,6 +460,7 @@ impl Palette {
         model_configured: bool,
         footer_text: String,
     ) {
+        self.inner.options = None;
         self.inner
             .show(catalogue, model_configured, footer_text, "", QUERY_CUE);
     }
@@ -463,7 +474,9 @@ impl Palette {
         model_configured: bool,
         footer_text: String,
         query: &str,
+        options: Option<crate::ui::palette_model::AcademicOptions>,
     ) {
+        self.inner.options = options;
         self.inner.show(
             catalogue,
             model_configured,
@@ -640,6 +653,13 @@ impl Palette {
     #[cfg(any(test, debug_assertions))]
     pub(crate) fn set_query_for_test(&mut self, query: &str) {
         self.inner.set_query(query);
+    }
+
+    /// The UI gallery: puts the selection on row `idx`.
+    #[cfg(any(test, debug_assertions))]
+    pub(crate) fn select_row_for_test(&mut self, idx: usize) {
+        self.inner.state.selected = idx.min(self.inner.state.rows.len().saturating_sub(1));
+        self.inner.invalidate();
     }
 
     /// The UI gallery's scroll: moves the viewport by `delta_rows`, clamped,
@@ -832,6 +852,36 @@ unsafe extern "system" fn palette_edit_subclass(
 ) -> LRESULT {
     let parent = HWND(ref_data as *mut c_void);
 
+    // Space ticks a tick row (the course prompt) and is otherwise typed. Tab and
+    // Shift+Tab move the selection like Down and Up.
+    if msg == WM_KEYDOWN && wparam.0 == VK_SPACE_KEY {
+        let consumed = SendMessageW(parent, WM_PALETTE_SPACE, Some(WPARAM(0)), Some(LPARAM(0)));
+        if consumed.0 == 1 {
+            SWALLOW_CHAR.store(0x20, std::sync::atomic::Ordering::Relaxed);
+            return LRESULT(0);
+        }
+    }
+    if msg == WM_KEYDOWN && wparam.0 == VK_TAB_KEY {
+        let shift = windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(VK_SHIFT_KEY) < 0;
+        let command_id = match crate::ui::palette_model::palette_key_for_tab(shift) {
+            crate::ui::palette_model::PaletteKey::Up => ID_PALETTE_UP,
+            _ => ID_PALETTE_DOWN,
+        };
+        let _ = PostMessageW(
+            Some(parent),
+            WM_COMMAND,
+            WPARAM(command_id as usize),
+            LPARAM(0),
+        );
+        SWALLOW_CHAR.store(0x09, std::sync::atomic::Ordering::Relaxed);
+        return LRESULT(0);
+    }
+    if msg == windows::Win32::UI::WindowsAndMessaging::WM_CHAR {
+        let want = SWALLOW_CHAR.swap(0, std::sync::atomic::Ordering::Relaxed);
+        if want != 0 && wparam.0 as u32 == want {
+            return LRESULT(0);
+        }
+    }
     if msg == WM_KEYDOWN {
         if let Some(key) = crate::ui::palette_model::palette_key_from_vk(wparam.0 as u16) {
             let command_id = match key {
@@ -1529,6 +1579,9 @@ struct PaletteInner {
     /// a row only when it is on the same row. The outer `None` is no press
     /// seen at all, where the release row is used as before.
     pressed: Option<Option<usize>>,
+    /// The Advanced academic ticks while the course prompt is up; `None` for
+    /// every other use of the palette.
+    options: Option<crate::ui::palette_model::AcademicOptions>,
     /// Tests only: the pointer position the wheel arm uses instead of the real one.
     #[cfg(test)]
     wheel_cursor_for_test: Option<POINT>,
@@ -1595,6 +1648,8 @@ impl PaletteInner {
         cue: &'static str,
     ) {
         self.cue = cue;
+        // A fresh showing never inherits the last one's selection.
+        self.state.rows.clear();
         self.catalogue = catalogue;
         self.model_configured = model_configured;
         self.footer_text = footer_text;
@@ -1816,6 +1871,19 @@ impl PaletteInner {
     }
 
     fn rebuild_state(&mut self, query: &str) {
+        if let Some(o) = self.options {
+            // The course prompt: typing does not filter, so keep the selection
+            // unless this is a fresh showing.
+            if self.state.rows.is_empty() {
+                self.state = crate::ui::palette_model::PaletteState::for_course(&o);
+            } else {
+                self.state.rows = crate::ui::palette_model::course_rows(&o);
+            }
+            self.wheel_remainder = 0;
+            self.pressed = None;
+            self.refit_height();
+            return;
+        }
         let rows =
             crate::ui::palette_model::build_rows(&self.catalogue, query, self.model_configured);
         self.state = crate::ui::palette_model::PaletteState::new(rows);
@@ -1886,7 +1954,10 @@ impl PaletteInner {
         row_at(x, y, self.dpi, self.state.offset, self.state.rows.len()).filter(|&i| {
             matches!(
                 self.state.rows.get(i),
-                Some(crate::ui::palette_model::Row::Action { .. })
+                Some(
+                    crate::ui::palette_model::Row::Action { .. }
+                        | crate::ui::palette_model::Row::Option { enabled: true, .. }
+                )
             )
         })
     }
@@ -1950,6 +2021,7 @@ impl PaletteInner {
                     let run = crate::ui::palette_model::PaletteRun {
                         id: action_id,
                         line: self.current_query(),
+                        options: self.options,
                     };
                     let boxed = Box::into_raw(Box::new(run));
                     unsafe {
@@ -2101,6 +2173,16 @@ impl PaletteInner {
             WM_ERASEBKGND => Some(LRESULT(1)), // we paint the whole client area ourselves
             // #579: without this the query box keeps the stock white
             // background and black text whatever the theme.
+            WM_PALETTE_SPACE => {
+                let consumed = match self.options.as_mut() {
+                    Some(o) => self.state.toggle_selected(o),
+                    None => false,
+                };
+                if consumed {
+                    self.invalidate();
+                }
+                Some(LRESULT(isize::from(consumed)))
+            }
             WM_PALETTE_DRAW_CUE => {
                 self.draw_query_cue(HDC(wparam.0 as *mut c_void), HWND(lparam.0 as *mut c_void));
                 Some(LRESULT(0))
@@ -2239,7 +2321,10 @@ impl PaletteInner {
                 .filter(|&i| {
                     matches!(
                         self.state.rows.get(i),
-                        Some(crate::ui::palette_model::Row::Action { .. })
+                        Some(
+                            crate::ui::palette_model::Row::Action { .. }
+                                | crate::ui::palette_model::Row::Option { enabled: true, .. }
+                        )
                     )
                 });
                 let hot = thumb_hot_at(mouse_x(lparam), y, self.dpi, self.state.rows.len());
@@ -2296,7 +2381,22 @@ impl PaletteInner {
                     // another window, or the rows were rebuilt) runs nothing.
                     if pressed == Some(Some(idx)) {
                         self.state.selected = idx;
-                        self.on_palette_key_command(crate::ui::palette_model::PaletteKey::Enter);
+                        // A tick row toggles and stays open; the Start row starts.
+                        let toggled = match (self.options.as_mut(), self.state.selected_option_id())
+                        {
+                            (Some(o), Some(id)) => {
+                                let id = id.to_string();
+                                self.state.toggle_option(&id, o)
+                            }
+                            _ => false,
+                        };
+                        if toggled {
+                            self.invalidate();
+                        } else {
+                            self.on_palette_key_command(
+                                crate::ui::palette_model::PaletteKey::Enter,
+                            );
+                        }
                     }
                 }
                 Some(LRESULT(0))
@@ -2864,6 +2964,7 @@ mod tests {
                 true,
                 crate::ui::palette_model::ACADEMIC_COURSE_PROMPT.to_string(),
                 "2000 level history",
+                None,
             );
             assert_eq!(p.inner.current_query(), "2000 level history");
             assert_eq!(
@@ -2885,6 +2986,7 @@ mod tests {
                 true,
                 crate::ui::palette_model::ACADEMIC_COURSE_PROMPT.to_string(),
                 "",
+                None,
             );
             assert_eq!(p.inner.cue, crate::ui::palette_model::ACADEMIC_COURSE_CUE);
             assert!(p.inner.cue.starts_with("What class is this for?"));
@@ -3854,6 +3956,99 @@ mod tests {
     fn row_mid_y(p: &Palette, pos: i32) -> i32 {
         let slot = row_slot(p.inner.dpi, pos);
         (slot.top + slot.bottom) / 2
+    }
+
+    fn course_palette(owner: HWND) -> Palette {
+        let mut p = Palette::new_for_test(instance()).unwrap();
+        p.keep_open_for_gallery();
+        p.ignore_mouse_for_test();
+        p.set_owner(owner);
+        p.show_prefilled(
+            crate::ui::palette_model::academic_course_catalogue(),
+            true,
+            crate::ui::palette_model::ACADEMIC_COURSE_PROMPT.to_string(),
+            "2000 level history",
+            Some(crate::ui::palette_model::AcademicOptions {
+                check: true,
+                escalate: true,
+                difficulty: true,
+            }),
+        );
+        pump_pending(p.hwnd());
+        p
+    }
+
+    fn send_key(p: &Palette, vk: usize) {
+        unsafe {
+            SendMessageW(p.edit_hwnd(), WM_KEYDOWN, Some(WPARAM(vk)), Some(LPARAM(0)));
+        }
+        pump_pending(p.hwnd());
+    }
+
+    /// Space on a tick row ticks it through the real edit subclass and is not
+    /// typed; on the Start row it is typed. Tab moves the selection.
+    #[test]
+    fn real_win32_space_toggles_a_tick_row_and_is_not_typed() {
+        let owner = create_test_owner_window(instance());
+        let p = course_palette(owner);
+        // Start row selected: Space is not consumed.
+        let consumed =
+            unsafe { SendMessageW(p.hwnd(), WM_PALETTE_SPACE, Some(WPARAM(0)), Some(LPARAM(0))) };
+        assert_eq!(consumed.0, 0);
+        // Tab from Start has nowhere to go; Shift is not held, so it is Down.
+        send_key(&p, 0x26); // Up: difficulty
+        assert_eq!(
+            p.inner.state.selected_option_id(),
+            Some(crate::ui::palette_model::OPTION_DIFFICULTY_ID)
+        );
+        send_key(&p, 0x20); // Space
+        assert!(!p.inner.options.unwrap().difficulty);
+        assert_eq!(p.inner.current_query(), "2000 level history");
+        send_key(&p, 0x09); // Tab: Start
+        assert_eq!(
+            p.selected_action_id().as_deref(),
+            Some(crate::ui::palette_model::ACADEMIC_COURSE_ACTION_ID)
+        );
+        assert!(p.is_visible());
+        // Enter posts the run with the ticks.
+        send_key(&p, VK_RETURN.0 as usize);
+        let mut msg = MSG::default();
+        assert!(unsafe { GetMessageW(&mut msg, Some(owner), 0, 0) }.as_bool());
+        let run =
+            unsafe { *Box::from_raw(msg.lParam.0 as *mut crate::ui::palette_model::PaletteRun) };
+        let o = run.options.expect("the ticks travel with the run");
+        assert!(o.check && o.escalate && !o.difficulty);
+        unsafe {
+            let _ = DestroyWindow(owner);
+        }
+    }
+
+    /// A click on a tick row toggles it and stays open; the greyed row ignores
+    /// the click; the Start row starts.
+    #[test]
+    fn real_win32_click_toggles_a_tick_row_and_the_greyed_row_ignores_it() {
+        let owner = create_test_owner_window(instance());
+        let p = &mut course_palette(owner);
+        let click = |p: &Palette, pos: i32| unsafe {
+            let at = client_lparam(50, row_mid_y(p, pos));
+            SendMessageW(p.hwnd(), WM_LBUTTONDOWN, Some(WPARAM(1)), Some(at));
+            SendMessageW(p.hwnd(), WM_LBUTTONUP, Some(WPARAM(0)), Some(at));
+        };
+        click(p, 0); // the check
+        assert!(!p.inner.options.unwrap().check);
+        assert!(p.is_visible());
+        click(p, 1); // escalate, now greyed
+        assert!(p.inner.options.unwrap().escalate, "choice is kept");
+        assert!(p.is_visible());
+        click(p, 0);
+        assert!(p.inner.options.unwrap().check);
+        let mut msg = MSG::default();
+        assert!(!unsafe { PeekMessageW(&mut msg, Some(owner), 0, 0, PM_REMOVE) }.as_bool());
+        click(p, 3); // Start
+        assert!(unsafe { PeekMessageW(&mut msg, Some(owner), 0, 0, PM_REMOVE) }.as_bool());
+        unsafe {
+            let _ = DestroyWindow(owner);
+        }
     }
 
     /// #1289 item 2: press on one row, release on another runs nothing.
