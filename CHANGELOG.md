@@ -7,6 +7,15 @@ tagged release.
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-14
+
+### Academic mode
+
+- When you start Advanced academic, the class question now also lists what
+  Advanced turns on: checking the answer with a second provider, trying a
+  bigger model when they disagree, and the difficulty badge. All are ticked;
+  untick any you don't want. Your choices are remembered for next time.
+
 ## [0.4.1] - 2026-12-14
 
 ### Fixes and polish
