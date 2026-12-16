@@ -864,6 +864,10 @@ pub struct Options {
     /// auto-dismiss still close it. A Do it / Edit preview never closes on a
     /// click away, whatever this says.
     pub click_away_dismiss: bool,
+    /// Whether a request skips the working card ("Asking ...", the spinner)
+    /// and shows only the answer when it is ready (default false). A press
+    /// of the key while a request runs still shows the working card.
+    pub hide_working_card: bool,
 }
 
 impl Default for Options {
@@ -874,6 +878,7 @@ impl Default for Options {
             auto_dismiss_secs: DEFAULT_OPTIONS_DISMISS_SECS,
             claim_keys: true,
             click_away_dismiss: true,
+            hide_working_card: false,
         }
     }
 }
@@ -2975,6 +2980,25 @@ double_press_ms = 5000
         // The older keys keep their defaults in a partial table.
         assert_eq!(cfg.options.max_options, 4);
         let text = toml::to_string(&cfg).unwrap();
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(back.options, cfg.options);
+    }
+
+    // -- options.hide_working_card -------------------------------------------
+
+    #[test]
+    fn hide_working_card_is_off_by_default_and_a_missing_key_keeps_it_off() {
+        assert!(!Config::default().options.hide_working_card);
+        let cfg: Config = toml::from_str("[options]\nclaim_keys = false\n").unwrap();
+        assert!(!cfg.options.hide_working_card);
+    }
+
+    #[test]
+    fn hide_working_card_can_be_switched_on_and_round_trips() {
+        let cfg: Config = toml::from_str("[options]\nhide_working_card = true\n").unwrap();
+        assert!(cfg.options.hide_working_card);
+        let text = toml::to_string(&cfg).unwrap();
+        assert!(text.contains("hide_working_card = true"), "{text}");
         let back: Config = toml::from_str(&text).unwrap();
         assert_eq!(back.options, cfg.options);
     }

@@ -1526,6 +1526,7 @@ fn field_of_control(id: i32) -> Option<Field> {
         ID_ACADEMIC_CHECKER => Field::AcademicChecker,
         ID_ACADEMIC_ROUNDS => Field::AcademicRounds,
         ID_CLICK_AWAY => Field::ClickAway,
+        ID_HIDE_WORKING_CARD => Field::HideWorkingCard,
         ID_AUTOSTART => Field::Autostart,
         ID_CARD_SECONDS => Field::CardSeconds,
         ID_TEXT_SCALE_TRACK => Field::TextScale,
@@ -1562,6 +1563,7 @@ fn control_of_field(field: Field) -> i32 {
         Field::AcademicChecker => ID_ACADEMIC_CHECKER,
         Field::AcademicRounds => ID_ACADEMIC_ROUNDS,
         Field::ClickAway => ID_CLICK_AWAY,
+        Field::HideWorkingCard => ID_HIDE_WORKING_CARD,
         Field::Autostart => ID_AUTOSTART,
         Field::CardSeconds => ID_CARD_SECONDS,
         Field::TextScale => ID_TEXT_SCALE_TRACK,
@@ -1593,7 +1595,9 @@ enum Trigger {
 fn trigger_of(field: Field) -> Trigger {
     match field {
         _ if field.is_text_box() => Trigger::Leave,
-        Field::Autostart | Field::Redact | Field::ClickAway => Trigger::Click,
+        Field::Autostart | Field::Redact | Field::ClickAway | Field::HideWorkingCard => {
+            Trigger::Click
+        }
         Field::TextScale => Trigger::Release,
         Field::PrimaryKey | Field::SecondaryKey | Field::PauseKey => Trigger::Capture,
         _ => Trigger::Select,
@@ -2656,6 +2660,11 @@ fn show_field(inner: &mut SettingsInner, field: Field, cfg: &Config) {
                 set_checkbox(box_, cfg.options.click_away_dismiss);
             }
         }
+        Field::HideWorkingCard => {
+            if let Some(box_) = get_dlg_item(hwnd, ID_HIDE_WORKING_CARD) {
+                set_checkbox(box_, cfg.options.hide_working_card);
+            }
+        }
         Field::Autostart => start_autostart(inner, AutostartJob::Read),
         Field::CardSeconds => {
             if let Some(edit) = get_dlg_item(hwnd, ID_CARD_SECONDS) {
@@ -2951,6 +2960,8 @@ const ID_SECTION_CARD: i32 = 170;
 /// at once like every other row.
 const ID_ACADEMIC_CHECKER: i32 = 171;
 const ID_ACADEMIC_ROUNDS: i32 = 172;
+/// `options.hide_working_card`, in its own group on Privacy.
+const ID_HIDE_WORKING_CARD: i32 = 173;
 const TB_ENDTRACK: u32 = 8;
 
 /// One cloud vendor's three rows on the Models page (#877): the ids of its
@@ -3271,6 +3282,7 @@ const PAGE_CONTROLS: [(Page, &[i32]); 5] = [
             ID_REQUIRE_TICK_FOR,
             ID_ACADEMIC_CHECKER,
             ID_ACADEMIC_ROUNDS,
+            ID_HIDE_WORKING_CARD,
         ],
     ),
     (
@@ -3392,6 +3404,7 @@ const ALL_CONTROL_IDS: &[(&str, i32)] = &[
     ("ID_KEY_MODE", ID_KEY_MODE),
     ("ID_DOUBLE_PRESS", ID_DOUBLE_PRESS),
     ("ID_CLICK_AWAY", ID_CLICK_AWAY),
+    ("ID_HIDE_WORKING_CARD", ID_HIDE_WORKING_CARD),
     ("ID_PAGE_TITLE", ID_PAGE_TITLE),
     ("ID_SECTION_TITLE", ID_SECTION_TITLE),
     ("ID_SECTION_CARD", ID_SECTION_CARD),
@@ -8777,6 +8790,19 @@ fn build_ui_recorded(
     );
     ctx.end_row(&mut r, &g, Some((ACADEMIC_ROUNDS_NOTE, ID_ROW_DESC)));
     ctx.end_section(&mut r, sec);
+
+    // -- While a request runs: `options.hide_working_card`. General has no
+    // room left for another row without scrolling.
+    let sec = ctx.begin_section(&mut r, "While Wingman works");
+    let hide_working = ctx.check_row(
+        &mut r,
+        HIDE_WORKING_CARD_LABEL,
+        ID_HIDE_WORKING_CARD,
+        Some((HIDE_WORKING_CARD_NOTE, ID_ROW_DESC)),
+        1,
+    );
+    set_checkbox(hide_working, config.options.hide_working_card);
+    ctx.end_section(&mut r, sec);
     page_bottom[Page::Privacy.index()] = r.y;
 
     // -- Actions (#872): no setting yet, so one note, never an empty page ---
@@ -9006,6 +9032,7 @@ fn build_ui_recorded(
         ID_KEY_MODE,
         ID_DOUBLE_PRESS,
         ID_CLICK_AWAY,
+        ID_HIDE_WORKING_CARD,
         ID_ACADEMIC_CHECKER,
         ID_ACADEMIC_ROUNDS,
         ID_CARD_SECONDS,
@@ -10224,6 +10251,8 @@ struct RawForm {
     key_mode: String,
     double_press_text: String,
     click_away_dismiss: bool,
+    /// The hide-working-card checkbox (`options.hide_working_card`).
+    hide_working_card: bool,
     /// Academic mode's two text boxes.
     academic_checker_text: String,
     academic_rounds_text: String,
@@ -10301,6 +10330,11 @@ fn read_raw_form(inner: &SettingsInner) -> RawForm {
             checkbox_checked(hwnd, ID_CLICK_AWAY)
         } else {
             inner.original.options.click_away_dismiss
+        },
+        hide_working_card: if get_dlg_item(hwnd, ID_HIDE_WORKING_CARD).is_some() {
+            checkbox_checked(hwnd, ID_HIDE_WORKING_CARD)
+        } else {
+            inner.original.options.hide_working_card
         },
         academic_checker_text: get_dlg_item(hwnd, ID_ACADEMIC_CHECKER)
             .map(get_text)
@@ -10836,6 +10870,9 @@ const DOUBLE_PRESS_LABEL: &str = "Dou&ble press time";
 const DOUBLE_PRESS_UNIT: &str = "milliseconds";
 const DOUBLE_PRESS_NOTE: &str = "Two presses this close pick option 2. 0 is off.";
 const CLICK_AWAY_LABEL: &str = "Click away c&loses an answer or options card";
+const HIDE_WORKING_CARD_LABEL: &str = "&Hide the working card";
+const HIDE_WORKING_CARD_NOTE: &str =
+    "No Asking card or spinner. The answer shows when it is ready.";
 
 const CARD_MONITOR_CURSOR_LABEL: &str = "Where the mouse is";
 const CARD_MONITOR_PRIMARY_LABEL: &str = "The main display";
@@ -11142,6 +11179,7 @@ fn build_config(original: &Config, raw: &RawForm) -> Config {
     cfg.hotkeys.double_press_ms =
         parse_u32_or(&raw.double_press_text, original.hotkeys.double_press_ms);
     cfg.options.click_away_dismiss = raw.click_away_dismiss;
+    cfg.options.hide_working_card = raw.hide_working_card;
     // A blank box keeps what is applied.
     let checker = raw.academic_checker_text.trim();
     cfg.academic.checker = if checker.is_empty() {
@@ -16502,6 +16540,7 @@ mod tests {
             key_mode: key_mode_label(original.hotkeys.key_mode_value()).to_string(),
             double_press_text: original.hotkeys.double_press_ms.to_string(),
             click_away_dismiss: original.options.click_away_dismiss,
+            hide_working_card: original.options.hide_working_card,
             academic_checker_text: original.academic.checker.clone(),
             academic_rounds_text: original.academic.max_escalations.to_string(),
         }
@@ -19193,6 +19232,52 @@ mod tests {
             commit_trigger(ID_CLICK_AWAY, BN_CLICKED),
             Some(Field::ClickAway)
         );
+    }
+
+    /// The hide-working-card checkbox is off by default, applies on a click
+    /// and sends only its own key.
+    #[test]
+    fn the_hide_working_card_checkbox_sends_options_hide_working_card() {
+        with_window(Config::default(), |hwnd, raw| {
+            let seen = record_sink(raw);
+            let box_ = get_dlg_item(hwnd, ID_HIDE_WORKING_CARD).unwrap();
+            assert!(
+                !checkbox_checked(hwnd, ID_HIDE_WORKING_CARD),
+                "off by default"
+            );
+            set_checkbox(box_, true);
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_COMMAND,
+                    Some(WPARAM(
+                        ID_HIDE_WORKING_CARD as usize | ((BN_CLICKED as usize) << 16),
+                    )),
+                    Some(LPARAM(box_.0 as isize)),
+                );
+            }
+            assert_eq!(
+                *seen.borrow(),
+                vec![(
+                    "Hide the working card".to_string(),
+                    vec!["options.hide_working_card".to_string()]
+                )]
+            );
+            assert!(unsafe { &*raw }.original.options.hide_working_card);
+        });
+        assert_eq!(
+            commit_trigger(ID_HIDE_WORKING_CARD, BN_CLICKED),
+            Some(Field::HideWorkingCard)
+        );
+    }
+
+    #[test]
+    fn build_config_applies_hide_working_card() {
+        let original = Config::default();
+        let mut raw = raw_from(&original);
+        assert!(!build_config(&original, &raw).options.hide_working_card);
+        raw.hide_working_card = true;
+        assert!(build_config(&original, &raw).options.hide_working_card);
     }
 
     #[test]

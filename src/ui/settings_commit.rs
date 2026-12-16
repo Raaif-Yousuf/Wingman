@@ -34,6 +34,7 @@ pub(crate) enum Field {
     KeyMode,
     DoublePressMs,
     ClickAway,
+    HideWorkingCard,
     Autostart,
     CardSeconds,
     TextScale,
@@ -49,7 +50,7 @@ pub(crate) enum Field {
 }
 
 impl Field {
-    pub(crate) const ALL: [Field; 29] = [
+    pub(crate) const ALL: [Field; 30] = [
         Field::ActiveProvider,
         Field::OpenAiKey,
         Field::OpenAiModel,
@@ -67,6 +68,7 @@ impl Field {
         Field::KeyMode,
         Field::DoublePressMs,
         Field::ClickAway,
+        Field::HideWorkingCard,
         Field::Autostart,
         Field::CardSeconds,
         Field::TextScale,
@@ -101,6 +103,7 @@ impl Field {
             Field::KeyMode => "Wingman key on a card",
             Field::DoublePressMs => "Double press time",
             Field::ClickAway => "Click away closes the card",
+            Field::HideWorkingCard => "Hide the working card",
             Field::Autostart => "Start with Windows",
             Field::CardSeconds => "Hide card after",
             Field::TextScale => "Text size",
@@ -141,6 +144,7 @@ impl Field {
             Field::KeyMode => &[&["hotkeys", "key_mode"]],
             Field::DoublePressMs => &[&["hotkeys", "double_press_ms"]],
             Field::ClickAway => &[&["options", "click_away_dismiss"]],
+            Field::HideWorkingCard => &[&["options", "hide_working_card"]],
             Field::CardSeconds => &[&["ui", "card_seconds"]],
             Field::TextScale => &[&["ui", "text_scale"]],
             Field::CardCorner => &[&["ui", "card_corner"]],
@@ -741,6 +745,7 @@ pub(crate) mod tests {
             Field::KeyMode => c.hotkeys.key_mode = "close".into(),
             Field::DoublePressMs => c.hotkeys.double_press_ms = 450,
             Field::ClickAway => c.options.click_away_dismiss = !base.options.click_away_dismiss,
+            Field::HideWorkingCard => c.options.hide_working_card = !base.options.hide_working_card,
             Field::Autostart => {}
             Field::CardSeconds => c.ui.card_seconds = base.ui.card_seconds + 7,
             Field::TextScale => c.ui.text_scale = 1.75,
@@ -839,10 +844,16 @@ pub(crate) mod tests {
             (Field::KeyMode, "hotkeys.key_mode"),
             (Field::DoublePressMs, "hotkeys.double_press_ms"),
             (Field::ClickAway, "options.click_away_dismiss"),
+            (Field::HideWorkingCard, "options.hide_working_card"),
         ] {
             let mut edited = changed(field, &base);
             // The form holds an uncommitted change to the other two as well.
-            for other in [Field::KeyMode, Field::DoublePressMs, Field::ClickAway] {
+            for other in [
+                Field::KeyMode,
+                Field::DoublePressMs,
+                Field::ClickAway,
+                Field::HideWorkingCard,
+            ] {
                 if other != field {
                     edited = changed(other, &edited);
                 }
