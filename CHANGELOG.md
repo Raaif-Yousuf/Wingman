@@ -7,6 +7,15 @@ tagged release.
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-16
+
+### Card
+
+- New setting: Hide the working card (Settings, Privacy, While Wingman
+  works). When it is on, there is no "Asking ..." card and no spinner while
+  Wingman works; the answer just appears when it is ready. Press the key
+  again while you wait and the working card shows. Off by default.
+
 ## [0.4.2] - 2026-12-14
 
 ### Academic mode
