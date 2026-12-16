@@ -2351,7 +2351,7 @@ impl App {
     /// if the user cannot see one, so the key never seems dead.
     fn show_busy_card(&mut self) {
         if busy_press_card(self.card.state()) == BusyPress::ShowStillWorking {
-            self.show_pending_card(crate::ui::card::PendingStage::StillWorking);
+            self.show_working_card(crate::ui::card::PendingStage::StillWorking);
         }
     }
 
@@ -3489,7 +3489,20 @@ impl App {
     /// The pending card for a request in flight, with click-away armed: a
     /// click elsewhere hides it like it hides the answer card. The request
     /// keeps running and its answer card still appears when it arrives.
+    ///
+    /// With `options.hide_working_card` on, nothing shows while the request
+    /// runs: whatever card was up goes (the working card would have replaced
+    /// it), and the answer card appears when it arrives.
     fn show_pending_card(&mut self, stage: crate::ui::card::PendingStage) {
+        if self.config.options.hide_working_card {
+            self.hide_card();
+            return;
+        }
+        self.show_working_card(stage);
+    }
+
+    /// The working card itself, whatever `options.hide_working_card` says.
+    fn show_working_card(&mut self, stage: crate::ui::card::PendingStage) {
         self.card.show_pending(stage);
         self.set_watch(true);
     }
@@ -19647,9 +19660,21 @@ mod tests {
             let rest = &production[start + 1..];
             &rest[..rest.find("\n    fn ").unwrap_or(rest.len())]
         };
-        let helper = body_of("show_pending_card");
+        let helper = body_of("show_working_card");
         assert!(helper.contains("self.card.show_pending("), "{helper}");
         assert!(helper.contains("set_watch(true)"), "{helper}");
+        // `options.hide_working_card`: request flows skip the working card
+        // and the answer appears when it is ready. Whatever card was up goes,
+        // as the working card would have replaced it.
+        let quiet = body_of("show_pending_card");
+        assert!(quiet.contains("options.hide_working_card"), "{quiet}");
+        assert!(quiet.contains("self.hide_card()"), "{quiet}");
+        assert!(quiet.contains("self.show_working_card(stage)"), "{quiet}");
+        // A press while a request runs still shows the working card, so the
+        // key never seems dead (rule 7), whatever the setting says.
+        let busy = body_of("show_busy_card");
+        assert!(busy.contains("self.show_working_card("), "{busy}");
+        assert!(!busy.contains("show_pending_card("), "{busy}");
         // Direct `card.show_pending(` calls left: first-run probe, reload,
         // the two copy-text gathers and the machine-facts gather, whose
         // result handlers key off the pending card staying up.
